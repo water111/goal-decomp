@@ -1,39 +1,523 @@
+use crate::intern::SymbolTable;
+use crate::scheme_object::Heap;
+use crate::scheme_object::Object;
+use crate::scheme_object::Pair;
+use crate::scheme_object::PairId;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::ops::Range;
 use std::path::PathBuf;
 
+/// Identifier for a file. These are stable for the lifetime of the compiler.
 #[derive(Clone, Copy)]
 pub struct FileId(u16);
 
+/// Counter for a file's revision. Increments each time a file is reloaded.
+/// This is only used to detect internal compiler errors where stale metadata
+/// references an older revision of the file. The compiler only considers
+/// the latest revision.
 #[derive(Clone, Copy)]
 pub struct RevisionId(u32);
-pub struct SpanId(u32);
 
-struct Span {
-    start: u32,
-    length: u32,
-}
+/// Section of bytes in a source file.
+type Span = Range<u32>;
 
+/// Reference to bytes in a specific revision of a source file.
+#[derive(Clone)]
 pub struct SpanRef {
     file: FileId,
     revision: RevisionId,
     span: Span,
 }
 
+/// Reader's representation of a file
 pub struct File {
     contents: String,
     revision: RevisionId,
     relative_path: PathBuf,
 }
 
+/// Reader manages source files within a root_path folder.
+/// It assigns FileIds, stores the contents of source files, and provides helpers to parse.
 pub struct Reader {
     files: Vec<File>,
     file_map: BTreeMap<String, FileId>,
     root_path: PathBuf,
 }
 
+/// Logically a Set<FileId>, used for visibility checks.
 pub struct FileSet {
-    data: Vec<u64>
+    data: Vec<u64>,
+}
+
+/// Result of reading a file or string.
+pub struct ReadResult {
+    rev: RevisionId,
+    code: Object,
+}
+
+/// Convert usize range to u32 range for spans.
+fn to_span(range: std::ops::Range<usize>) -> Span {
+    (range.start as u32)..(range.end as u32)
+}
+
+/// Is the character whitespace? Whitespace separates tokens and is otherwise ignored.
+fn is_whitespace(c: u8) -> bool {
+    c == b' ' || c == b'\n' || c == b'\r' || c == b'\t'
+}
+
+/// Is the character a 0-9 digit?
+fn is_digit(c: u8) -> bool {
+    c >= b'0' && c <= b'9'
+}
+
+/// Can the character start an integer? (0-9 or -)
+fn integer_start(c: u8) -> bool {
+    is_digit(c) || c == b'-'
+}
+
+/// Can the character start a float? (0-9 or - or .)
+fn float_start(c: u8) -> bool {
+    integer_start(c) || c == b'.'
+}
+
+/// Is this character valid for a hex constant? (0-9, a-f, A-F)
+fn hex_char(c: u8) -> bool {
+    is_digit(c) || (c >= b'a' && c <= b'f') || (c >= b'A' && c <= b'F')
+}
+
+/// Does this character indicate the end of a token?
+fn ends_token(c: u8) -> bool {
+    is_whitespace(c) || c == b';' || c == b'(' || c == b')'
+}
+
+/// Return the position of first character after a line comment.
+fn line_comment_end(source: &str, mut pos: usize) -> usize {
+    while pos < source.len() {
+        if source.as_bytes()[pos] == b'\n' {
+            return pos + 1;
+        }
+        pos += 1;
+    }
+    pos
+}
+
+/// Return the position of the first character after a block comment.
+fn block_comment_end(source: &str, mut pos: usize) -> Option<usize> {
+    while pos < source.len() {
+        if source.as_bytes()[pos] == b'|' && source.as_bytes().get(pos + 1) == Some(&b'#') {
+            return Some(pos + 2);
+        }
+        pos += 1;
+    }
+    None
+}
+
+/// Return the position of the quote at the end of a string constant, given the position after the
+/// open quote.
+fn string_constant_end(source: &str, mut pos: usize) -> Option<usize> {
+    while pos < source.len() {
+        if source.as_bytes()[pos] == b'"' {
+            return Some(pos);
+        }
+
+        let next = source.as_bytes().get(pos + 1);
+        if source.as_bytes()[pos] == b'\\' && next == Some(&b'"') {
+            pos += 2;
+        } else {
+            pos += 1;
+        }
+    }
+    None
+}
+
+/// Error returned from parsing. The message may reference the span, so showing the error to the
+/// user should include the span too.
+struct ParseError {
+    err: &'static str,
+    span: Span,
+}
+
+/// Starting at pos, skip ahead to the next non-whitespace and non-comment character.
+/// Returns an error if it encounters the end of the file before a block comment is terminated.
+fn skip_whitespace_and_comments(source: &str, mut pos: usize) -> Result<usize, ParseError> {
+    while pos < source.len() {
+        let c = source.as_bytes()[pos];
+
+        // line comments
+        if c == b';' {
+            pos = line_comment_end(source, pos);
+            continue;
+        }
+
+        // block comments
+        if c == b'#' && source.as_bytes().get(pos + 1) == Some(&b'|') {
+            let Some(end) = block_comment_end(source, pos + 2) else {
+                return Err(ParseError {
+                    err: "unterminated block comment. Expected |# before end of file.",
+                    span: to_span(pos..pos + 2),
+                });
+            };
+            pos = end;
+            continue;
+        }
+
+        if !is_whitespace(c) {
+            return Ok(pos);
+        }
+        pos += 1;
+    }
+    Ok(pos)
+}
+
+/// Classification of token from next_token, which, as part of parsing token boundaries, is able to
+/// determine the kind in most cases. The exception is symbol/integer/float where it is most
+/// efficient to parse and classify together. Those are all represented as Atom.
+enum TokenKind {
+    OpenParen,
+    CloseParen,
+    Dot,
+    Quote,
+    QuasiQuote,
+    Unquote,
+    Splice,
+    Concat,
+    Atom,
+    String,
+    End,
+}
+
+/// Partially-parsed token. For String or Atom, look at the text referenced by span.
+/// All types set span correctly for errors/diagnostics.
+struct Token {
+    kind: TokenKind,
+    span: Span,
+}
+
+/// Get the next token starting at or after pos. The end of the token can be found in the result's
+/// span. Currently token-parsing is not resumable after an error.
+fn next_token(source: &str, mut pos: usize) -> Result<Token, ParseError> {
+    pos = skip_whitespace_and_comments(source, pos)?;
+    if pos == source.len() {
+        return Ok(Token {
+            kind: TokenKind::End,
+            span: to_span(pos..pos),
+        });
+    }
+
+    let tok = |kind: TokenKind, len: usize| -> Result<Token, ParseError> {
+        Ok(Token {
+            kind,
+            span: to_span(pos..pos + len),
+        })
+    };
+
+    let c = source.as_bytes()[pos];
+    let next = source.as_bytes().get(pos + 1).copied();
+
+    match (c, next) {
+        (b'(', _) => tok(TokenKind::OpenParen, 1),
+        (b')', _) => tok(TokenKind::CloseParen, 1),
+        (b'\'', _) => tok(TokenKind::Quote, 1),
+        (b'`', _) => tok(TokenKind::QuasiQuote, 1),
+        (b',', Some(b'@')) => tok(TokenKind::Splice, 2),
+        (b',', Some(b'+')) => tok(TokenKind::Concat, 2),
+        (b',', _) => tok(TokenKind::Unquote, 1),
+        (b'"', _) => {
+            let Some(end) = string_constant_end(source, pos + 1) else {
+                return Err(ParseError {
+                    err: "unterminated string constant. Expected \" before end of file.",
+                    span: to_span(pos..pos + 1),
+                });
+            };
+            Ok(Token {
+                kind: TokenKind::String,
+                span: to_span(pos..end + 1),
+            })
+        }
+        _ => {
+            let mut end = pos + 1;
+            while end < source.as_bytes().len() && !ends_token(source.as_bytes()[end]) {
+                end += 1;
+            }
+
+            Ok(Token {
+                kind: TokenKind::Atom,
+                span: to_span(pos..end),
+            })
+        }
+    }
+}
+
+/// Signed or unsigned integer. Consider sharing this with scheme_object?
+#[derive(Debug, PartialEq, Eq)]
+enum Integer {
+    Signed(i64),
+    Unsigned(u64),
+}
+
+/// Convert characters 0-9 to integers 0-9, or None.
+fn dec_char_to_integer(c: u8) -> Option<u64> {
+    if c >= b'0' && c <= b'9' {
+        Some((c - b'0') as u64)
+    } else {
+        None
+    }
+}
+
+/// Convert characters 0-9, a-f, A-F to integers 0-15 or None.
+fn hex_char_to_integer(c: u8) -> Option<u64> {
+    if c >= b'0' && c <= b'9' {
+        Some((c - b'0') as u64)
+    } else if c >= b'a' && c <= b'f' {
+        Some(((c - b'a') + 10) as u64)
+    } else if c >= b'A' && c <= b'F' {
+        Some(((c - b'A') + 10) as u64)
+    } else {
+        None
+    }
+}
+
+/// Convert characters 0, 1 to integers 0, 1
+fn binary_char_to_integer(c: u8) -> Option<u64> {
+    match c {
+        b'0' => Some(0),
+        b'1' => Some(1),
+        _ => None,
+    }
+}
+
+/// Try converting hex constant like #xbeef to integer. If it's not a hex contsant, return None.
+/// If it's an invalid hex constant (has overflow or invalid character), return an Error. This is
+/// designed to catch typos in hex constants rather than just treating them as symbols, which is
+/// confusing behavior.
+fn atom_to_int_as_hex(bytes: &[u8]) -> Option<Result<u64, &'static str>> {
+    if bytes.len() >= 3 && bytes[0] == b'#' && bytes[1] == b'x' {
+        let mut ret: u64 = 0;
+
+        for i in 2..bytes.len() {
+            let Some(x) = ret.checked_mul(16) else {
+                return Some(Err("hex constant overflow"));
+            };
+            let Some(y) = hex_char_to_integer(bytes[i]) else {
+                return Some(Err(
+                    "invalid character in hex constant. Expected 0-9, a-f, or A-F",
+                ));
+            };
+            ret = x + y;
+        }
+        return Some(Ok(ret));
+    }
+    None
+}
+
+/// Try converting binary constants like #b101 to integer. If it's not a binary contsant, return None.
+/// If it's an invalid binary constant (has overflow or invalid character), return an Error. This is
+/// designed to catch typos in binary constants rather than just treating them as symbols, which is
+/// confusing behavior.
+fn atom_to_int_as_binary(bytes: &[u8]) -> Option<Result<u64, &'static str>> {
+    if bytes.len() >= 3 && bytes[0] == b'#' && bytes[1] == b'b' {
+        let mut ret: u64 = 0;
+
+        for i in 2..bytes.len() {
+            let Some(x) = ret.checked_mul(2) else {
+                return Some(Err("binary constant overflow"));
+            };
+            let Some(y) = binary_char_to_integer(bytes[i]) else {
+                return Some(Err(
+                    "invalid character in binary constant. Expected only 0 or 1.",
+                ));
+            };
+            ret = x + y;
+        }
+        return Some(Ok(ret));
+    }
+    None
+}
+
+/// Try converting a decimal constant like 123 or -123 to integer. Similar to other constants, it
+/// returns None if it's obviously not a decimal, but returns an error if it's a decimal that
+/// overflows. Unlike hex/binary constants, malformed decimals aren't an error, to permit symbols
+/// like 1/ or 1+, rather than erroring out that they are invalid decimals.
+fn atom_to_int_as_decimal(bytes: &[u8]) -> Option<Result<i64, &'static str>> {
+    let mut ret: u64 = 0;
+    let neg = bytes[0] == b'-';
+    let start = if neg { 1 } else { 0 };
+
+    for i in start..bytes.len() {
+        let Some(x) = ret.checked_mul(10) else {
+            return Some(Err("decimal constant overflow"));
+        };
+        let Some(y) = dec_char_to_integer(bytes[i]) else {
+            return None;
+        };
+        let Some(z) = x.checked_add(y) else {
+            return Some(Err("decimal constant overflow"));
+        };
+        ret = z;
+    }
+
+    if neg {
+        if ret > i64::MIN.unsigned_abs() {
+            Some(Err("decimal constant overflow"))
+        } else {
+            Some(Ok((ret as i64).wrapping_neg()))
+        }
+    } else {
+        if let Ok(x) = i64::try_from(ret) {
+            Some(Ok(x))
+        } else {
+            Some(Err("decimal constant overflow"))
+        }
+    }
+}
+
+/// Try converting this atom to an integer. Return None if it's not an integer,
+/// or Some(Err) if it is an invalid integer constant (overflow or invalid #b/#x)
+fn atom_to_int(bytes: &[u8]) -> Option<Result<Integer, &'static str>> {
+    if let Some(x) = atom_to_int_as_hex(bytes) {
+        Some(x.map(|y| Integer::Unsigned(y)))
+    } else if let Some(x) = atom_to_int_as_binary(bytes) {
+        Some(x.map(|y| Integer::Unsigned(y)))
+    } else if let Some(x) = atom_to_int_as_decimal(bytes) {
+        Some(x.map(|y| Integer::Signed(y)))
+    } else {
+        None
+    }
+}
+
+/// Return true if this passes a fast float reject test.
+/// This is intended to reject oddly formatted input that Rust's float parser may accept.
+fn float_reject(text: &[u8]) -> bool {
+    let mut got_decimal = false;
+    let mut got_e = false;
+    let mut i: usize = 0;
+
+    if text[i] == b'+' || text[i] == b'-' {
+        i = i + 1;
+    }
+
+    while i < text.len() {
+        let c = text[i];
+        i += 1;
+        if is_digit(c) {
+            continue;
+        }
+        if c == b'e' || c == b'E' {
+            if got_e {
+                return false;
+            }
+            got_e = true;
+        }
+        if c == b'.' {
+            if got_decimal {
+                return false;
+            }
+            got_decimal = true;
+        }
+    }
+
+    got_decimal
+}
+
+/// Try converting an atom to a float. This accepts only values with a decimal (to distinguish from
+/// integers). Scientific notation is supported.
+fn atom_to_float(atom: &str) -> Option<f32> {
+    if !float_reject(atom.as_bytes()) {
+        None
+    } else {
+        atom.parse::<f32>().ok()
+    }
+}
+
+/// Try converting an Token atom to an object. This either succeeds or generates a parse error.
+fn atom_to_object(
+    source: &str,
+    span: &Span,
+    file: FileId,
+    revision: RevisionId,
+    st: &mut SymbolTable,
+) -> Result<Object, &'static str> {
+    let atom_str = &source[span.start as usize..span.end as usize];
+    let span_ref = SpanRef {
+        span: span.clone(),
+        file,
+        revision,
+    };
+
+    // integer
+    if let Some(i) = atom_to_int(atom_str.as_bytes()) {
+        return match i {
+            Ok(v) => match v {
+                Integer::Signed(x) => Ok(Object::make_sinteger(x, span_ref)),
+                Integer::Unsigned(x) => Ok(Object::make_uinteger(x, span_ref)),
+            },
+            Err(e) => Err(e),
+        };
+    }
+
+    // float
+    if let Some(i) = atom_to_float(atom_str) {
+        return Ok(Object::make_float(i, span_ref));
+    }
+
+    // symbol.
+    Ok(Object::make_symbol(st.intern(atom_str), span_ref))
+}
+
+/// Internal state of ListBuilder.
+struct InProgressList {
+    head_pair: Object,
+    tail_pair: PairId,
+}
+
+/// Helper to build a linked list in the reader.
+struct ListBuilder {
+    list: Option<InProgressList>,
+}
+
+impl ListBuilder {
+    /// Create an empty list.
+    pub fn new() -> Self {
+        Self { list: None }
+    }
+
+    /// Add an item to the back of the list.
+    pub fn push_back(&mut self, obj: Object, heap: &mut Heap) {
+        // TODO: decide how the spans should work -- currently each pair uses its car's span.
+        let span = obj.span.clone();
+        let next_pair_id = heap.pairs.alloc(Pair {
+            car: obj,
+            cdr: Object::empty_list(),
+        });
+        let next_pair = Object::make_pair(next_pair_id, span);
+
+        if let Some(list) = &mut self.list {
+            heap.pairs.get_mut(list.tail_pair).cdr = next_pair;
+            list.tail_pair = next_pair_id;
+        } else {
+            self.list = Some(InProgressList {
+                head_pair: next_pair,
+                tail_pair: next_pair_id,
+            });
+        }
+    }
+
+    /// Get the current list, destructive.
+    pub fn list(&mut self) -> Object {
+        self.list
+            .take()
+            .map(|x| x.head_pair)
+            .unwrap_or_else(Object::empty_list)
+    }
+
+    /// Get the current list, terminated with the given object rather than the standard empty list.
+    /// This is used for incomplete list notation like (a b . c)
+    pub fn incomplete_list(&mut self, last: Object, heap: &mut Heap) -> Object {
+        let list = self.list.take().unwrap();
+        heap.pairs.get_mut(list.tail_pair).cdr = last;
+        list.head_pair
+    }
 }
 
 impl Reader {
@@ -44,7 +528,7 @@ impl Reader {
             Entry::Vacant(e) => {
                 let id = FileId(u16::try_from(self.files.len()).unwrap());
                 e.insert(id);
-                self.files.push(File{
+                self.files.push(File {
                     contents: String::new(),
                     revision: RevisionId(0),
                     relative_path: PathBuf::from(relative_path),
@@ -54,24 +538,166 @@ impl Reader {
         }
     }
 
+    /// Get a &File from its FileId.
     pub fn file(&self, id: FileId) -> &File {
         &self.files[id.0 as usize]
     }
 
+    /// Get a &mut File from its FileId.
     pub fn file_mut(&mut self, id: FileId) -> &mut File {
         &mut self.files[id.0 as usize]
     }
 
-    pub fn update_file_contents(&mut self, id: FileId, new_contents: String) -> RevisionId {
+    pub fn update_file_contents(
+        &mut self,
+        id: FileId,
+        new_contents: String,
+    ) -> Result<ReadResult, String> {
         let file = self.file_mut(id);
-        let rev  = RevisionId(file.revision.0 + 1);
+        let rev = RevisionId(file.revision.0 + 1);
         file.revision = rev;
         file.contents = new_contents;
-        rev
+
+        Ok(ReadResult {
+            rev,
+            code: Object::empty_list(),
+        })
     }
 
-    pub fn update_file_from_disk(&mut self, id: FileId) -> Option<RevisionId> {
-        // construct the full path
-        None
+    pub fn update_file_from_disk(&mut self, id: FileId) -> Result<ReadResult, String> {
+        let file = self.file(id);
+        let full_path = self.root_path.join(&file.relative_path);
+        let file_contents = std::fs::read_to_string(&full_path)
+            .map_err(|x| format!("failed to read {}: {x}", full_path.display()))?;
+        self.update_file_contents(id, file_contents)
+    }
+
+    /*
+    fn parse(source: &str) -> Result<(), ParseError> {
+        struct Frame {
+            items: Vec<Object>,
+            root: bool,
+        }
+        let mut pos: usize = 0;
+        let mut stack: Vec<Frame> = Vec::new();
+        stack.push(Frame {
+            items: Vec::new(),
+            root: true,
+        });
+
+        loop {
+            let tok = next_token(source, pos)?;
+
+            match tok.kind {
+                TokenKind::OpenParen => {
+                    stack.push(Frame {
+                        items: Vec::new(),
+                        root: false,
+                    });
+                }
+                TokenKind::CloseParen => {
+                    // worst case this pops the root frame, should always be at least one frame
+                    // here.
+                    let f = stack.pop().unwrap();
+                    if f.root {
+                        return Err(ParseError {
+                            err: "unexpected close paren.",
+                            span: tok.span,
+                        });
+                    }
+
+                }
+            }
+
+            pos = tok.span.end as usize;
+        }
+
+        Ok(())
+    }
+    */
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_float_parse() {
+        assert_eq!(atom_to_float("1.234"), Some(1.234));
+        assert_eq!(atom_to_float("-1.234"), Some(-1.234));
+        assert_eq!(atom_to_float("-.234"), Some(-0.234));
+        assert_eq!(atom_to_float(".234"), Some(0.234));
+        assert_eq!(atom_to_float("1.23e4"), Some(1.23e4));
+        assert_eq!(atom_to_float("-1.23E4"), Some(-1.23E4));
+        assert_eq!(atom_to_float("1.23.4"), None);
+        assert_eq!(atom_to_float("1234"), None);
+        assert_eq!(atom_to_float("1.234ee"), None);
+    }
+
+    #[test]
+    fn test_integer_parse() {
+        let si = |x| -> Option<Result<Integer, &'static str>> { Some(Ok(Integer::Signed(x))) };
+
+        let ui = |x| -> Option<Result<Integer, &'static str>> { Some(Ok(Integer::Unsigned(x))) };
+
+        assert_eq!(atom_to_int("0".as_bytes()), si(0));
+        assert_eq!(atom_to_int("1".as_bytes()), si(1));
+        assert_eq!(atom_to_int("-3".as_bytes()), si(-3));
+        assert_eq!(
+            atom_to_int("9223372036854775807".as_bytes()),
+            si(9223372036854775807)
+        );
+        assert!(atom_to_int("9223372036854775808".as_bytes()).is_some_and(|x| x.is_err()));
+        assert_eq!(
+            atom_to_int("-9223372036854775807".as_bytes()),
+            si(-9223372036854775807)
+        );
+        assert_eq!(
+            atom_to_int("-9223372036854775808".as_bytes()),
+            si(-9223372036854775808)
+        );
+        assert!(atom_to_int("-9223372036854775809".as_bytes()).is_some_and(|x| x.is_err()));
+        assert_eq!(atom_to_int("1a".as_bytes()), None);
+
+        // hex
+        assert_eq!(atom_to_int("#xc".as_bytes()), ui(12));
+        assert_eq!(atom_to_int("#x0001C".as_bytes()), ui(28));
+        assert_eq!(atom_to_int("#x0".as_bytes()), ui(0));
+        assert_eq!(atom_to_int("#xffffffffffffffff".as_bytes()), ui(u64::MAX));
+        assert_eq!(
+            atom_to_int("#xfffffffffffffffE".as_bytes()),
+            ui(u64::MAX - 1)
+        );
+        assert_eq!(atom_to_int("#x".as_bytes()), None);
+        assert!(atom_to_int("#xg".as_bytes()).is_some_and(|x| x.is_err()));
+        assert!(atom_to_int("#x10000000000000000".as_bytes()).is_some_and(|x| x.is_err()));
+        assert!(atom_to_int("#x-1".as_bytes()).is_some_and(|x| x.is_err()));
+        assert!(atom_to_int("#x1.".as_bytes()).is_some_and(|x| x.is_err()));
+
+        // binary
+        assert_eq!(atom_to_int("#b0".as_bytes()), ui(0));
+        assert_eq!(atom_to_int("#b1".as_bytes()), ui(1));
+        assert_eq!(atom_to_int("#b1001".as_bytes()), ui(9));
+        assert_eq!(
+            atom_to_int(
+                "#b1111111111111111111111111111111111111111111111111111111111111111".as_bytes()
+            ),
+            ui(u64::MAX)
+        );
+        assert_eq!(
+            atom_to_int(
+                "#b1111111111111111111111111111111111111111111111111111111111111110".as_bytes()
+            ),
+            ui(u64::MAX - 1)
+        );
+        assert!(
+            atom_to_int(
+                "#b10000000000000000000000000000000000000000000000000000000000000000".as_bytes()
+            )
+            .is_some_and(|x| x.is_err())
+        );
+        assert!(atom_to_int("#b-1".as_bytes()).is_some_and(|x| x.is_err()));
+
+        assert_eq!(atom_to_int("#j123".as_bytes()), None);
     }
 }

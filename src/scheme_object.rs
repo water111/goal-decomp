@@ -20,7 +20,7 @@ struct StringId(u32);
 /// GOOS pairs are mutable and have reference semantics.
 /// A pair is represented by an index into the pair arena.
 #[derive(Clone, Copy)]
-struct PairId(u32);
+pub struct PairId(u32);
 
 /// GOOS closures (functions, including anonymous lambdas) also use an arena
 /// since they have reference semantics and need garbage collection.
@@ -43,9 +43,10 @@ enum Symbol {
 
 /// GOOS object enum.
 #[derive(Clone, Copy)]
-enum Value {
+pub enum Value {
     EmptyList,
-    Integer(i64),
+    SInteger(i64),
+    UInteger(u64),
     Symbol(Symbol),
     Float(f32),
     String(StringId),
@@ -57,15 +58,15 @@ enum Value {
 
 /// GOOS object with an optional reference to where it came from.
 /// The current implementation isn't great on size, but it's simple.
-struct Object {
-    value: Value,
-    span: Option<SpanRef>,
+pub struct Object {
+    pub value: Value,
+    pub span: Option<SpanRef>,
 }
 
 /// Arena-allocated and GC'd pair.
-struct Pair {
-    car: Object,
-    cdr: Object,
+pub struct Pair {
+    pub car: Object,
+    pub cdr: Object,
 }
 
 /// Arena-allocated and GC'd environment.
@@ -95,15 +96,15 @@ enum Slot<Id, T> {
 }
 
 /// Arena allocator with free-list.
-struct Arena<Id: ArenaId, T> {
+pub struct Arena<Id: ArenaId, T> {
     slots: Vec<Slot<Id, T>>,
     first_free: Option<Id>,
     allocated_count: usize,
 }
 
 /// Arenas for GOOS objects.
-struct Heap {
-    pairs: Arena<PairId, Pair>,
+pub struct Heap {
+    pub pairs: Arena<PairId, Pair>,
     strings: Arena<StringId, String>,
     envs: Arena<EnvId, Environment>,
     closures: Arena<ClosureId, Closure>,
@@ -189,7 +190,7 @@ impl<Id: ArenaId, T> Arena<Id, T> {
     }
 
     /// Get a mutable reference to a T from the arena by id.
-    fn get_mut(&mut self, i: Id) -> &mut T {
+    pub fn get_mut(&mut self, i: Id) -> &mut T {
         match &mut self.slots[i.index()] {
             Slot::Live { value, .. } => value,
             Slot::Free(_) => unreachable!(),
@@ -249,7 +250,8 @@ impl Heap {
         while let Some(x) = work.pop() {
             match x {
                 Value::EmptyList => (),
-                Value::Integer(_) => (),
+                Value::SInteger(_) => (),
+                Value::UInteger(_) => (),
                 Value::Symbol(_) => (),
                 Value::Float(_) => (),
                 Value::Builtin(_) => (),
@@ -293,5 +295,55 @@ impl Heap {
 
         // next threshold set as 2x the surviving count.
         self.next_gc = Heap::MIN_GC.max(self.allocated_count() * 2);
+    }
+}
+
+impl Object {
+
+    pub fn make_sinteger(value: i64, span: SpanRef) -> Self {
+        Self {
+            value: Value::SInteger(value),
+            span: Some(span),
+        }
+    }
+
+    pub fn make_uinteger(value: u64, span: SpanRef) -> Self {
+        Self {
+            value: Value::UInteger(value),
+            span: Some(span),
+        }
+    }
+
+    pub fn make_float(value: f32, span: SpanRef) -> Self {
+        Self {
+            value: Value::Float(value),
+            span: Some(span),
+        }
+    }
+
+    pub fn make_symbol(value: SymId, span: SpanRef) -> Self {
+        Self {
+            value: Value::Symbol(Symbol::Interned(value)),
+            span: Some(span),
+        }
+    }
+
+    pub fn make_pair(value: PairId, span: Option<SpanRef>) -> Self {
+        Self {
+            value: Value::Pair(value),
+            span,
+        }
+    }
+
+    pub fn alloc_pair(car: Object, cdr: Object, heap: &mut Heap, span: Option<SpanRef>) -> Self {
+        Self::make_pair(heap.pairs.alloc(Pair { car, cdr }), span)
+    }
+
+    // TODO remove this
+    pub fn empty_list() -> Self {
+        Object {
+            value: Value::EmptyList,
+            span: None,
+        }
     }
 }
