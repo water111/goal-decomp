@@ -33,6 +33,7 @@ fn make_data_words(seg: &goalc::Segment) -> Vec<LinkedWord> {
 }
 
 fn objdump(obj: &goalc::ObjectFile) {
+    let op_table = goalc::OpcodeTable::new();
     let mut out = String::new();
     let mut labels = BTreeSet::<Label>::new();
     let mut segment_words: Vec<Vec<LinkedWord>> =
@@ -51,6 +52,31 @@ fn objdump(obj: &goalc::ObjectFile) {
     }
 
     // find functions
+    for (seg_idx, segment) in segment_words.iter_mut().enumerate() {
+        let mut in_func = false;
+        let mut got_jr_ra = false;
+        for i in 0..segment.len() {
+            let word = &mut segment[i];
+            if in_func {
+                word.in_function = true;
+            }
+            match word.link {
+                WordLink::Type(i) => {
+                    if obj.segments[seg_idx].types[i].name == "function" {
+                        in_func = true;
+                    }
+                }
+                _ => (),
+            }
+            if got_jr_ra {
+                in_func = false;
+                got_jr_ra = false;
+            }
+            if word.value == 0x03e00008 {
+                got_jr_ra = true;
+            }
+        }
+    }
 
     // establish labels
     for (i, segment) in obj.segments.iter().enumerate() {
@@ -107,7 +133,20 @@ fn objdump(obj: &goalc::ObjectFile) {
             }
 
             match word.link {
-                WordLink::None => writeln!(out, "  .word 0x{:08x}", word.value).unwrap(),
+                WordLink::None => {
+                    if word.in_function {
+                        writeln!(
+                            out,
+                            "  {}",
+                            op_table
+                                .disassemble_instr(word.value)
+                                .unwrap_or_else(|x| format!("Err: {}", x))
+                        )
+                        .unwrap()
+                    } else {
+                        writeln!(out, "  .word 0x{:08x}", word.value).unwrap()
+                    }
+                }
                 WordLink::Type(i) => writeln!(out, "  .type {}", segment.types[i].name).unwrap(),
                 WordLink::Pointer(label) => {
                     let (label_id, byte_offset) = label_id_offset(label.0, label.1);

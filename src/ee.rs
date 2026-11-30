@@ -1,3 +1,5 @@
+use std::fmt::Write;
+
 #[derive(Debug, Clone, Copy)]
 pub enum Opcode {
     Add,
@@ -458,12 +460,231 @@ pub enum RegKind {
 }
 
 pub struct Gpr(u8);
+
+impl Gpr {
+    pub const COUNT: usize = 32;
+    pub const NAMES: &'static [&'static str] = &[
+        "r0", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6",
+        "t7", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp",
+        "fp", "ra",
+    ];
+
+    fn from_index(idx: usize) -> Result<Gpr, String> {
+        if idx < Self::COUNT {
+            Ok(Gpr(idx as u8))
+        } else {
+            Err(format!("GPR index {} is out of bounds.", idx))
+        }
+    }
+
+    fn name(self) -> &'static str {
+        Self::NAMES[self.0 as usize]
+    }
+}
+
 pub struct Fpr(u8);
-struct Cop0Reg(u8);
+
+impl Fpr {
+    pub const COUNT: usize = 32;
+    pub const NAMES: &'static [&'static str] = &[
+        "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13",
+        "f14", "f15", "f16", "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "f25", "f26",
+        "f27", "f28", "f29", "f30", "f31",
+    ];
+
+    fn from_index(idx: usize) -> Result<Fpr, String> {
+        if idx < Self::COUNT {
+            Ok(Fpr(idx as u8))
+        } else {
+            Err(format!("FPR index {} is out of bounds.", idx))
+        }
+    }
+
+    fn name(self) -> &'static str {
+        Self::NAMES[self.0 as usize]
+    }
+}
+pub struct Cop0Reg(u8);
+
+impl Cop0Reg {
+    pub const COUNT: usize = 32;
+    pub const INFO: &'static [Option<&'static str>] = &[
+        Some("Index"),
+        Some("Random"),
+        Some("EntryLo0"),
+        Some("EntryLo1"),
+        Some("Context"),
+        Some("PageMask"),
+        Some("Wired"),
+        None,
+        Some("BadVAddr"),
+        Some("Count"),
+        Some("EntryHi"),
+        Some("Compare"),
+        Some("Status"),
+        Some("Cause"),
+        Some("EPC"),
+        Some("PRId"),
+        Some("Config"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some("BadPAddr"),
+        None, //Some("Debug"),
+        None, //Some("Perf"),
+        None,
+        None,
+        Some("TagLo"),
+        Some("TagHi"),
+        Some("ErrorEPC"),
+        None,
+    ];
+
+    pub fn from_index(idx: usize) -> Result<Cop0Reg, String> {
+        if idx < Self::COUNT {
+            let info = Self::INFO[idx];
+            match info {
+                Some(_) => Ok(Cop0Reg(idx as u8)),
+                None => Err(format!("COP0 register index {} is not valid.", idx)),
+            }
+        } else {
+            Err(format!("COP0 register index {} is out of bounds.", idx))
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::INFO[self.0 as usize].unwrap()
+    }
+}
+
+pub struct PcReg(u8);
+
+impl PcReg {
+    pub const COUNT: usize = 2;
+    pub const NAMES: &'static [&'static str] = &["PCR0", "PCR1"];
+
+    pub fn from_index(idx: usize) -> Result<PcReg, String> {
+        if idx < Self::COUNT {
+            Ok(PcReg(idx as u8))
+        } else {
+            Err(format!("PcReg index {} is out of bounds.", idx))
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::NAMES[self.0 as usize]
+    }
+}
+
+pub struct FpcReg(u8);
+
+impl FpcReg {
+    pub fn from_index(idx: usize) -> Result<FpcReg, String> {
+        if idx == 0 || idx == 31 {
+            Ok(FpcReg(idx as u8))
+        } else {
+            Err(format!("FpcReg index {} is invalid", idx))
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self.0 {
+            0 => "FCR0",
+            31 => "FCR31",
+            _ => panic!(),
+        }
+    }
+}
+
+pub struct ViReg(u8);
+
+impl ViReg {
+    pub const COUNT: usize = 32;
+    pub const INFO: &'static [Option<&'static str>] = &[
+        Some("vi00"),
+        Some("vi01"),
+        Some("vi02"),
+        Some("vi03"),
+        Some("vi04"),
+        Some("vi05"),
+        Some("vi06"),
+        Some("vi07"),
+        Some("vi08"),
+        Some("vi09"),
+        Some("vi10"),
+        Some("vi11"),
+        Some("vi12"),
+        Some("vi13"),
+        Some("vi14"),
+        Some("vi15"),
+        Some("Status"),
+        Some("MAC"),
+        Some("Clipping"),
+        None,
+        Some("R"),
+        Some("I"),
+        Some("Q"),
+        None,
+        None,
+        None,
+        Some("TPC"),
+        Some("CMSAR0"),
+        Some("FBRST"),
+        Some("VPU-STAT"),
+        None,
+        Some("CMSAR1"),
+    ];
+    pub fn from_index(idx: usize) -> Result<ViReg, String> {
+        if idx < Self::COUNT {
+            let info = Self::INFO[idx];
+            match info {
+                Some(_) => Ok(ViReg(idx as u8)),
+                None => Err(format!("Vi register index {} is not valid.", idx)),
+            }
+        } else {
+            Err(format!("Vi register index {} is out of bounds.", idx))
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::INFO[self.0 as usize].unwrap()
+    }
+}
+
+pub struct VfReg(u8);
+
+impl VfReg {
+    pub const COUNT: usize = 32;
+    pub const NAMES: &'static [&'static str] = &[
+        "vf00", "vf01", "vf02", "vf03", "vf04", "vf05", "vf06", "vf07", "vf08", "vf09", "vf10",
+        "vf11", "vf12", "vf13", "vf14", "vf15", "vf16", "vf17", "vf18", "vf19", "vf20", "vf21",
+        "vf22", "vf23", "vf24", "vf25", "vf26", "vf27", "vf28", "vf29", "vf30", "vf31",
+    ];
+
+    fn from_index(idx: usize) -> Result<VfReg, String> {
+        if idx < Self::COUNT {
+            Ok(VfReg(idx as u8))
+        } else {
+            Err(format!("VF register index {} is out of bounds.", idx))
+        }
+    }
+
+    fn name(self) -> &'static str {
+        Self::NAMES[self.0 as usize]
+    }
+}
 
 pub enum Register {
     Gpr(Gpr),
     Fpr(Fpr),
+    Cop0(Cop0Reg),
+    Pc(PcReg),
+    Fpc(FpcReg),
+    Vi(ViReg),
+    Vf(VfReg),
 }
 
 #[derive(Debug)]
@@ -505,7 +726,7 @@ pub enum Immediate {
     Lane(Lane),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum FixedKind {
     I,
     Q,
@@ -537,6 +758,11 @@ pub struct OpcodeInfo {
     encoding_mask: u32,
     encoding: u32,
     operands: Vec<OperandInfo>,
+}
+
+pub struct Instruction {
+    opcode: Opcode,
+    operands: Vec<Operand>,
 }
 
 // Encoding helpers
@@ -2132,10 +2358,86 @@ impl OpcodeTable {
         let info = self.info(op);
 
         if info.encoding != (info.encoding_mask & instr) {
-            Err(format!("Invalid encoding for {}: 0x{:x}", info.mips_name, instr))
+            Err(format!(
+                "Invalid encoding for {}: 0x{:x}",
+                info.mips_name, instr
+            ))
         } else {
             Ok(op)
         }
+    }
+
+    fn decode_immediate(&self, value: u32, info: &ImmediateKind) -> Result<Immediate, String> {
+        Err("nyi".to_owned())
+    }
+
+    fn decode_register(&self, value: u32, info: &RegKind) -> Result<Register, String> {
+        let value = value as usize;
+        Ok(match info {
+            RegKind::Cop0 => Register::Cop0(Cop0Reg::from_index(value)?),
+            RegKind::Fpc => Register::Fpc(FpcReg::from_index(value)?),
+            RegKind::Gpr => Register::Gpr(Gpr::from_index(value)?),
+            RegKind::Fpr => Register::Fpr(Fpr::from_index(value)?),
+            RegKind::Pc => Register::Pc(PcReg::from_index(value)?),
+            RegKind::Vf => Register::Vf(VfReg::from_index(value)?),
+            RegKind::Vi => Register::Vi(ViReg::from_index(value)?),
+        })
+    }
+
+    fn decode_operand(&self, instr: u32, info: &OperandInfo) -> Result<Operand, String> {
+        let value = decode(instr, &info.field);
+        match &info.kind {
+            OperandKind::Fixed(f) => {
+                assert!(info.field.length == 0);
+                Ok(Operand::Fixed(*f))
+            }
+            OperandKind::Immediate(kind) => {
+                Ok(Operand::Immediate(self.decode_immediate(value, kind)?))
+            }
+            OperandKind::Register { kind, .. } => {
+                Ok(Operand::Register(self.decode_register(value, kind)?))
+            }
+        }
+    }
+
+    pub fn decode_instr(&self, instr: u32) -> Result<Instruction, String> {
+        let op = self.decode_op(instr)?;
+        let info = self.info(op);
+
+        Ok(Instruction {
+            opcode: op,
+            operands: info
+                .operands
+                .iter()
+                .map(|x| self.decode_operand(instr, x))
+                .collect::<Result<Vec<_>, _>>()?,
+        })
+    }
+
+    pub fn disassemble_instr(&self, instr: u32) -> Result<String, String> {
+        let decoded = self.decode_instr(instr)?;
+        let info = self.info(decoded.opcode);
+        let mut ret = String::new();
+        let mut first = true;
+
+        write!(&mut ret, "{}", info.mips_name).unwrap();
+
+        for operand in &decoded.operands {
+            if first {
+                first = false;
+            } else {
+                ret.push(',');
+            }
+            ret.push(' ');
+
+            match operand {
+                Operand::Fixed(f) => (),
+                Operand::Immediate(x) => (),
+                Operand::Register(x) => (),
+            }
+        }
+
+        Ok(ret)
     }
 
     fn info(&self, op: Opcode) -> &OpcodeInfo {
