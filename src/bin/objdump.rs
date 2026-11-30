@@ -3,6 +3,8 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::{env, fs, process::ExitCode};
 
+use goalc::Opcode;
+
 type Label = (u8, u32); // segment index, word offset
 
 enum WordLink {
@@ -11,6 +13,8 @@ enum WordLink {
     Pointer((u8, u32)),     // segment index, byte offset
     Lo16Pointer((u8, u32)), // segment index, byte offset
     Hi16Pointer((u8, u32)), // segment index, byte offset
+    SymOffset(usize),
+    Symbol(usize),
 }
 
 struct LinkedWord {
@@ -47,6 +51,18 @@ fn objdump(obj: &goalc::ObjectFile) {
                 let word = &mut words[*offset as usize / 4];
                 assert!(matches!(word.link, WordLink::None));
                 word.link = WordLink::Type(j);
+            }
+        }
+        for (j, symbollink) in segment.symbols.iter().enumerate() {
+            for link in &symbollink.links {
+                assert!((link.offset & 3) == 0);
+                let word = &mut words[link.offset as usize / 4];
+                assert!(matches!(word.link, WordLink::None));
+                if link.offset_from_st {
+                    word.link = WordLink::SymOffset(j);
+                } else {
+                    word.link = WordLink::Symbol(j);
+                }
             }
         }
     }
@@ -110,8 +126,15 @@ fn objdump(obj: &goalc::ObjectFile) {
         segment_words[segment as usize][word_idx as usize].label_id = Some(label_id);
     }
 
+    const SEG_ORDER: &'static [usize] = &[
+        goalc::TOP_LEVEL_SEGMENT,
+        goalc::DEBUG_SEGMENT,
+        goalc::MAIN_SEGMENT,
+    ];
+
     // final pass to write
-    for (i, segment) in obj.segments.iter().enumerate() {
+    for &i in SEG_ORDER {
+        let segment = &obj.segments[i];
         // segment name
         writeln!(out, ".segment {}", goalc::segment_nickname(i).unwrap()).unwrap();
         // type method counts
@@ -148,6 +171,51 @@ fn objdump(obj: &goalc::ObjectFile) {
                     }
                 }
                 WordLink::Type(i) => writeln!(out, "  .type {}", segment.types[i].name).unwrap(),
+                WordLink::Symbol(i) => {
+                    writeln!(out, "  .symbol {}", segment.symbols[i].name).unwrap()
+                }
+                WordLink::SymOffset(i) => {
+                    assert!(word.in_function);
+                    let op = op_table.decode_instr(word.value);
+                    match op {
+                        Ok(o) => {
+                            match o.opcode {
+                                Opcode::Sw | Opcode::Lw => {
+                                    writeln!(
+                                        out,
+                                        "  {} {}, {}({})",
+                                        op_table.info(o.opcode).mips_name,
+                                        o.operands[0],
+                                        segment.symbols[i].name,
+                                        o.operands[2]
+                                    )
+                                    .unwrap();
+                                }
+                                Opcode::Daddiu => {
+                                    writeln!(
+                                        out,
+                                        "  {} {}, {}, {}",
+                                        op_table.info(o.opcode).mips_name,
+                                        o.operands[0],
+                                        o.operands[1],
+                                        segment.symbols[i].name,
+                                    )
+                                    .unwrap();
+                                }
+                                _ => {
+                                    writeln!(
+                                    out,
+                                    "Unexpected instruction for 16-bit pointer link: 0x{:x} - {}",
+                                    word.value,
+                                    op_table.disassemble_instr(word.value).unwrap_or_else(|_| "Err2".to_owned())
+                                )
+                                .unwrap();
+                                }
+                            }
+                        }
+                        Err(e) => writeln!(out, "Err (lo16 ptr): {}", e).unwrap(),
+                    }
+                }
                 WordLink::Pointer(label) => {
                     let (label_id, byte_offset) = label_id_offset(label.0, label.1);
                     if byte_offset == 0 {
@@ -159,24 +227,64 @@ fn objdump(obj: &goalc::ObjectFile) {
                 WordLink::Lo16Pointer(label) => {
                     let (label_id, byte_offset) = label_id_offset(label.0, label.1);
                     assert_eq!(byte_offset, 0);
-                    writeln!(
-                        out,
-                        "  .half 0x{:04x} .half lo16(L{})",
-                        word.value >> 16,
-                        label_id
-                    )
-                    .unwrap();
+                    if word.in_function {
+                        let op = op_table.decode_instr(word.value);
+                        match op {
+                            Ok(o) => {
+                                match o.opcode {
+                                    Opcode::Ori => {
+                                        writeln!(
+                                            out,
+                                            "  ori {}, {}, L{}",
+                                            o.operands[0], o.operands[1], label_id
+                                        )
+                                        .unwrap();
+                                    }
+                                    _ => {
+                                        writeln!(out, "Unexpected instruction for 16-bit pointer link: 0x{:x}", word.value).unwrap();
+                                    }
+                                }
+                            }
+                            Err(e) => writeln!(out, "Err (lo16 ptr): {}", e).unwrap(),
+                        }
+                    } else {
+                        writeln!(
+                            out,
+                            "  .half 0x{:04x} .half lo16(L{})",
+                            word.value >> 16,
+                            label_id
+                        )
+                        .unwrap();
+                    }
                 }
                 WordLink::Hi16Pointer(label) => {
                     let (label_id, byte_offset) = label_id_offset(label.0, label.1);
                     assert_eq!(byte_offset, 0);
-                    writeln!(
-                        out,
-                        "  .half 0x{:04x} .half hi16(L{})",
-                        word.value >> 16,
-                        label_id
-                    )
-                    .unwrap();
+                    if word.in_function {
+                        let op = op_table.decode_instr(word.value);
+                        match op {
+                            Ok(o) => {
+                                match o.opcode {
+                                    Opcode::Lui => {
+                                        writeln!(out, "  lui {}, L{}", o.operands[0], label_id)
+                                            .unwrap();
+                                    }
+                                    _ => {
+                                        writeln!(out, "Unexpected instruction for 16-bit pointer link: 0x{:x}", word.value).unwrap();
+                                    }
+                                }
+                            }
+                            Err(e) => writeln!(out, "Err: {}", e).unwrap(),
+                        }
+                    } else {
+                        writeln!(
+                            out,
+                            "  .half 0x{:04x} .half hi16(L{})",
+                            word.value >> 16,
+                            label_id
+                        )
+                        .unwrap();
+                    }
                 }
             }
         }

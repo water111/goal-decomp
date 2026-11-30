@@ -1,5 +1,9 @@
+use core::fmt;
 use std::fmt::Write;
 
+use crate::ImmediateKind::AddrOffsetI16;
+
+/// EE Opcodes. These are all the opcodes recognized by the EE.
 #[derive(Debug, Clone, Copy)]
 pub enum Opcode {
     Add,
@@ -477,8 +481,14 @@ impl Gpr {
         }
     }
 
-    fn name(self) -> &'static str {
+    fn name(&self) -> &'static str {
         Self::NAMES[self.0 as usize]
+    }
+}
+
+impl fmt::Display for Gpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -500,8 +510,14 @@ impl Fpr {
         }
     }
 
-    fn name(self) -> &'static str {
+    fn name(&self) -> &'static str {
         Self::NAMES[self.0 as usize]
+    }
+}
+
+impl fmt::Display for Fpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
     }
 }
 pub struct Cop0Reg(u8);
@@ -555,8 +571,14 @@ impl Cop0Reg {
         }
     }
 
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> &'static str {
         Self::INFO[self.0 as usize].unwrap()
+    }
+}
+
+impl fmt::Display for Cop0Reg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -574,8 +596,14 @@ impl PcReg {
         }
     }
 
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> &'static str {
         Self::NAMES[self.0 as usize]
+    }
+}
+
+impl fmt::Display for PcReg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -590,12 +618,18 @@ impl FpcReg {
         }
     }
 
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> &'static str {
         match self.0 {
             0 => "FCR0",
             31 => "FCR31",
             _ => panic!(),
         }
+    }
+}
+
+impl fmt::Display for FpcReg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -649,8 +683,14 @@ impl ViReg {
         }
     }
 
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> &'static str {
         Self::INFO[self.0 as usize].unwrap()
+    }
+}
+
+impl fmt::Display for ViReg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -672,8 +712,14 @@ impl VfReg {
         }
     }
 
-    fn name(self) -> &'static str {
+    fn name(&self) -> &'static str {
         Self::NAMES[self.0 as usize]
+    }
+}
+
+impl fmt::Display for VfReg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -687,6 +733,20 @@ pub enum Register {
     Vf(VfReg),
 }
 
+impl fmt::Display for Register {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Register::Gpr(r) => fmt::Display::fmt(r, f),
+            Register::Fpr(r) => fmt::Display::fmt(r, f),
+            Register::Cop0(r) => fmt::Display::fmt(r, f),
+            Register::Pc(r) => fmt::Display::fmt(r, f),
+            Register::Fpc(r) => fmt::Display::fmt(r, f),
+            Register::Vi(r) => fmt::Display::fmt(r, f),
+            Register::Vf(r) => fmt::Display::fmt(r, f),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum RegAccess {
     Read,
@@ -697,6 +757,7 @@ pub enum RegAccess {
 #[derive(Debug)]
 pub enum ImmediateKind {
     I16,
+    AddrOffsetI16,
     U16,
     BranchTarget,
     U20,
@@ -717,6 +778,7 @@ pub enum Lane {
 
 pub enum Immediate {
     I16(i16),
+    AddrOffsetI16(i16),
     U16(u16),
     BranchTarget(u16),
     U20(u32),
@@ -726,12 +788,58 @@ pub enum Immediate {
     Lane(Lane),
 }
 
+impl fmt::Display for Immediate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Immediate::I16(x) => write!(f, "{}", x),
+            Immediate::AddrOffsetI16(x) => write!(f, "{}", x),
+            Immediate::U16(x) => write!(f, "{}", x),
+            Immediate::BranchTarget(x) => write!(f, "{}", x),
+            Immediate::U20(x) => write!(f, "{}", x),
+            Immediate::ShiftAmount(x) => write!(f, "{}", x),
+            Immediate::JumpAddress(x) => write!(f, "{}", x),
+            Immediate::LaneMask { x, y, z, w } => {
+                if *x {
+                    f.write_char('x')?;
+                }
+                if *y {
+                    f.write_char('y')?;
+                }
+                if *z {
+                    f.write_char('z')?;
+                }
+                if *w {
+                    f.write_char('w')?;
+                }
+                fmt::Result::Ok(())
+            }
+            Immediate::Lane(l) => match l {
+                Lane::X => f.write_char('x'),
+                Lane::Y => f.write_char('y'),
+                Lane::Z => f.write_char('z'),
+                Lane::W => f.write_char('w'),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum FixedKind {
     I,
     Q,
     Acc,
     R,
+}
+
+impl fmt::Display for FixedKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Acc => f.write_str("acc"),
+            Self::I => f.write_char('I'),
+            Self::Q => f.write_char('Q'),
+            Self::R => f.write_char('R'),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -747,6 +855,16 @@ pub enum Operand {
     Fixed(FixedKind),
 }
 
+impl fmt::Display for Operand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fixed(r) => fmt::Display::fmt(r, f),
+            Self::Immediate(r) => fmt::Display::fmt(r, f),
+            Self::Register(r) => fmt::Display::fmt(r, f),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct OperandInfo {
     kind: OperandKind,
@@ -754,15 +872,15 @@ pub struct OperandInfo {
 }
 
 pub struct OpcodeInfo {
-    mips_name: &'static str,
+    pub mips_name: &'static str,
     encoding_mask: u32,
     encoding: u32,
     operands: Vec<OperandInfo>,
 }
 
 pub struct Instruction {
-    opcode: Opcode,
-    operands: Vec<Operand>,
+    pub opcode: Opcode,
+    pub operands: Vec<Operand>,
 }
 
 // Encoding helpers
@@ -1719,6 +1837,22 @@ fn drt_srs_imm16(mips_name: &'static str, code: Op, k: ImmediateKind) -> OpcodeI
     }
 }
 
+fn drt_ai16_srs(mips_name: &'static str, code: Op) -> OpcodeInfo {
+    OpcodeInfo {
+        mips_name,
+        encoding_mask: mask(&OP_FIELD),
+        encoding: encode(&OP_FIELD, code as u32),
+        operands: vec![
+            dst_gpr(RT_FIELD),
+            OperandInfo {
+                kind: OperandKind::Immediate(AddrOffsetI16),
+                field: LOW16_FIELD,
+            },
+            src_gpr(RS_FIELD),
+        ],
+    }
+}
+
 fn drt_srs_i16(mips_name: &'static str, code: Op) -> OpcodeInfo {
     drt_srs_imm16(mips_name, code, ImmediateKind::I16)
 }
@@ -1815,6 +1949,22 @@ fn srt_srs_i16(mips_name: &'static str, code: Op) -> OpcodeInfo {
                 kind: OperandKind::Immediate(ImmediateKind::I16),
                 field: LOW16_FIELD,
             },
+        ],
+    }
+}
+
+fn srt_ai16_srs(mips_name: &'static str, code: Op) -> OpcodeInfo {
+    OpcodeInfo {
+        mips_name,
+        encoding_mask: mask(&OP_FIELD),
+        encoding: encode(&OP_FIELD, code as u32),
+        operands: vec![
+            src_gpr(RT_FIELD),
+            OperandInfo {
+                kind: OperandKind::Immediate(ImmediateKind::AddrOffsetI16),
+                field: LOW16_FIELD,
+            },
+            src_gpr(RS_FIELD),
         ],
     }
 }
@@ -2368,7 +2518,14 @@ impl OpcodeTable {
     }
 
     fn decode_immediate(&self, value: u32, info: &ImmediateKind) -> Result<Immediate, String> {
-        Err("nyi".to_owned())
+        match info {
+            ImmediateKind::I16 => Ok(Immediate::I16(value as i16)),
+            ImmediateKind::AddrOffsetI16 => Ok(Immediate::AddrOffsetI16(value as i16)),
+            ImmediateKind::U16 => Ok(Immediate::U16(value as u16)),
+            ImmediateKind::ShiftAmount => Ok(Immediate::ShiftAmount(value as u8)),
+            ImmediateKind::BranchTarget => Ok(Immediate::BranchTarget(value as u16)),
+            _ => Err("nyi".to_owned()),
+        }
     }
 
     fn decode_register(&self, value: u32, info: &RegKind) -> Result<Register, String> {
@@ -2419,28 +2576,38 @@ impl OpcodeTable {
         let info = self.info(decoded.opcode);
         let mut ret = String::new();
         let mut first = true;
+        let mut base = false;
 
         write!(&mut ret, "{}", info.mips_name).unwrap();
 
         for operand in &decoded.operands {
-            if first {
-                first = false;
+            if base {
+                ret.push('(');
             } else {
-                ret.push(',');
+                if first {
+                    first = false;
+                } else {
+                    ret.push(',');
+                }
+                ret.push(' ');
             }
-            ret.push(' ');
 
-            match operand {
-                Operand::Fixed(f) => (),
-                Operand::Immediate(x) => (),
-                Operand::Register(x) => (),
+            ret.push_str(operand.to_string().as_str());
+
+            if matches!(operand, Operand::Immediate(Immediate::AddrOffsetI16(_))) {
+                base = true;
+            } else {
+                if base {
+                    base = false;
+                    ret.push(')');
+                }
             }
         }
 
         Ok(ret)
     }
 
-    fn info(&self, op: Opcode) -> &OpcodeInfo {
+    pub fn info(&self, op: Opcode) -> &OpcodeInfo {
         &self.ops[op as usize]
     }
 
@@ -2502,18 +2669,18 @@ impl OpcodeTable {
         def(Opcode::Jalr, drd_srs_s("jalr", SpOp::Jalr));
         def(Opcode::Jr, srs_s("jr", SpOp::Jr));
 
-        def(Opcode::Lb, drt_srs_i16("lb", Op::Lb));
-        def(Opcode::Lbu, drt_srs_i16("lbu", Op::Lbu));
-        def(Opcode::Ld, drt_srs_i16("ld", Op::Ld));
-        def(Opcode::Ldl, drt_srs_i16("ldl", Op::Ldl));
-        def(Opcode::Ldr, drt_srs_i16("ldr", Op::Ldr));
-        def(Opcode::Lh, drt_srs_i16("lh", Op::Lh));
-        def(Opcode::Lhu, drt_srs_i16("lhu", Op::Lhu));
+        def(Opcode::Lb, drt_ai16_srs("lb", Op::Lb));
+        def(Opcode::Lbu, drt_ai16_srs("lbu", Op::Lbu));
+        def(Opcode::Ld, drt_ai16_srs("ld", Op::Ld));
+        def(Opcode::Ldl, drt_ai16_srs("ldl", Op::Ldl));
+        def(Opcode::Ldr, drt_ai16_srs("ldr", Op::Ldr));
+        def(Opcode::Lh, drt_ai16_srs("lh", Op::Lh));
+        def(Opcode::Lhu, drt_ai16_srs("lhu", Op::Lhu));
         def(Opcode::Lui, drt_i16("lui", Op::Lui));
-        def(Opcode::Lw, drt_srs_i16("lw", Op::Lw));
-        def(Opcode::Lwl, drt_srs_i16("lwl", Op::Lwl));
-        def(Opcode::Lwr, drt_srs_i16("lwr", Op::Lwr));
-        def(Opcode::Lwu, drt_srs_i16("lwu", Op::Lwu));
+        def(Opcode::Lw, drt_ai16_srs("lw", Op::Lw));
+        def(Opcode::Lwl, drt_ai16_srs("lwl", Op::Lwl));
+        def(Opcode::Lwr, drt_ai16_srs("lwr", Op::Lwr));
+        def(Opcode::Lwu, drt_ai16_srs("lwu", Op::Lwu));
 
         def(Opcode::Mfhi, drd_s("mfhi", SpOp::Mfhi));
         def(Opcode::Mflo, drd_s("mflo", SpOp::Mflo));
@@ -2532,11 +2699,11 @@ impl OpcodeTable {
         // technically there's a "hint" field, but the manually says it should always be 0.
         def(Opcode::Pref, srs_i16("pref", Op::Pref));
 
-        def(Opcode::Sb, srt_srs_i16("sb", Op::Sb));
-        def(Opcode::Sd, srt_srs_i16("sd", Op::Sd));
-        def(Opcode::Sdl, srt_srs_i16("sdl", Op::Sdl));
-        def(Opcode::Sdr, srt_srs_i16("sdr", Op::Sdr));
-        def(Opcode::Sh, srt_srs_i16("sh", Op::Sh));
+        def(Opcode::Sb, srt_ai16_srs("sb", Op::Sb));
+        def(Opcode::Sd, srt_ai16_srs("sd", Op::Sd));
+        def(Opcode::Sdl, srt_ai16_srs("sdl", Op::Sdl));
+        def(Opcode::Sdr, srt_ai16_srs("sdr", Op::Sdr));
+        def(Opcode::Sh, srt_ai16_srs("sh", Op::Sh));
         def(Opcode::Sll, drd_srt_sa_s("sll", SpOp::Sll));
         def(Opcode::Sllv, drd_srt_srs_s("sllv", SpOp::Sllv));
         def(Opcode::Slt, drd_srs_srt_s("slt", SpOp::Slt));
@@ -2549,9 +2716,9 @@ impl OpcodeTable {
         def(Opcode::Srlv, drd_srt_srs_s("srlv", SpOp::Srlv));
         def(Opcode::Sub, drd_srs_srt_s("sub", SpOp::Sub));
         def(Opcode::Subu, drd_srs_srt_s("subu", SpOp::Subu));
-        def(Opcode::Sw, srt_srs_i16("sw", Op::Sw));
-        def(Opcode::Swl, srt_srs_i16("swl", Op::Swl));
-        def(Opcode::Swr, srt_srs_i16("swr", Op::Swr));
+        def(Opcode::Sw, srt_ai16_srs("sw", Op::Sw));
+        def(Opcode::Swl, srt_ai16_srs("swl", Op::Swl));
+        def(Opcode::Swr, srt_ai16_srs("swr", Op::Swr));
         def(
             Opcode::Syncl,
             fixed_op("sync.l", encode(&SPECIAL_OP_FIELD, SpOp::Sync as u32)),
@@ -2872,7 +3039,7 @@ impl OpcodeTable {
                 operands: vec![
                     dst_fpr(FT_FIELD),
                     OperandInfo {
-                        kind: OperandKind::Immediate(ImmediateKind::I16),
+                        kind: OperandKind::Immediate(AddrOffsetI16),
                         field: LOW16_FIELD,
                     },
                     src_gpr(RS_FIELD),
@@ -2909,7 +3076,7 @@ impl OpcodeTable {
                     | mask(&SPECIAL_OP_FIELD),
                 encoding: encode(&OP_FIELD, Op::Cop1 as u32)
                     | encode(&COP_OP_FIELD, CopOp::Mt as u32),
-                operands: vec![src_gpr(RT_FIELD), dst_fpr(FS_FIELD)],
+                operands: vec![dst_fpr(FS_FIELD), src_gpr(RT_FIELD)],
             },
         );
         def(Opcode::Muls, dfd_sfs_sft("mul.s", Cop1S::Mul));
