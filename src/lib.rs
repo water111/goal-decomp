@@ -1,5 +1,6 @@
 mod objectfile;
 pub use objectfile::*;
+pub use ee::*;
 
 mod ee;
 mod ee_disasm;

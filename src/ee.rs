@@ -1,3 +1,4 @@
+#[derive(Debug, Clone, Copy)]
 pub enum Opcode {
     Add,
     Addi,
@@ -439,11 +440,13 @@ pub enum Opcode {
     Vwaitq,
 }
 
+#[derive(Debug, Clone, Copy)]
 pub struct Bitfield {
-    offset: u8,
-    length: u8,
+    pub offset: u8,
+    pub length: u8,
 }
 
+#[derive(Debug)]
 pub enum RegKind {
     Gpr,
     Fpr,
@@ -454,8 +457,8 @@ pub enum RegKind {
     Vf,
 }
 
-struct Gpr(u8);
-struct Fpr(u8);
+pub struct Gpr(u8);
+pub struct Fpr(u8);
 struct Cop0Reg(u8);
 
 pub enum Register {
@@ -463,12 +466,14 @@ pub enum Register {
     Fpr(Fpr),
 }
 
+#[derive(Debug)]
 pub enum RegAccess {
     Read,
     Write,
     ReadWrite,
 }
 
+#[derive(Debug)]
 pub enum ImmediateKind {
     I16,
     U16,
@@ -500,6 +505,7 @@ pub enum Immediate {
     Lane(Lane),
 }
 
+#[derive(Debug)]
 pub enum FixedKind {
     I,
     Q,
@@ -507,6 +513,7 @@ pub enum FixedKind {
     R,
 }
 
+#[derive(Debug)]
 pub enum OperandKind {
     Register { kind: RegKind, access: RegAccess },
     Immediate(ImmediateKind),
@@ -519,6 +526,7 @@ pub enum Operand {
     Fixed(FixedKind),
 }
 
+#[derive(Debug)]
 pub struct OperandInfo {
     kind: OperandKind,
     field: Bitfield,
@@ -560,7 +568,7 @@ const FD_FIELD: Bitfield = SA_FIELD;
 const FS_FIELD: Bitfield = RD_FIELD;
 const FT_FIELD: Bitfield = RT_FIELD;
 
-const OP_FIELD: Bitfield = Bitfield {
+pub const OP_FIELD: Bitfield = Bitfield {
     offset: 26,
     length: 6,
 };
@@ -627,7 +635,7 @@ const COP2_IMM15_FIELD: Bitfield = Bitfield {
 
 const COP2_156_FIELD: Bitfield = SPECIAL_OP_FIELD;
 
-const fn mask(field: &Bitfield) -> u32 {
+pub const fn mask(field: &Bitfield) -> u32 {
     ((1u32 << field.length) - 1) << field.offset
 }
 
@@ -635,6 +643,10 @@ const fn encode(field: &Bitfield, value: u32) -> u32 {
     let max_value = (1u32 << field.length) - 1;
     assert!(value <= max_value);
     value << field.offset
+}
+
+const fn decode(instr: u32, field: &Bitfield) -> u32 {
+    (mask(field) & instr) >> field.offset
 }
 
 const fn reg(access: RegAccess, kind: RegKind, field: Bitfield) -> OperandInfo {
@@ -1888,7 +1900,13 @@ fn c2_0d_dfd_sfs_bsft(mips_name: &'static str, op: MacF0Op) -> OpcodeInfo {
         mips_name,
         encoding_mask: COP2_0_MASK,
         encoding: encode_c2_0_op(op),
-        operands: vec![bc(), dest(), dst_vf(FD_FIELD), src_vf(FS_FIELD)],
+        operands: vec![
+            bc(),
+            dest(),
+            dst_vf(FD_FIELD),
+            src_vf(FS_FIELD),
+            src_vf(FT_FIELD),
+        ],
     }
 }
 
@@ -1915,17 +1933,223 @@ fn c2_34_dq_fsfs_fsft(mips_name: &'static str, op: MacF34Op) -> OpcodeInfo {
     }
 }
 
+struct DecodeEntry {
+    op: Opcode,
+    mask: u32,
+    value: u32,
+}
+
+enum DecodeNode {
+    Invalid,
+    Op(Opcode),
+    Child {
+        field: Bitfield,
+        children: Vec<DecodeNode>,
+    },
+    Bucket(Vec<DecodeEntry>),
+}
+
+fn make_invalid_list(field: &Bitfield) -> Vec<DecodeNode> {
+    (0..(1 << field.length))
+        .map(|_| DecodeNode::Invalid)
+        .collect()
+}
+
+fn make_invalid_child(field: &Bitfield) -> DecodeNode {
+    DecodeNode::Child {
+        field: *field,
+        children: make_invalid_list(field),
+    }
+}
+
+fn make_decode() -> DecodeNode {
+    let mut op_list = make_invalid_list(&OP_FIELD);
+    let mut special_list = make_invalid_list(&SPECIAL_OP_FIELD);
+    let mut mmi_list = make_invalid_list(&SPECIAL_OP_FIELD);
+    let mut cop0_list = make_invalid_list(&RS_FIELD);
+    let mut cop1_list = make_invalid_list(&RS_FIELD);
+
+    special_list[SpOp::Sync as usize] = make_invalid_child(&SA_FIELD);
+    mmi_list[MmiOp::Mmi0 as usize] = make_invalid_child(&SA_FIELD);
+    mmi_list[MmiOp::Mmi1 as usize] = make_invalid_child(&SA_FIELD);
+    mmi_list[MmiOp::Mmi2 as usize] = make_invalid_child(&SA_FIELD);
+    mmi_list[MmiOp::Mmi3 as usize] = make_invalid_child(&SA_FIELD);
+    mmi_list[MmiOp::Pmfhl as usize] = make_invalid_child(&SA_FIELD);
+    cop0_list[CopOp::Bc as usize] = make_invalid_child(&RT_FIELD);
+    cop0_list[CopOp::CS as usize] = make_invalid_child(&SPECIAL_OP_FIELD);
+    cop0_list[CopOp::Mf as usize] = DecodeNode::Bucket(vec![]);
+    cop0_list[CopOp::Mt as usize] = DecodeNode::Bucket(vec![]);
+    cop1_list[CopOp::CS as usize] = make_invalid_child(&SPECIAL_OP_FIELD);
+    cop1_list[CopOp::Bc as usize] = make_invalid_child(&RT_FIELD);
+    op_list[Op::Regimm as usize] = make_invalid_child(&RI_OP_FIELD);
+    op_list[Op::Cache as usize] = make_invalid_child(&RT_FIELD);
+
+    op_list[Op::Special as usize] = DecodeNode::Child {
+        field: SPECIAL_OP_FIELD,
+        children: special_list,
+    };
+
+    op_list[Op::Mmi as usize] = DecodeNode::Child {
+        field: SPECIAL_OP_FIELD,
+        children: mmi_list,
+    };
+
+    op_list[Op::Cop0 as usize] = DecodeNode::Child {
+        field: COP_OP_FIELD,
+        children: cop0_list,
+    };
+
+    op_list[Op::Cop1 as usize] = DecodeNode::Child {
+        field: COP_OP_FIELD,
+        children: cop1_list,
+    };
+
+    op_list[Op::Cop2 as usize] = DecodeNode::Bucket(vec![]);
+
+    DecodeNode::Child {
+        field: OP_FIELD,
+        children: op_list,
+    }
+}
+
+fn sort_buckets(decode: &mut DecodeNode) {
+    match decode {
+        DecodeNode::Child { children, .. } => {
+            for child in children.iter_mut() {
+                sort_buckets(child);
+            }
+        }
+        DecodeNode::Bucket(bucket) => {
+            bucket.sort_by_key(|a| a.mask.count_zeros());
+        }
+        _ => (),
+    }
+}
+
+fn add_decode(decode: &mut DecodeNode, op: Opcode, info: &OpcodeInfo) {
+    match decode {
+        DecodeNode::Invalid => *decode = DecodeNode::Op(op),
+        DecodeNode::Op(existing_op) => {
+            panic!(
+                "Error in encoding for {:?}, ambiguous with {:?}",
+                op, existing_op
+            );
+        }
+        DecodeNode::Child { field, children } => {
+            let tree_mask = mask(&field);
+            if (tree_mask & info.encoding_mask) != tree_mask {
+                panic!(
+                    "Error in encoding for {:?}, tree mask 0x{:x} instr mask 0x{:x}",
+                    op, tree_mask, info.encoding_mask
+                );
+            }
+            let child_index = (tree_mask & info.encoding) >> field.offset;
+            add_decode(&mut children[child_index as usize], op, info);
+        }
+        DecodeNode::Bucket(bucket) => {
+            for entry in bucket.iter() {
+                let shared = entry.mask & info.encoding_mask;
+                if (entry.value & shared) != (info.encoding & shared) {
+                    continue; // ok -- shared encoding bits differ
+                }
+
+                let old_more_specific = entry.mask != shared && info.encoding_mask == shared;
+                let new_more_specific = info.encoding_mask != shared && entry.mask == shared;
+                if !old_more_specific && !new_more_specific {
+                    panic!(
+                        "Error in encoding for {:?}. Overlaps encoding of {:?},
+                         but neither is more specific than the other",
+                        op, entry.op
+                    );
+                }
+            }
+            bucket.push(DecodeEntry {
+                op,
+                mask: info.encoding_mask,
+                value: info.encoding,
+            });
+        }
+    }
+}
+
+impl DecodeNode {
+    fn lookup(&self, instr: u32) -> Option<Opcode> {
+        match self {
+            Self::Invalid => None,
+            Self::Op(op) => Some(*op),
+            Self::Child { field, children } => {
+                children[decode(instr, field) as usize].lookup(instr)
+            }
+            Self::Bucket(entries) => entries
+                .iter()
+                .find(|e| (instr & e.mask) == e.value)
+                .map(|e| e.op),
+        }
+    }
+}
+
 pub struct OpcodeTable {
     ops: Vec<OpcodeInfo>,
+    decode: DecodeNode,
+}
+
+fn verify_encoding(op: &OpcodeInfo) {
+    let mut bits: u32 = op.encoding_mask;
+    for operand in &op.operands {
+        let field = mask(&operand.field);
+        if (op.encoding_mask & field) != 0 {
+            eprintln!(
+                "Error in opcode definition {}: operand {:?} overlaps the encoding",
+                op.mips_name, operand
+            );
+            panic!();
+        }
+        if (bits & field) != 0 {
+            eprintln!(
+                "Error in opcode definition {}: operand {:?} overlaps another operand",
+                op.mips_name, operand
+            );
+            panic!();
+        }
+        bits |= field;
+    }
+
+    if bits != 0xffffffff {
+        eprintln!(
+            "Error in opcode definition {}: not all bits specified 0x{:x}",
+            op.mips_name, bits
+        );
+        panic!();
+    }
 }
 
 impl OpcodeTable {
-    fn new() -> Self {
+    fn decode_op(&self, instr: u32) -> Result<Opcode, String> {
+        let op = self
+            .decode
+            .lookup(instr)
+            .ok_or_else(|| format!("Unknown instruction 0x{:x}", instr))?;
+        let info = self.info(op);
+
+        if info.encoding != (info.encoding_mask & instr) {
+            Err(format!("Invalid encoding for {}: 0x{:x}", info.mips_name, instr))
+        } else {
+            Ok(op)
+        }
+    }
+
+    fn info(&self, op: Opcode) -> &OpcodeInfo {
+        &self.ops[op as usize]
+    }
+
+    pub fn new() -> Self {
         let mut ops: Vec<OpcodeInfo> = Vec::new();
+        let mut dec = make_decode();
 
         let mut def = |op: Opcode, info: OpcodeInfo| {
             assert!(ops.len() == op as usize);
-            ops.push(info)
+            add_decode(&mut dec, op, &info);
+            ops.push(info);
         };
 
         def(Opcode::Add, drd_srs_srt_s("add", SpOp::Add));
@@ -2775,7 +2999,12 @@ impl OpcodeTable {
 
         // verify mask/operand no overlaps and fills all bits.
 
-        OpcodeTable { ops }
+        for op in &ops {
+            verify_encoding(op);
+        }
+        sort_buckets(&mut dec);
+
+        OpcodeTable { ops, decode: dec }
     }
 }
 
