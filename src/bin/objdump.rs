@@ -3,27 +3,54 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::{env, fs, process::ExitCode};
 
+use goalc::Gpr;
 use goalc::Opcode;
+use goalc::OpcodeTable;
+use goalc::{Immediate, Operand, Register, Segment};
 
+/// A Label points to a 4-byte word in a specific segment.
+/// Non-word-aligned addresses are written like (L123 + 2)
 type Label = (u8, u32); // segment index, word offset
 
+/// Link data associated with a word. For valid object files,
+/// each word is involved in at most one link. This includes
+/// things like branch targets which aren't patched by the
+/// linker, but are logically references to labels.
 enum WordLink {
     None,
+    /// Word is replaced by a pointer to a type
     Type(usize),
-    Pointer((u8, u32)),     // segment index, byte offset
-    Lo16Pointer((u8, u32)), // segment index, byte offset
-    Hi16Pointer((u8, u32)), // segment index, byte offset
+    /// Word is replaced with a pointer to (segment, byte offset)
+    Pointer((u8, u32)),
+    /// The low 16-bits of this word are replaced with the low 16 bits of the address
+    /// of the (segment index, byte offset), used to fill instruction immediates.
+    Lo16Pointer((u8, u32)),
+    /// The low 16-bits of this word are replaced with the high 16 bits of the address
+    /// of the (segment index, byte offset), used to fill instruction immediates.
+    Hi16Pointer((u8, u32)),
+    /// The low 16-bits of this word are replaced with the offset between the symbol
+    /// table pointer and the symbol, used to fill instruction immediates.
     SymOffset(usize),
+    /// Word is replaced by a pointer to symbol
     Symbol(usize),
+    /// Low 16-bits of the word are the offset between the function
+    /// body and the byte-offset into the current segment. Used to fill instruction
+    /// immediates.
+    Fp(u32),
+    /// Branch to the given word index in the segment.
+    Bt(u32),
 }
 
+/// A word appearing in the object file data, with all the metadata needed
+/// for printing it with linker/symbolic information.
 struct LinkedWord {
     value: u32,
     link: WordLink,
     label_id: Option<u32>,
-    in_function: bool,
+    in_function: Option<u32>, // word index of fp register in function.
 }
 
+/// Create the initial vector of LinkedWord, without linking data filled in.
 fn make_data_words(seg: &goalc::Segment) -> Vec<LinkedWord> {
     seg.data
         .chunks_exact(4)
@@ -31,19 +58,154 @@ fn make_data_words(seg: &goalc::Segment) -> Vec<LinkedWord> {
             value: u32::from_le_bytes(x.try_into().unwrap()),
             link: WordLink::None,
             label_id: None,
-            in_function: false,
+            in_function: None,
         })
         .collect()
+}
+
+/// If this decoded instruction is an fp-relative load, store, or address calculation,
+/// return the fp-relative offset.
+fn get_fp_relative(instr: &goalc::Instruction) -> Option<u32> {
+    match (instr.opcode, instr.operands.as_slice()) {
+        (
+            Opcode::Ld | Opcode::Lwc1,
+            [
+                _,
+                Operand::Immediate(Immediate::AddrOffsetI16(offset)),
+                Operand::Register(Register::Gpr(Gpr::FP)),
+            ],
+        ) => {
+            assert!(*offset >= 0);
+            Some(*offset as u32)
+        }
+        _ => None,
+    }
+}
+
+/// If this decoded is a branch instruction, return the MIPS-style
+/// branch target: an offset in words from the delay slot.
+fn get_branch_target(instr: &goalc::Instruction) -> Option<i32> {
+    for op in instr.operands.iter() {
+        match op {
+            Operand::Immediate(Immediate::BranchTarget(bt)) => return Some(*bt as i32),
+            _ => (),
+        }
+    }
+    None
+}
+
+/// Get the name for a label given a mapping from _word_ labels to label numbers.
+/// Note that non-word aligned labels will appear as (L<word_aligned_label> + <offset>)
+fn label_name(label: Label, label_ids: &BTreeMap<Label, u32>) -> String {
+    let word_idx = label.1 / 4;
+    let byte_offset = label.1 & 3;
+    let label_id = *label_ids.get(&(label.0, word_idx)).unwrap();
+    if byte_offset == 0 {
+        format!("L{}", label_id)
+    } else {
+        format!("(L{} + {})", label_id, byte_offset)
+    }
+}
+
+/// Write the disassembly for a word in the data section.
+fn disasm_data_word(
+    word: &LinkedWord,
+    out: &mut String,
+    segment: &Segment,
+    label_ids: &BTreeMap<Label, u32>,
+) {
+    match word.link {
+        WordLink::None => writeln!(out, "  .word 0x{:08x}", word.value),
+        WordLink::Type(i) => writeln!(out, "  .type {}", segment.types[i].name),
+        WordLink::Symbol(i) => writeln!(out, "  .symbol {}", segment.symbols[i].name),
+        WordLink::Bt(_) => writeln!(out, "unexpected bt in data"),
+        WordLink::Fp(_) => writeln!(out, "unexpected fp in data"),
+        WordLink::SymOffset(_) => writeln!(out, "unexpected symoffset in data"),
+        WordLink::Pointer(label) => writeln!(out, "  .word {}", label_name(label, label_ids)),
+        WordLink::Lo16Pointer(_) => writeln!(out, "unexpected lo16 in data"),
+        WordLink::Hi16Pointer(_) => writeln!(out, "unexpected hi16 in data"),
+    }
+    .unwrap()
+}
+
+/// Write the disassembly for a word in the function section.
+fn disasm_func_word(
+    word: &LinkedWord,
+    out: &mut String,
+    segment: &Segment,
+    label_ids: &BTreeMap<Label, u32>,
+    op_table: &OpcodeTable,
+    seg_idx: usize,
+) {
+
+    // decode the mips instruction
+    let instr = match op_table.decode(word.value) {
+        Ok(instr) => instr,
+        Err(err) => {
+            writeln!(out, "unexpected decode err: {}", err).unwrap();
+            return;
+        }
+    };
+
+    // print the instruction, but override operand printers with symbol/label info
+    // if applicable.
+    match word.link {
+        WordLink::None => writeln!(out, "  {}", op_table.disasm_instr(&instr)),
+        WordLink::Type(_) => writeln!(out, "unexpected type link in function"),
+        WordLink::Symbol(_) => writeln!(out, "unexpected symbol in function"),
+        WordLink::Bt(word_offset) => writeln!(
+            out,
+            "  {}",
+            op_table.disasm_with_printer(&instr, |op| match op {
+                Operand::Immediate(Immediate::BranchTarget(_)) =>
+                    label_name((seg_idx as u8, word_offset * 4), &label_ids),
+                _ => op.to_string(),
+            })
+        ),
+        WordLink::Fp(byte_offset) => writeln!(
+            out,
+            "  {}",
+            op_table.disasm_with_printer(&instr, |op| match op {
+                Operand::Immediate(Immediate::I16(_)) =>
+                    label_name((seg_idx as u8, byte_offset), &label_ids),
+                _ => op.to_string(),
+            })
+        ),
+        WordLink::SymOffset(sym_idx) => writeln!(
+            out,
+            "  {}",
+            op_table.disasm_with_printer(&instr, |op| match op {
+                Operand::Immediate(Immediate::I16(_) | Immediate::AddrOffsetI16(_)) =>
+                    segment.symbols[sym_idx].name.clone(),
+                _ => op.to_string(),
+            })
+        ),
+        WordLink::Pointer(_) => writeln!(out, "unexpected pointer in function"),
+        WordLink::Lo16Pointer(label) | WordLink::Hi16Pointer(label) => writeln!(
+            out,
+            "  {}",
+            op_table.disasm_with_printer(&instr, |op| match op {
+                Operand::Immediate(Immediate::U16(_) | Immediate::I16(_)) =>
+                    label_name(label, &label_ids),
+                _ => op.to_string(),
+            })
+        ),
+    }
+    .unwrap()
 }
 
 fn objdump(obj: &goalc::ObjectFile) {
     let op_table = goalc::OpcodeTable::new();
     let mut out = String::new();
+
+    // A single collection of word-aligned labels for the entire object file.
     let mut labels = BTreeSet::<Label>::new();
+
+    // create the initial vector of words for each segment
     let mut segment_words: Vec<Vec<LinkedWord>> =
         obj.segments.iter().map(make_data_words).collect();
 
-    // insert type links, so we can find functions
+    // fill out type and symbol links first.
     for (i, segment) in obj.segments.iter().enumerate() {
         let words = &mut segment_words[i];
         for (j, links) in segment.types.iter().enumerate() {
@@ -67,25 +229,29 @@ fn objdump(obj: &goalc::ObjectFile) {
         }
     }
 
-    // find functions
+    // find functions (depends on type links to find function starts),
+    // allows us to find instructions that reference data and need
+    // labels created.
     for (seg_idx, segment) in segment_words.iter_mut().enumerate() {
-        let mut in_func = false;
+        let mut in_func: Option<u32> = None;
         let mut got_jr_ra = false;
-        for i in 0..segment.len() {
-            let word = &mut segment[i];
-            if in_func {
-                word.in_function = true;
+        for word_idx in 0..segment.len() {
+            let word = &mut segment[word_idx];
+            if in_func.is_some() {
+                word.in_function = in_func;
             }
             match word.link {
-                WordLink::Type(i) => {
-                    if obj.segments[seg_idx].types[i].name == "function" {
-                        in_func = true;
+                WordLink::Type(type_idx) => {
+                    if obj.segments[seg_idx].types[type_idx].name == "function" {
+                        in_func = Some(word_idx as u32 + 1);
                     }
                 }
                 _ => (),
             }
+
+            // be sure to include the delay-slot instruction after jr ra.
             if got_jr_ra {
-                in_func = false;
+                in_func = None;
                 got_jr_ra = false;
             }
             if word.value == 0x03e00008 {
@@ -94,15 +260,15 @@ fn objdump(obj: &goalc::ObjectFile) {
         }
     }
 
-    // establish labels
-    for (i, segment) in obj.segments.iter().enumerate() {
-        let words = &mut segment_words[i];
+    // add labels for pointers and split-pointers.
+    for (seg_idx, segment) in obj.segments.iter().enumerate() {
+        let words = &mut segment_words[seg_idx];
         for link in &segment.pointers {
-            labels.insert((i as u8, link.dst_offset / 4));
+            labels.insert((seg_idx as u8, link.dst_offset / 4));
             assert_eq!((link.src_offset & 3), 0);
             let word = &mut words[link.src_offset as usize / 4];
             assert!(matches!(word.link, WordLink::None));
-            word.link = WordLink::Pointer((i as u8, link.dst_offset));
+            word.link = WordLink::Pointer((seg_idx as u8, link.dst_offset));
         }
         for link in &segment.split_pointers {
             labels.insert((link.dst_seg, link.dst_offset / 4));
@@ -114,7 +280,38 @@ fn objdump(obj: &goalc::ObjectFile) {
             words[word_idx + link.lo_hi_offset as usize].link =
                 WordLink::Lo16Pointer((link.dst_seg, link.dst_offset));
         }
+
+        // add labels for instructions (branch targets + fp-relative)
+        for (word_idx, word) in words.iter_mut().enumerate() {
+            match word.in_function {
+                Some(fp) => {
+                    let instr = op_table.decode(word.value).unwrap();
+                    match get_fp_relative(&instr) {
+                        Some(offset) => {
+                            let total_byte_offset = offset + fp * 4;
+                            labels.insert((seg_idx as u8, total_byte_offset / 4));
+                            assert!(matches!(word.link, WordLink::None));
+                            word.link = WordLink::Fp(total_byte_offset);
+                        }
+                        _ => (),
+                    }
+                    match get_branch_target(&instr) {
+                        Some(offset) => {
+                            let word_offset = word_idx as i64 + 1 + offset as i64;
+                            assert!(word_offset >= 0);
+                            labels.insert((seg_idx as u8, word_offset as u32));
+                            assert!(matches!(word.link, WordLink::None));
+                            word.link = WordLink::Bt(word_offset as u32);
+                        }
+                        _ => (),
+                    }
+                }
+                None => (),
+            }
+        }
     }
+
+    // Create label mapping
     let label_ids: BTreeMap<Label, u32> = labels
         .into_iter()
         .enumerate()
@@ -126,166 +323,39 @@ fn objdump(obj: &goalc::ObjectFile) {
         segment_words[segment as usize][word_idx as usize].label_id = Some(label_id);
     }
 
+
+    // order of segments to display
     const SEG_ORDER: &'static [usize] = &[
         goalc::TOP_LEVEL_SEGMENT,
         goalc::DEBUG_SEGMENT,
         goalc::MAIN_SEGMENT,
     ];
 
-    // final pass to write
-    for &i in SEG_ORDER {
-        let segment = &obj.segments[i];
+    // Loop over segments and print each word.
+    for &seg_idx in SEG_ORDER {
+        let segment = &obj.segments[seg_idx];
         // segment name
-        writeln!(out, ".segment {}", goalc::segment_nickname(i).unwrap()).unwrap();
-        // type method counts
+        writeln!(
+            out,
+            ".segment {}",
+            goalc::segment_nickname(seg_idx).unwrap()
+        )
+        .unwrap();
+        // type method counts - metadata associated with type-links
         for x in &segment.types {
             writeln!(out, ".type-methods {}, {}", x.name, x.num_methods).unwrap();
         }
 
-        let label_id_offset = |seg_idx: u8, byte_offset: u32| -> (u32, u32) {
-            let word_idx = byte_offset / 4;
-            let byte_offset = byte_offset & 3;
-            let label_id = *label_ids.get(&(seg_idx, word_idx)).unwrap();
-            (label_id, byte_offset)
-        };
-
-        // write words!
-        for word in &segment_words[i] {
+        // write words
+        for word in &segment_words[seg_idx] {
             if let Some(i) = word.label_id {
                 writeln!(out, "L{}:", i).unwrap();
             }
 
-            match word.link {
-                WordLink::None => {
-                    if word.in_function {
-                        writeln!(
-                            out,
-                            "  {}",
-                            op_table
-                                .disassemble_instr(word.value)
-                                .unwrap_or_else(|x| format!("Err: {}", x))
-                        )
-                        .unwrap()
-                    } else {
-                        writeln!(out, "  .word 0x{:08x}", word.value).unwrap()
-                    }
-                }
-                WordLink::Type(i) => writeln!(out, "  .type {}", segment.types[i].name).unwrap(),
-                WordLink::Symbol(i) => {
-                    writeln!(out, "  .symbol {}", segment.symbols[i].name).unwrap()
-                }
-                WordLink::SymOffset(i) => {
-                    assert!(word.in_function);
-                    let op = op_table.decode_instr(word.value);
-                    match op {
-                        Ok(o) => {
-                            match o.opcode {
-                                Opcode::Sw | Opcode::Lw => {
-                                    writeln!(
-                                        out,
-                                        "  {} {}, {}({})",
-                                        op_table.info(o.opcode).mips_name,
-                                        o.operands[0],
-                                        segment.symbols[i].name,
-                                        o.operands[2]
-                                    )
-                                    .unwrap();
-                                }
-                                Opcode::Daddiu => {
-                                    writeln!(
-                                        out,
-                                        "  {} {}, {}, {}",
-                                        op_table.info(o.opcode).mips_name,
-                                        o.operands[0],
-                                        o.operands[1],
-                                        segment.symbols[i].name,
-                                    )
-                                    .unwrap();
-                                }
-                                _ => {
-                                    writeln!(
-                                    out,
-                                    "Unexpected instruction for 16-bit pointer link: 0x{:x} - {}",
-                                    word.value,
-                                    op_table.disassemble_instr(word.value).unwrap_or_else(|_| "Err2".to_owned())
-                                )
-                                .unwrap();
-                                }
-                            }
-                        }
-                        Err(e) => writeln!(out, "Err (lo16 ptr): {}", e).unwrap(),
-                    }
-                }
-                WordLink::Pointer(label) => {
-                    let (label_id, byte_offset) = label_id_offset(label.0, label.1);
-                    if byte_offset == 0 {
-                        writeln!(out, ".word L{}", label_id).unwrap();
-                    } else {
-                        writeln!(out, ".word (L{} + {})", label_id, byte_offset).unwrap();
-                    }
-                }
-                WordLink::Lo16Pointer(label) => {
-                    let (label_id, byte_offset) = label_id_offset(label.0, label.1);
-                    assert_eq!(byte_offset, 0);
-                    if word.in_function {
-                        let op = op_table.decode_instr(word.value);
-                        match op {
-                            Ok(o) => {
-                                match o.opcode {
-                                    Opcode::Ori => {
-                                        writeln!(
-                                            out,
-                                            "  ori {}, {}, L{}",
-                                            o.operands[0], o.operands[1], label_id
-                                        )
-                                        .unwrap();
-                                    }
-                                    _ => {
-                                        writeln!(out, "Unexpected instruction for 16-bit pointer link: 0x{:x}", word.value).unwrap();
-                                    }
-                                }
-                            }
-                            Err(e) => writeln!(out, "Err (lo16 ptr): {}", e).unwrap(),
-                        }
-                    } else {
-                        writeln!(
-                            out,
-                            "  .half 0x{:04x} .half lo16(L{})",
-                            word.value >> 16,
-                            label_id
-                        )
-                        .unwrap();
-                    }
-                }
-                WordLink::Hi16Pointer(label) => {
-                    let (label_id, byte_offset) = label_id_offset(label.0, label.1);
-                    assert_eq!(byte_offset, 0);
-                    if word.in_function {
-                        let op = op_table.decode_instr(word.value);
-                        match op {
-                            Ok(o) => {
-                                match o.opcode {
-                                    Opcode::Lui => {
-                                        writeln!(out, "  lui {}, L{}", o.operands[0], label_id)
-                                            .unwrap();
-                                    }
-                                    _ => {
-                                        writeln!(out, "Unexpected instruction for 16-bit pointer link: 0x{:x}", word.value).unwrap();
-                                    }
-                                }
-                            }
-                            Err(e) => writeln!(out, "Err: {}", e).unwrap(),
-                        }
-                    } else {
-                        writeln!(
-                            out,
-                            "  .half 0x{:04x} .half hi16(L{})",
-                            word.value >> 16,
-                            label_id
-                        )
-                        .unwrap();
-                    }
-                }
+            if word.in_function.is_some() {
+                disasm_func_word(word, &mut out, segment, &label_ids, &op_table, seg_idx);
+            } else {
+                disasm_data_word(word, &mut out, segment, &label_ids);
             }
         }
 

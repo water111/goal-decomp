@@ -3,7 +3,7 @@ use std::fmt::Write;
 
 use crate::ImmediateKind::AddrOffsetI16;
 
-/// EE Opcodes. These are all the opcodes recognized by the EE.
+/// EE Opcodes. These are _all_ the opcodes recognized by the EE.
 #[derive(Debug, Clone, Copy)]
 pub enum Opcode {
     Add,
@@ -446,26 +446,42 @@ pub enum Opcode {
     Vwaitq,
 }
 
+/// Reference to a group of consecutive bits in a 32-bit instruction.
 #[derive(Debug, Clone, Copy)]
 pub struct Bitfield {
     pub offset: u8,
     pub length: u8,
 }
 
+/// EE Register kinds
 #[derive(Debug)]
 pub enum RegKind {
+    /// General purpose register, also 128-bit integer registers
     Gpr,
+    /// Single-precision floating point registers
     Fpr,
+    /// Coprocessor 0 (system control) registers
     Cop0,
+    /// Performance counters
     Pc,
+    /// Floating point control registers
     Fpc,
+    /// Vector Unit integer and control registers.
     Vi,
+    /// Vector floating point (4x float) registers.
     Vf,
 }
 
+/// EE General Purpose registers. These are typically used as 64-bit registers for most standard
+/// MIPS operations, but are actually 128-bit registers used by the "multimedia" integer instructions.
+/// These have nicknames shared between GOAL and MIPS assembly, although we suspect that original GOAL
+/// may have renamed t0-t3 to a4-a7 and shuffled other names around.
+#[derive(PartialEq, Eq, Debug)]
 pub struct Gpr(u8);
 
 impl Gpr {
+    pub const FP: Gpr = Gpr(30);
+    pub const RA: Gpr = Gpr(31);
     pub const COUNT: usize = 32;
     pub const NAMES: &'static [&'static str] = &[
         "r0", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6",
@@ -492,6 +508,8 @@ impl fmt::Display for Gpr {
     }
 }
 
+/// Single precision floating point registers. These are 32-bits.
+#[derive(PartialEq, Eq, Debug)]
 pub struct Fpr(u8);
 
 impl Fpr {
@@ -520,6 +538,10 @@ impl fmt::Display for Fpr {
         f.write_str(self.name())
     }
 }
+
+/// Coprocessor 0 registers. These are "system control" registers for processor state, exceptions,
+/// virtual memory, and configuration. These are used by debuggers, operating systems, etc.
+#[derive(PartialEq, Eq, Debug)]
 pub struct Cop0Reg(u8);
 
 impl Cop0Reg {
@@ -582,6 +604,9 @@ impl fmt::Display for Cop0Reg {
     }
 }
 
+/// Performance counter registers. There are only 2, and they count "events" like
+/// cache misses, cycle counts, retired instructions, etc.
+#[derive(PartialEq, Eq, Debug)]
 pub struct PcReg(u8);
 
 impl PcReg {
@@ -607,6 +632,8 @@ impl fmt::Display for PcReg {
     }
 }
 
+/// Floating-point control registers. Configuration of floating-point unit.
+#[derive(PartialEq, Eq, Debug)]
 pub struct FpcReg(u8);
 
 impl FpcReg {
@@ -633,6 +660,12 @@ impl fmt::Display for FpcReg {
     }
 }
 
+/// Vector Unit 0's integer registers, accessible from the EE.
+/// The first 16 are 16-bit integers and are used as normal integer
+/// regsiters on VU, working with operations like `add`, `load`, etc.
+/// The remaining 16 are weird and can only be access through CFC2/CTC2,
+/// and may be up to 32-bits in length.
+#[derive(PartialEq, Eq, Debug)]
 pub struct ViReg(u8);
 
 impl ViReg {
@@ -694,6 +727,10 @@ impl fmt::Display for ViReg {
     }
 }
 
+/// Vector Unit 0's vector float registers, accessible from EE.
+/// These store 4 floats: x, y, z, w (in that order).
+/// VF0 is hard-wired to [0, 0, 0, 1.0]
+#[derive(PartialEq, Eq, Debug)]
 pub struct VfReg(u8);
 
 impl VfReg {
@@ -723,6 +760,8 @@ impl fmt::Display for VfReg {
     }
 }
 
+/// Specifier for an EE register.
+#[derive(Debug)]
 pub enum Register {
     Gpr(Gpr),
     Fpr(Fpr),
@@ -747,6 +786,7 @@ impl fmt::Display for Register {
     }
 }
 
+/// How an instruction accesses a register: read, write, read/write.
 #[derive(Debug)]
 pub enum RegAccess {
     Read,
@@ -754,21 +794,35 @@ pub enum RegAccess {
     ReadWrite,
 }
 
+/// Format of an immediate value contained in an instruction itself.
 #[derive(Debug)]
 pub enum ImmediateKind {
+    /// 16-bit value treated as a signed 16-bit integer.
     I16,
+    /// 16-bit value treated as a signed 16-bit address offset.
     AddrOffsetI16,
+    /// 16-bit value treated as a unsigned 16-bit integer.
     U16,
+    /// MIPS branch target: word offset from instruction in delay slot.
     BranchTarget,
+    /// 20-bit unsigned integer.
     U20,
+    /// 5-bit shift amount (unsigned)
     ShiftAmount,
+    /// MIPS-format for jump address (words relative to 256 MB page)
     JumpAddress,
+    /// Mask for vector float lanes (4-bits)
     LaneMask,
+    /// Specifier for a single vector float lane
     Lane,
+    /// Unsigned 15-bit integer
     U15,
+    /// Signed 5-bit integer
     I5,
 }
 
+/// Vector floating point lane
+#[derive(Debug)]
 pub enum Lane {
     X,
     Y,
@@ -776,15 +830,26 @@ pub enum Lane {
     W,
 }
 
+/// An actual immediate value contained in an instruction.
+#[derive(Debug)]
 pub enum Immediate {
+    /// 16-bit value treated as a signed 16-bit integer.
     I16(i16),
+    /// 16-bit value treated as a signed 16-bit address offset.
     AddrOffsetI16(i16),
+    /// 16-bit value treated as a unsigned 16-bit integer.
     U16(u16),
-    BranchTarget(u16),
+    /// MIPS branch target: word offset from instruction in delay slot.
+    BranchTarget(i16),
+    /// 20-bit unsigned integer.
     U20(u32),
+    /// 5-bit shift amount (unsigned)
     ShiftAmount(u8),
+    /// MIPS-format for jump address (words relative to 256 MB page)
     JumpAddress(u32),
+    /// Mask for vector float lanes (4-bits)
     LaneMask { x: bool, y: bool, z: bool, w: bool },
+    /// Specifier for a single vector float lane
     Lane(Lane),
 }
 
@@ -823,6 +888,10 @@ impl fmt::Display for Immediate {
     }
 }
 
+/// A "fixed" operand in an instruction -- an instruction which implicitly uses a
+/// fixed-function CPU register (eg: accumulator).
+/// These appear in the decoder simply to get these implicit operands to appear
+/// in assembly and don't participate in encoding/decoding.
 #[derive(Debug, Clone, Copy)]
 pub enum FixedKind {
     I,
@@ -842,6 +911,7 @@ impl fmt::Display for FixedKind {
     }
 }
 
+/// Format of an operand used in instruction encoding/decoding.
 #[derive(Debug)]
 pub enum OperandKind {
     Register { kind: RegKind, access: RegAccess },
@@ -849,6 +919,8 @@ pub enum OperandKind {
     Fixed(FixedKind),
 }
 
+/// Contents of an operand used in instruction encoding/decoding.
+#[derive(Debug)]
 pub enum Operand {
     Register(Register),
     Immediate(Immediate),
@@ -865,12 +937,16 @@ impl fmt::Display for Operand {
     }
 }
 
+/// Format of an operand and where it appears in an instruction.
 #[derive(Debug)]
 pub struct OperandInfo {
     kind: OperandKind,
     field: Bitfield,
 }
 
+/// Specification for how to encode an instruction
+/// If (instr & encoding_mask) == encoding, then instr
+/// is an instruction using this opcode.
 pub struct OpcodeInfo {
     pub mips_name: &'static str,
     encoding_mask: u32,
@@ -878,6 +954,7 @@ pub struct OpcodeInfo {
     operands: Vec<OperandInfo>,
 }
 
+/// A decoded instruction, broken down into opcode + operands
 pub struct Instruction {
     pub opcode: Opcode,
     pub operands: Vec<Operand>,
@@ -2315,13 +2392,20 @@ struct DecodeEntry {
     value: u32,
 }
 
+/// Decoder tree node - annoyingly there are overlapping encoding patterns
+/// so a tree traversal like node = node.children[extract_bitfield(instr, node.field)]
+/// can't work. (eg: one instruction can decode in two ways, but one is more desirable)
 enum DecodeNode {
+    /// Not a valid instruction
     Invalid,
+    /// Decoded to a single possible opcode
     Op(Opcode),
+    /// Access the value of field and use this as an index into children
     Child {
         field: Bitfield,
         children: Vec<DecodeNode>,
     },
+    /// Multiple possible encoding exist, try them in order.
     Bucket(Vec<DecodeEntry>),
 }
 
@@ -2338,6 +2422,8 @@ fn make_invalid_child(field: &Bitfield) -> DecodeNode {
     }
 }
 
+/// Initialize the decoding tree. This doesn't populate any opcodes yet, just
+/// sets up the tree structure so opcodes can later be added.
 fn make_decode() -> DecodeNode {
     let mut op_list = make_invalid_list(&OP_FIELD);
     let mut special_list = make_invalid_list(&SPECIAL_OP_FIELD);
@@ -2353,6 +2439,7 @@ fn make_decode() -> DecodeNode {
     mmi_list[MmiOp::Pmfhl as usize] = make_invalid_child(&SA_FIELD);
     cop0_list[CopOp::Bc as usize] = make_invalid_child(&RT_FIELD);
     cop0_list[CopOp::CS as usize] = make_invalid_child(&SPECIAL_OP_FIELD);
+    // These Mt/Mf have overlapping encodings.
     cop0_list[CopOp::Mf as usize] = DecodeNode::Bucket(vec![]);
     cop0_list[CopOp::Mt as usize] = DecodeNode::Bucket(vec![]);
     cop1_list[CopOp::CS as usize] = make_invalid_child(&SPECIAL_OP_FIELD);
@@ -2380,6 +2467,9 @@ fn make_decode() -> DecodeNode {
         children: cop1_list,
     };
 
+    // TODO: these VU0 macro-mode ops could probably be made to
+    // work with some artificial categories added, but for now just
+    // being lazy and using a bucket for all of them.
     op_list[Op::Cop2 as usize] = DecodeNode::Bucket(vec![]);
 
     DecodeNode::Child {
@@ -2388,6 +2478,7 @@ fn make_decode() -> DecodeNode {
     }
 }
 
+/// Sort by buckets so the more specific entries appear first.
 fn sort_buckets(decode: &mut DecodeNode) {
     match decode {
         DecodeNode::Child { children, .. } => {
@@ -2402,6 +2493,7 @@ fn sort_buckets(decode: &mut DecodeNode) {
     }
 }
 
+/// Add a decoder table entry for the given opcode.
 fn add_decode(decode: &mut DecodeNode, op: Opcode, info: &OpcodeInfo) {
     match decode {
         DecodeNode::Invalid => *decode = DecodeNode::Op(op),
@@ -2523,7 +2615,7 @@ impl OpcodeTable {
             ImmediateKind::AddrOffsetI16 => Ok(Immediate::AddrOffsetI16(value as i16)),
             ImmediateKind::U16 => Ok(Immediate::U16(value as u16)),
             ImmediateKind::ShiftAmount => Ok(Immediate::ShiftAmount(value as u8)),
-            ImmediateKind::BranchTarget => Ok(Immediate::BranchTarget(value as u16)),
+            ImmediateKind::BranchTarget => Ok(Immediate::BranchTarget(value as i16)),
             _ => Err("nyi".to_owned()),
         }
     }
@@ -2557,7 +2649,7 @@ impl OpcodeTable {
         }
     }
 
-    pub fn decode_instr(&self, instr: u32) -> Result<Instruction, String> {
+    pub fn decode(&self, instr: u32) -> Result<Instruction, String> {
         let op = self.decode_op(instr)?;
         let info = self.info(op);
 
@@ -2571,16 +2663,27 @@ impl OpcodeTable {
         })
     }
 
-    pub fn disassemble_instr(&self, instr: u32) -> Result<String, String> {
-        let decoded = self.decode_instr(instr)?;
-        let info = self.info(decoded.opcode);
+    pub fn disasm_instr(&self, instr: &Instruction) -> String {
+        self.disasm_with_printer(&instr, |op| op.to_string())
+    }
+
+    pub fn disasm(&self, word: u32) -> Result<String, String> {
+        Ok(self.disasm_instr(&self.decode(word)?))
+    }
+
+    pub fn disasm_with_printer(
+        &self,
+        instr: &Instruction,
+        printer: impl Fn(&Operand) -> String,
+    ) -> String {
         let mut ret = String::new();
         let mut first = true;
         let mut base = false;
+        let info = self.info(instr.opcode);
 
         write!(&mut ret, "{}", info.mips_name).unwrap();
 
-        for operand in &decoded.operands {
+        for operand in &instr.operands {
             if base {
                 ret.push('(');
             } else {
@@ -2592,7 +2695,7 @@ impl OpcodeTable {
                 ret.push(' ');
             }
 
-            ret.push_str(operand.to_string().as_str());
+            ret.push_str(&printer(operand).to_string());
 
             if matches!(operand, Operand::Immediate(Immediate::AddrOffsetI16(_))) {
                 base = true;
@@ -2604,7 +2707,7 @@ impl OpcodeTable {
             }
         }
 
-        Ok(ret)
+        ret
     }
 
     pub fn info(&self, op: Opcode) -> &OpcodeInfo {
