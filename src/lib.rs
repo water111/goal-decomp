@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 mod objectfile;
 pub use objectfile::*;
 pub use ee::*;

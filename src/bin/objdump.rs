@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::path::PathBuf;
 use std::{env, fs, process::ExitCode};
 
 use goalc::Gpr;
@@ -542,34 +543,62 @@ fn objdump(obj: &goalc::ObjectFile) {
     println!("{}", out);
 }
 
-fn main() -> ExitCode {
-    let mut args = env::args_os();
+fn run() -> Result<(), String> {
+    let mut args = env::args_os().skip(1);
+    let mut input = None;
+    let mut rewrite = None;
 
-    args.next();
-
-    let Some(path) = args.next() else {
-        eprintln!("usage: objdump <file>");
-        return ExitCode::FAILURE;
-    };
-
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            eprintln!("Failed to read {}: {err}", path.to_string_lossy());
-            return ExitCode::FAILURE;
+    while let Some(arg) = args.next() {
+        let arg_string = arg.to_string_lossy();
+        if arg_string.starts_with("-") {
+            match arg_string.as_ref() {
+                "--rewrite" => {
+                    if let Some(name) = args.next() {
+                        rewrite = Some(name);
+                    } else {
+                        return Err("expected filename after --rewrite".into());
+                    };
+                }
+                _ => return Err(format!("unknown option {}", arg.to_string_lossy())),
+            }
+        } else if input.is_some() {
+            return Err("expected only one input file.".into());
+        } else {
+            input = Some(PathBuf::from(arg));
         }
-    };
+    }
+
+    let input = input.ok_or("usage: objdump INPUT.o [--rewrite OUT.o]")?;
+    let bytes =
+        fs::read(&input).map_err(|e| format!("Failed to read {}: {e}", input.to_string_lossy()))?;
 
     let mut input = bytes.as_slice();
-    let file = match goalc::ObjectFile::read(&mut input) {
-        Ok(header) => header,
-        Err(err) => {
-            eprintln!("invalid header: {err}");
-            return ExitCode::FAILURE;
+    let file = goalc::ObjectFile::read(&mut input)?;
+
+    if let Some(name) = rewrite {
+        let bytes_out = file.write();
+        if bytes_out != bytes {
+            eprintln!(
+                "verification failed {} / {} bytes",
+                bytes_out.len(),
+                bytes.len()
+            );
+            std::fs::write(&name, bytes_out)
+                .map_err(|e| format!("Failed to write {}: {e}", name.to_string_lossy()))?;
         }
-    };
+    }
 
     objdump(&file);
 
-    ExitCode::SUCCESS
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{}", e);
+            ExitCode::FAILURE
+        }
+    }
 }

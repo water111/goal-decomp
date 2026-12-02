@@ -1,3 +1,5 @@
+use std::io::{self, Write};
+
 /// Object file library
 /// GOAL object files are divided into segments which can be loaded by the runtime into separate
 /// allocations: top-level, main, and debug. The top-level segment contains code needed to execute
@@ -13,6 +15,7 @@
 /// manual inspection.
 
 /// Modify 4-byte word at src_offset to be a pointer to dst_offset within the same segment.
+#[derive(Clone)]
 pub struct PointerLink {
     pub src_offset: u32,
     pub dst_offset: u32,
@@ -20,6 +23,7 @@ pub struct PointerLink {
 
 /// Modify a lui/ori instruction pair to get the address of dst_offset in dst_seg. The lo_hi_offset
 /// is the distance between lui and ori in words, typically 1.
+#[derive(Clone)]
 pub struct SplitPointerLink {
     pub src_offset: u32,
     pub dst_offset: u32,
@@ -80,6 +84,15 @@ pub fn segment_nickname(seg_id: usize) -> Option<&'static str> {
     }
 }
 
+pub fn segment_idx_from_nickname(nickname: &str) -> Option<usize> {
+    match nickname {
+        "top-level" => Some(TOP_LEVEL_SEGMENT),
+        "main" => Some(MAIN_SEGMENT),
+        "debug" => Some(DEBUG_SEGMENT),
+        _ => None,
+    }
+}
+
 /// Get a slice of length N from the front of input and modify input to be the remaining.
 fn take<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], String> {
     if input.len() < N {
@@ -129,7 +142,7 @@ struct SegmentInfo {
 
 impl SegmentInfo {
     /// Parse file bytes into struct.
-    pub fn parse(input: &mut &[u8]) -> Result<Self, String> {
+    fn parse(input: &mut &[u8]) -> Result<Self, String> {
         let result = Self {
             link_offset: read_u32(input)?,
             data_offset: read_u32(input)?,
@@ -141,6 +154,18 @@ impl SegmentInfo {
         }
         Ok(result)
     }
+
+    fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        for data in [
+            self.link_offset,
+            self.data_offset,
+            self.data_size,
+            self.flag,
+        ] {
+            out.write_all(&data.to_le_bytes())?
+        }
+        Ok(())
+    }
 }
 
 /// Read a byte from the link stream, returning error if it's past the end.
@@ -149,6 +174,71 @@ fn get_link(link: &[u8], offset: usize, ctxt: &str) -> Result<u8, String> {
         .get(offset)
         .ok_or_else(|| format!("unexpected end of link data: {ctxt}"))?)
 }
+
+//fn write_pointer_links(
+//    data: &mut [u8],
+//    ptrs: &Vec<PointerLink>,
+//    splits: &Vec<SplitPointerLink>,
+//    out: &mut impl Write,
+//) -> io::Result<()> {
+//    enum Link {
+//        Ptr(PointerLink),
+//        Split(SplitPointerLink),
+//    }
+//
+//    let src_offset = |link: &Link| -> isize {
+//        match link {
+//            Link::Ptr(x) => x.src_offset as isize,
+//            Link::Split(x) => x.src_offset as isize,
+//        }
+//    };
+//
+//    let write_terminator = || -> io::Result<()> { out.write_all(&[0u8]) };
+//    let mut write_integer = |mut x: u32| -> io::Result<()> {
+//        loop {
+//            // intentionally >=, next iteration writes a 0 if last byte is 0xff.
+//            if x >= 0xff {
+//                out.write_all(&[0xffu8])?;
+//                x -= 0xff;
+//            } else {
+//                return out.write_all(&[x as u8]);
+//            }
+//        }
+//    };
+//
+//
+//    let mut links: Vec<Link> = ptrs
+//        .iter()
+//        .map(|x| Link::Ptr(x.clone()))
+//        .chain(splits.iter().map(|x| Link::Split(x.clone())))
+//        .collect();
+//
+//    links.sort_by_key(src_offset);
+//
+//    let mut data_offset: isize = -4;
+//    let mut link_idx = 0;
+//
+//    loop {
+//        let link = &links[link_idx];
+//
+//        // seek to the next link
+//        let offset = src_offset(link);
+//        let seek = offset - data_offset;
+//        assert!((seek & 3) == 0);
+//        assert!(seek > 0);
+//        write_integer(seek as u32)?;
+//        data_offset += seek;
+//
+//        // write consecutive links
+//        loop {
+//
+//        }
+//
+//
+//    }
+//
+//    return out.write_all(&[0u8]);
+//}
 
 /// Read the first half of the link data, pointer links, validate them, and return them. The link
 /// data is in a stream that allows the runtime linker to easily split up the work over multiple
@@ -394,16 +484,80 @@ fn read_segment(data: &[u8], link: &[u8], segment_lengths: &[usize]) -> Result<S
         ))?;
     }
 
+    // zero out sections of data that are filled out by the linker.
+    let mut zeroed_data = data.to_owned();
+    for pointer in &split_ptrs {
+        assert!((pointer.src_offset & 3) == 0);
+        for i in 0..2 {
+            zeroed_data[pointer.src_offset as usize + i] = 0;
+            zeroed_data[pointer.src_offset as usize + i + pointer.lo_hi_offset as usize * 4] = 0;
+        }
+    }
+
+    for pointer in &ptrs {
+        assert!((pointer.src_offset & 3) == 0);
+        for i in 0..4 {
+            zeroed_data[pointer.src_offset as usize + i] = 0;
+        }
+    }
+
+    for links in &syms {
+        for link in &links.links {
+            let len = if link.offset_from_st { 2 } else { 4 };
+            assert!((link.offset & 3) == 0);
+            for i in 0..len {
+                zeroed_data[link.offset as usize + i] = 0;
+            }
+        }
+    }
+
+    for links in &types {
+        for link in &links.offsets {
+            assert!((*link & 3) == 0);
+            for i in 0..4 {
+                zeroed_data[*link as usize + i] = 0;
+            }
+        }
+    }
+
     Ok(Segment {
         pointers: ptrs,
         split_pointers: split_ptrs,
         symbols: syms,
         types: types,
-        data: data.to_owned(),
+        data: zeroed_data,
     })
 }
 
+impl Segment {
+    fn new() -> Self {
+        Self {
+            pointers: Vec::new(),
+            split_pointers: Vec::new(),
+            symbols: Vec::new(),
+            types: Vec::new(),
+            data: Vec::new(),
+        }
+    }
+}
+
 impl ObjectFile {
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            segments: vec![Segment::new(), Segment::new(), Segment::new()],
+        }
+    }
+
+    pub fn write(&self) -> Vec<u8> {
+        let mut ret = Vec::new();
+
+        // header: type tag
+        ret.extend_from_slice(&0u32.to_le_bytes());
+
+        ret
+    }
+
     pub fn read(input: &[u8]) -> Result<Self, String> {
         let file_len = input.len();
 
@@ -483,4 +637,3 @@ impl ObjectFile {
         })
     }
 }
-
