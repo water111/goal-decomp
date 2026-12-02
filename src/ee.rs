@@ -480,6 +480,17 @@ pub enum RegKind {
 pub struct Gpr(u8);
 
 impl Gpr {
+    pub const R0: Gpr = Gpr(0);
+    pub const AT: Gpr = Gpr(1);
+    pub const V0: Gpr = Gpr(2);
+    pub const V1: Gpr = Gpr(3);
+    pub const A0: Gpr = Gpr(4);
+    pub const A1: Gpr = Gpr(5);
+    pub const A2: Gpr = Gpr(6);
+    pub const A3: Gpr = Gpr(7);
+    pub const S7: Gpr = Gpr(23);
+    pub const T8: Gpr = Gpr(24);
+    pub const T9: Gpr = Gpr(25);
     pub const FP: Gpr = Gpr(30);
     pub const RA: Gpr = Gpr(31);
     pub const COUNT: usize = 32;

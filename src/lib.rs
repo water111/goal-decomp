@@ -7,3 +7,4 @@ mod ee_disasm;
 mod intern;
 mod scheme_object;
 mod read;
+mod allegro_hash_table;

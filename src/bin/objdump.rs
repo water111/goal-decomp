@@ -6,7 +6,7 @@ use std::{env, fs, process::ExitCode};
 use goalc::Gpr;
 use goalc::Opcode;
 use goalc::OpcodeTable;
-use goalc::{Immediate, Operand, Register, Segment};
+use goalc::{Immediate, Instruction, Operand, Register, Segment};
 
 /// A Label points to a 4-byte word in a specific segment.
 /// Non-word-aligned addresses are written like (L123 + 2)
@@ -41,6 +41,11 @@ enum WordLink {
     Bt(u32),
 }
 
+enum FunctionId {
+    Global { symbol_idx: usize },
+    Method { type_symbol_idx: usize, slot: u16 },
+}
+
 /// A word appearing in the object file data, with all the metadata needed
 /// for printing it with linker/symbolic information.
 struct LinkedWord {
@@ -48,6 +53,144 @@ struct LinkedWord {
     link: WordLink,
     label_id: Option<u32>,
     in_function: Option<u32>, // word index of fp register in function.
+    function_start: Option<FunctionId>, // symbol index of function name.
+}
+
+fn get_top_level_instrs(
+    top_level_words: &Vec<LinkedWord>,
+    op_table: &OpcodeTable,
+) -> Vec<(usize, Instruction)> {
+    top_level_words
+        .iter()
+        .enumerate()
+        .filter(|x| x.1.in_function.is_some())
+        .map(|(idx, x)| (idx, op_table.decode(x.value).unwrap()))
+        .collect()
+}
+
+fn lui_ori_label_sw(
+    (lui, ori, sw): (&Instruction, &Instruction, &Instruction),
+    (hi_word, lo_word, store_word): (&LinkedWord, &LinkedWord, &LinkedWord),
+) -> Option<(Label, usize)> {
+    // check opcodes
+    let (Opcode::Lui, Opcode::Ori, Opcode::Sw) = (lui.opcode, ori.opcode, sw.opcode) else {
+        return None;
+    };
+
+    use Operand::Register as R;
+    use Register::Gpr as G;
+
+    let (
+        [R(G(lui_reg)), _],
+        [R(G(ori_dest)), R(G(ori_src)), _],
+        [R(G(store_src)), _, R(G(Gpr::S7))],
+    ) = (
+        lui.operands.as_slice(),
+        ori.operands.as_slice(),
+        sw.operands.as_slice(),
+    )
+    else {
+        return None;
+    };
+
+    if (lui_reg != ori_src) || (ori_dest != store_src) {
+        return None;
+    }
+
+    match (&hi_word.link, &lo_word.link, &store_word.link) {
+        (WordLink::Hi16Pointer(hi), WordLink::Lo16Pointer(lo), WordLink::SymOffset(symbol))
+            if hi == lo && hi.1 % 4 == 0 =>
+        {
+            Some(((hi.0, hi.1 / 4), *symbol))
+        }
+        _ => None,
+    }
+}
+
+fn detect_method_set(
+    instrs: [&Instruction; 6],
+    words: [&LinkedWord; 6],
+    top: &Segment,
+) -> Option<(Label, usize, u16)> {
+    use Operand::{Immediate as Imm, Register as Reg};
+    use Register::Gpr as G;
+
+    let [
+        (Opcode::Lw, [Reg(G(Gpr::T9)), _, Reg(G(Gpr::S7))]),
+        (Opcode::Lw, [Reg(G(Gpr::A0)), _, Reg(G(Gpr::S7))]),
+        (Opcode::Addiu, [Reg(G(Gpr::A1)), Reg(G(Gpr::R0)), Imm(Immediate::I16(slot))]),
+        (Opcode::Lui, [Reg(G(lui_dst)), _]),
+        (Opcode::Ori, [Reg(G(Gpr::A2)), Reg(G(ori_src)), _]),
+        (Opcode::Jalr, [Reg(G(Gpr::RA)), Reg(G(Gpr::T9))]),
+    ] = instrs.map(|i| (i.opcode, i.operands.as_slice()))
+    else {
+        return None;
+    };
+
+    if lui_dst != ori_src {
+        return None;
+    }
+
+    let [
+        WordLink::SymOffset(func_sym),
+        WordLink::SymOffset(type_sym),
+        WordLink::None,
+        WordLink::Hi16Pointer(hi),
+        WordLink::Lo16Pointer(lo),
+        WordLink::None,
+    ] = words.map(|w| &w.link)
+    else {
+        return None;
+    };
+
+    if top.symbols.get(*func_sym)?.name != "method-set!" || hi != lo {
+        return None;
+    }
+
+    let (segment, byte_offset) = *hi;
+    if byte_offset % 4 != 0 {
+        return None;
+    }
+
+    let method_slot = u16::try_from(*slot).unwrap();
+    Some(((segment, byte_offset / 4), *type_sym, method_slot))
+}
+
+fn set_global_functions(
+    top_level_instructions: &Vec<(usize, Instruction)>,
+    words: &mut Vec<Vec<LinkedWord>>,
+    top_segment: &Segment,
+) {
+    for [(i, a), (j, b), (k, c)] in top_level_instructions.array_windows() {
+        let matched = {
+            let top = &words[goalc::TOP_LEVEL_SEGMENT];
+            lui_ori_label_sw((a, b, c), (&top[*i], &top[*j], &top[*k]))
+        };
+
+        if let Some(((segment, word_idx), symbol_idx)) = matched {
+            words[segment as usize][word_idx as usize].function_start =
+                Some(FunctionId::Global { symbol_idx });
+        }
+    }
+
+    for window in top_level_instructions.array_windows::<6>() {
+        if window[5].0 - window[0].0 != 5 {
+            continue; // skip windows crossing gap
+        }
+
+        let top_words = &words[goalc::TOP_LEVEL_SEGMENT];
+        let instrs = window.each_ref().map(|(_, instr)| instr);
+        let linked = window.each_ref().map(|(i, _)| &top_words[*i]);
+
+        if let Some(((segment, word_idx), type_symbol_idx, slot)) =
+            detect_method_set(instrs, linked, top_segment)
+        {
+            words[segment as usize][word_idx as usize].function_start = Some(FunctionId::Method {
+                type_symbol_idx,
+                slot,
+            });
+        }
+    }
 }
 
 /// Create the initial vector of LinkedWord, without linking data filled in.
@@ -59,6 +202,7 @@ fn make_data_words(seg: &goalc::Segment) -> Vec<LinkedWord> {
             link: WordLink::None,
             label_id: None,
             in_function: None,
+            function_start: None,
         })
         .collect()
 }
@@ -73,6 +217,14 @@ fn get_fp_relative(instr: &goalc::Instruction) -> Option<u32> {
                 _,
                 Operand::Immediate(Immediate::AddrOffsetI16(offset)),
                 Operand::Register(Register::Gpr(Gpr::FP)),
+            ],
+        )
+        | (
+            Opcode::Daddiu,
+            [
+                _,
+                Operand::Register(Register::Gpr(Gpr::FP)),
+                Operand::Immediate(Immediate::I16(offset)),
             ],
         ) => {
             assert!(*offset >= 0);
@@ -137,7 +289,6 @@ fn disasm_func_word(
     op_table: &OpcodeTable,
     seg_idx: usize,
 ) {
-
     // decode the mips instruction
     let instr = match op_table.decode(word.value) {
         Ok(instr) => instr,
@@ -323,6 +474,12 @@ fn objdump(obj: &goalc::ObjectFile) {
         segment_words[segment as usize][word_idx as usize].label_id = Some(label_id);
     }
 
+    // insert function names
+    set_global_functions(
+        &get_top_level_instrs(&segment_words[goalc::TOP_LEVEL_SEGMENT], &op_table),
+        &mut segment_words,
+        &obj.segments[goalc::TOP_LEVEL_SEGMENT],
+    );
 
     // order of segments to display
     const SEG_ORDER: &'static [usize] = &[
@@ -350,6 +507,26 @@ fn objdump(obj: &goalc::ObjectFile) {
         for word in &segment_words[seg_idx] {
             if let Some(i) = word.label_id {
                 writeln!(out, "L{}:", i).unwrap();
+            }
+
+            if let Some(function_start) = &word.function_start {
+                match function_start {
+                    FunctionId::Global { symbol_idx } => writeln!(
+                        out,
+                        ".function {}",
+                        obj.segments[goalc::TOP_LEVEL_SEGMENT].symbols[*symbol_idx].name
+                    ),
+                    FunctionId::Method {
+                        type_symbol_idx,
+                        slot,
+                    } => writeln!(
+                        out,
+                        ".method {} {}",
+                        obj.segments[goalc::TOP_LEVEL_SEGMENT].symbols[*type_symbol_idx].name,
+                        slot
+                    ),
+                }
+                .unwrap();
             }
 
             if word.in_function.is_some() {
@@ -382,8 +559,6 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-
-    println!("read {} bytes", bytes.len());
 
     let mut input = bytes.as_slice();
     let file = match goalc::ObjectFile::read(&mut input) {
