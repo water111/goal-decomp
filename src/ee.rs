@@ -859,17 +859,25 @@ pub enum Immediate {
     /// MIPS-format for jump address (words relative to 256 MB page)
     JumpAddress(u32),
     /// Mask for vector float lanes (4-bits)
-    LaneMask { x: bool, y: bool, z: bool, w: bool },
+    LaneMask {
+        x: bool,
+        y: bool,
+        z: bool,
+        w: bool,
+    },
     /// Specifier for a single vector float lane
     Lane(Lane),
+    U15(u16),
+    I5(i8),
 }
 
 impl fmt::Display for Immediate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Immediate::I16(x) => write!(f, "{}", x),
+            Immediate::I5(x) => write!(f, "{}", x),
             Immediate::AddrOffsetI16(x) => write!(f, "{}", x),
-            Immediate::U16(x) => write!(f, "{}", x),
+            Immediate::U16(x) | Immediate::U15(x) => write!(f, "{}", x),
             Immediate::BranchTarget(x) => write!(f, "{}", x),
             Immediate::U20(x) => write!(f, "{}", x),
             Immediate::ShiftAmount(x) => write!(f, "{}", x),
@@ -2612,8 +2620,12 @@ impl OpcodeTable {
 
         if info.encoding != (info.encoding_mask & instr) {
             Err(format!(
-                "Invalid encoding for {}: 0x{:x}",
-                info.mips_name, instr
+                "Invalid encoding for {}: 0x{:x} (encoding 0x{:x}, masked 0x{:x}, bad 0x{:x}",
+                info.mips_name,
+                instr,
+                info.encoding,
+                (info.encoding_mask & instr),
+                info.encoding ^ (info.encoding_mask & instr)
             ))
         } else {
             Ok(op)
@@ -2622,12 +2634,28 @@ impl OpcodeTable {
 
     fn decode_immediate(&self, value: u32, info: &ImmediateKind) -> Result<Immediate, String> {
         match info {
+            ImmediateKind::I5 => Ok(Immediate::I5(value as i8)),
             ImmediateKind::I16 => Ok(Immediate::I16(value as i16)),
             ImmediateKind::AddrOffsetI16 => Ok(Immediate::AddrOffsetI16(value as i16)),
             ImmediateKind::U16 => Ok(Immediate::U16(value as u16)),
+            ImmediateKind::U15 => Ok(Immediate::U15(value as u16)),
             ImmediateKind::ShiftAmount => Ok(Immediate::ShiftAmount(value as u8)),
             ImmediateKind::BranchTarget => Ok(Immediate::BranchTarget(value as i16)),
-            _ => Err("nyi".to_owned()),
+            ImmediateKind::LaneMask => Ok(Immediate::LaneMask {
+                x: (value & 1) != 0,
+                y: (value & 2) != 0,
+                z: (value & 4) != 0,
+                w: (value & 8) != 0,
+            }),
+            ImmediateKind::Lane => Ok(Immediate::Lane(match value {
+                0 => Lane::X,
+                1 => Lane::Y,
+                2 => Lane::Z,
+                3 => Lane::W,
+                _ => panic!(),
+            })),
+            ImmediateKind::U20 => Ok(Immediate::U20(value as u32)),
+            _ => Err(format!("nyi {:?}", info)),
         }
     }
 
@@ -2955,8 +2983,8 @@ impl OpcodeTable {
         def(Opcode::Pnor, drd_srs_srt_m3("pnor", Mmi3Op::Pnor));
         def(Opcode::Por, drd_srs_srt_m3("por", Mmi3Op::Por));
         def(Opcode::Ppac5, drd_srt_m0("ppac5", Mmi0Op::Ppac5));
-        def(Opcode::Ppacb, drd_srt_m0("ppacb", Mmi0Op::Ppacb));
-        def(Opcode::Ppach, drd_srt_m0("ppach", Mmi0Op::Ppach));
+        def(Opcode::Ppacb, drd_srs_srt_m0("ppacb", Mmi0Op::Ppacb));
+        def(Opcode::Ppach, drd_srs_srt_m0("ppach", Mmi0Op::Ppach));
         def(Opcode::Ppacw, drd_srt_m0("ppacw", Mmi0Op::Ppacw));
         def(Opcode::Prevh, drd_srt_m2("prevh", Mmi2Op::Prevh));
         def(Opcode::Prot3w, drd_srt_m2("prot3w", Mmi2Op::Prot3w));

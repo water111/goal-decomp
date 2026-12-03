@@ -429,7 +429,7 @@ fn objdump(obj: &goalc::ObjectFile) {
             let word = &mut words[word_idx];
             assert!(matches!(word.link, WordLink::None));
             word.link = WordLink::Hi16Pointer((link.dst_seg, link.dst_offset));
-            words[word_idx + link.lo_hi_offset as usize].link =
+            words[word_idx + link.lo_hi_word_offset as usize].link =
                 WordLink::Lo16Pointer((link.dst_seg, link.dst_offset));
         }
 
@@ -546,18 +546,14 @@ fn objdump(obj: &goalc::ObjectFile) {
 fn run() -> Result<(), String> {
     let mut args = env::args_os().skip(1);
     let mut input = None;
-    let mut rewrite = None;
+    let mut rewrite = false;
 
     while let Some(arg) = args.next() {
         let arg_string = arg.to_string_lossy();
         if arg_string.starts_with("-") {
             match arg_string.as_ref() {
                 "--rewrite" => {
-                    if let Some(name) = args.next() {
-                        rewrite = Some(name);
-                    } else {
-                        return Err("expected filename after --rewrite".into());
-                    };
+                    rewrite = true;
                 }
                 _ => return Err(format!("unknown option {}", arg.to_string_lossy())),
             }
@@ -575,7 +571,9 @@ fn run() -> Result<(), String> {
     let mut input = bytes.as_slice();
     let file = goalc::ObjectFile::read(&mut input)?;
 
-    if let Some(name) = rewrite {
+    let mut ret: Result<(), String> = Ok(());
+
+    if rewrite {
         let bytes_out = file.write();
         if bytes_out != bytes {
             eprintln!(
@@ -583,14 +581,14 @@ fn run() -> Result<(), String> {
                 bytes_out.len(),
                 bytes.len()
             );
-            std::fs::write(&name, bytes_out)
-                .map_err(|e| format!("Failed to write {}: {e}", name.to_string_lossy()))?;
+            ret = Err("verification failed".to_owned());
+        } else {
+            println!("[PASS] {} bytes", bytes_out.len());
         }
     }
 
     objdump(&file);
-
-    Ok(())
+    ret
 }
 
 fn main() -> ExitCode {

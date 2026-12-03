@@ -1,18 +1,20 @@
+//! Object file library
+//! GOAL object files are divided into segments which can be loaded by the runtime into separate
+//! allocations: top-level, main, and debug. The top-level segment contains code needed to execute
+//! the "top level" of a file: statements that appear outside of any function definition. This
+//! segment only runs once and can be discarded to save memory.
+//! Each segment has link data which is consumed by the linker at runtime to fix up pointer
+//! relocations. It can insert links to data (possibly in other segments of the same object) or to
+//! symbols and types. The linker can patch up MIPS instruction sequences emitted by the compiler
+//! to load the correct offset or constant. The link data is discarded after linking to save memory.
+
+//! This library exposes data in the user-friendly ObjectFile, Segment types,
+//! handling reading and writing from file, and dumping to a text file similar to objdump for
+//! manual inspection.
+//! For matching output, the symbol and type links must be provided in the right order. The
+//! other data can be provided in any order and is sorted correctly by the writer.
+
 use std::io::{self, Write};
-
-/// Object file library
-/// GOAL object files are divided into segments which can be loaded by the runtime into separate
-/// allocations: top-level, main, and debug. The top-level segment contains code needed to execute
-/// the "top level" of a file: statements that appear outside of any function definition. This
-/// segment only runs once and can be discarded to save memory.
-/// Each segment has link data which is consumed by the linker at runtime to fix up pointer
-/// relocations. It can insert links to data (possibly in other segments of the same object) or to
-/// symbols and types. The linker can patch up MIPS instruction sequences emitted by the compiler
-/// to load the correct offset or constant.
-
-/// This library exposes data in the user-friendly ObjectFile, Segment types,
-/// handling reading and writing from file, and dumping to a text file similar to objdump for
-/// manual inspection.
 
 /// Modify 4-byte word at src_offset to be a pointer to dst_offset within the same segment.
 #[derive(Clone)]
@@ -28,7 +30,7 @@ pub struct SplitPointerLink {
     pub src_offset: u32,
     pub dst_offset: u32,
     pub dst_seg: u8,
-    pub lo_hi_offset: u8,
+    pub lo_hi_word_offset: u8,
 }
 
 /// Modify addresses to point to a type with the given number of methods.
@@ -65,7 +67,7 @@ pub struct Segment {
     pub data: Vec<u8>,
 }
 
-/// Objectfile is a collection of segments
+/// An object file's segments, including link and data sections.
 pub struct ObjectFile {
     pub name: String,
     pub segments: Vec<Segment>,
@@ -75,6 +77,7 @@ pub const MAIN_SEGMENT: usize = 0;
 pub const DEBUG_SEGMENT: usize = 1;
 pub const TOP_LEVEL_SEGMENT: usize = 2;
 
+/// Get the nickname for a segment by index.
 pub fn segment_nickname(seg_id: usize) -> Option<&'static str> {
     match seg_id {
         TOP_LEVEL_SEGMENT => Some("top-level"),
@@ -84,6 +87,7 @@ pub fn segment_nickname(seg_id: usize) -> Option<&'static str> {
     }
 }
 
+/// Get the index of a segment from its nickname.
 pub fn segment_idx_from_nickname(nickname: &str) -> Option<usize> {
     match nickname {
         "top-level" => Some(TOP_LEVEL_SEGMENT),
@@ -155,6 +159,7 @@ impl SegmentInfo {
         Ok(result)
     }
 
+    /// Write out the segment info
     fn write(&self, out: &mut impl Write) -> io::Result<()> {
         for data in [
             self.link_offset,
@@ -175,30 +180,30 @@ fn get_link(link: &[u8], offset: usize, ctxt: &str) -> Result<u8, String> {
         .ok_or_else(|| format!("unexpected end of link data: {ctxt}"))?)
 }
 
-fn write_integer(mut x: u32, last: bool, out: &mut impl Write) -> io::Result<()> {
+/// Write an integer into the stream. The format is an array of bytes that sums to
+/// the correct value and ends with a non-0xff byte. This is not a great encoding
+/// to save space and ends up putting a lot of 0xff's in the table...
+fn write_integer(mut x: u32, out: &mut impl Write) -> io::Result<()> {
     loop {
         // intentionally >=, next iteration will write a 0 if last byte is 0xff.
         if x >= 0xff {
             out.write_all(&[0xffu8])?;
             x -= 0xff;
-            // After receiving [0xff, 0x0], the linker always interprets the next
-            // value as a count and never a terminator, even if it's 0. Add an
-            // extra zero to do no work and check for the terminator.
-            if last && x == 0 {
-                out.write_all(&[0u8])?;
-            }
         } else {
             return out.write_all(&[x as u8]);
         }
     }
 }
 
+/// Write the pointer link section to out.
 fn write_pointer_links(
     data: &mut [u8],
     ptrs: &Vec<PointerLink>,
     splits: &Vec<SplitPointerLink>,
     out: &mut impl Write,
 ) -> io::Result<()> {
+    // first, merge together the two links and sort by address.
+    // the original game interleaves these.
     enum Link {
         Ptr(PointerLink),
         Split(SplitPointerLink),
@@ -219,29 +224,32 @@ fn write_pointer_links(
 
     links.sort_by_key(src_offset);
 
+    // initial linker state - offset of -4 so seeking to the first word
+    // requires a non-zero count. Then, all counts are non-zero.
     let mut data_offset: isize = -4;
     let mut fixing_run: Option<usize> = None;
 
+    // add each link, patching data and filling out the link stream.
     for link in &links {
         let link_src_offset = src_offset(link) as usize;
-        // maintain or end the current run.
+
+        // increment or end the current run.
         if let Some(count) = &mut fixing_run {
             if data_offset as usize != link_src_offset {
-                write_integer(*count as u32, false, out)?;
+                write_integer(*count as u32, out)?;
                 fixing_run = None;
             } else {
                 *count += 1;
             }
         }
 
-        // seek if we aren't in a run
+        // seek if we aren't in a run, starting a run.
         if fixing_run.is_none() {
-            // seek to the next link
             let offset = src_offset(link);
             let seek = offset - data_offset;
             assert!((seek & 3) == 0);
             assert!(seek > 0);
-            write_integer((seek / 4) as u32, false, out)?;
+            write_integer((seek / 4) as u32, out)?;
             data_offset += seek;
             fixing_run = Some(1);
         }
@@ -256,11 +264,13 @@ fn write_pointer_links(
                 assert!(bytes[3] == 0);
             }
             Link::Split(x) => {
+                // hi = [dst_offset[2], dst_seg | (lo_hi << 4), instr, instr]
+                // lo = [dst_offset[0], dst_offset[1], instr, instr]
                 let bytes = x.dst_offset.to_le_bytes();
-                assert!(x.lo_hi_offset < 16 && x.lo_hi_offset > 0);
+                assert!(x.lo_hi_word_offset < 16 && x.lo_hi_word_offset > 0);
                 assert!(x.dst_seg < 16);
-                data[link_src_offset + 1] = x.dst_seg | (x.lo_hi_offset << 4);
-                let lo_offset = link_src_offset + x.lo_hi_offset as usize * 4;
+                data[link_src_offset + 1] = x.dst_seg | (x.lo_hi_word_offset << 4);
+                let lo_offset = link_src_offset + x.lo_hi_word_offset as usize * 4;
                 data[lo_offset] = bytes[0];
                 data[lo_offset + 1] = bytes[1];
                 data[link_src_offset] = bytes[2];
@@ -271,7 +281,10 @@ fn write_pointer_links(
     }
 
     if let Some(count) = &mut fixing_run {
-        write_integer(*count as u32, true, out)?;
+        // if the count is > 255, it may trigger a bug in the original linker where it skips
+        // the termination check if the count ends with a 0 byte.
+        assert!(*count < 255);
+        write_integer(*count as u32, out)?;
     }
 
     return out.write_all(&[0u8]);
@@ -365,7 +378,7 @@ fn read_pointer_links(
                         src_offset: data_offset as u32,
                         dst_offset: offset as u32,
                         dst_seg: dst_seg,
-                        lo_hi_offset: lo_hi_offset,
+                        lo_hi_word_offset: lo_hi_offset,
                     });
                 }
                 data_offset += 4;
@@ -411,7 +424,15 @@ fn get_link_name(link: &[u8]) -> Result<(usize, String), String> {
     Ok((end + 1, s.to_owned()))
 }
 
-// Read the offsets of the data to patch to refer to the given symbol.
+/// Write a null-terminated UTF-8 string to the link table.
+fn write_link_name(name: &str, out: &mut impl Write) -> io::Result<()> {
+    let bytes = name.as_bytes();
+    assert!(bytes.iter().all(|x| *x != 0));
+    out.write_all(name.as_bytes())?;
+    out.write_all(&[0u8])
+}
+
+/// Read the offsets of the data to patch to refer to the given symbol.
 fn get_symbol_link_offsets(link: &[u8]) -> Result<(usize, Vec<u32>), String> {
     let mut data_offset = 0;
     let mut link_offset = 0;
@@ -436,19 +457,76 @@ fn get_symbol_link_offsets(link: &[u8]) -> Result<(usize, Vec<u32>), String> {
     }
 }
 
-fn write_symbol_link_offsets(out: &mut impl Write, data: &Vec<u32>) -> io::Result<()> {
-    assert!(!data.is_empty());
+/// Write the offset data for symbol links
+fn write_symbol_link_offsets(
+    out: &mut impl Write,
+    data: impl IntoIterator<Item = u32>,
+) -> io::Result<()> {
     let mut prev = 0;
 
-    let mut sorted = data.clone();
+    // collect and sort in incrementing order to store positive increment between link
+    // locations.
+    let mut sorted: Vec<u32> = data.into_iter().collect();
+    assert!(!sorted.is_empty());
     sorted.sort();
     assert!(sorted.array_windows().all(|[a, b]| a != b));
 
     for x in sorted {
         assert!((x & 3) == 0);
-        write_integer((x - prev) / 4, false, out)?;
+        write_integer((x - prev) / 4, out)?;
         prev = x;
     }
+    out.write_all(&[0u8])
+}
+
+/// Write link table data for types and symbols.
+/// Although the linker supports these being interleaved, all types come before all symbols.
+fn write_symbol_type_links(
+    type_links: &Vec<TypeLinks>,
+    symbol_links: &Vec<SymbolLinks>,
+    data: &mut [u8],
+    out: &mut impl Write,
+) -> io::Result<()> {
+    for link in type_links {
+        // uppper bit is set to indicate type linking, lower 7 bits is method count.
+        assert!(link.num_methods < 0x80);
+        out.write_all(&[link.num_methods | 0x80])?;
+        write_link_name(&link.name, out)?;
+        write_symbol_link_offsets(out, link.offsets.iter().copied())?;
+
+        // data is set to 0xffff'ffff to indicate the full word is replaced.
+        for offset in &link.offsets {
+            for i in 0..4 {
+                data[*offset as usize + i] = 0xff;
+            }
+        }
+    }
+
+    for links in symbol_links {
+        assert!(!links.name.is_empty());
+        let first_byte = links.name.as_bytes()[0];
+        // identified as a symbol by the first byte not having upper bit set,
+        // which is true of ASCII characters.
+        assert!(first_byte > 0 && first_byte < 0x80);
+
+        write_link_name(&links.name, out)?;
+        write_symbol_link_offsets(out, links.links.iter().map(|x| x.offset))?;
+
+        for link in &links.links {
+            if link.offset_from_st {
+                // set lower-16 of the word to 0 to indicate an offset patch
+                // of an instruction immediate.
+                data[link.offset as usize] = 0;
+                data[link.offset as usize + 1] = 0;
+            } else {
+                // otherwise, all 0xff's for patching the entire word.
+                for i in 0..4 {
+                    data[link.offset as usize + i] = 0xff
+                }
+            }
+        }
+    }
+
     out.write_all(&[0u8])
 }
 
@@ -482,6 +560,16 @@ fn read_symbols_links(
         link_offset += seek;
 
         if is_type {
+            for &offset in &offsets {
+                let word = data
+                    .get(offset as usize..)
+                    .and_then(|rest| rest.first_chunk::<4>());
+                match word {
+                    Some([0xff, 0xff, 0xff, 0xff]) => {}
+                    Some(_) => return Err("invalid type placeholder".to_owned()),
+                    None => return Err("type link out of bounds".to_owned()),
+                }
+            }
             types.push(TypeLinks {
                 name: name,
                 offsets: offsets,
@@ -516,10 +604,15 @@ fn read_symbols_links(
             });
         }
     }
-    Ok((link_offset, symbols, types))
+    Ok((link_offset + 1, symbols, types))
 }
 
-fn read_segment(data: &[u8], link: &[u8], segment_lengths: &[usize]) -> Result<Segment, String> {
+fn read_segment(
+    data: &[u8],
+    link: &[u8],
+    segment_lengths: &[usize],
+    is_last: bool,
+) -> Result<Segment, String> {
     let mut linkp = link;
 
     let (ptrs, split_ptrs, offset) = read_pointer_links(data, linkp, segment_lengths)?;
@@ -528,7 +621,16 @@ fn read_segment(data: &[u8], link: &[u8], segment_lengths: &[usize]) -> Result<S
     let (offset, syms, types) = read_symbols_links(data, linkp)?;
     linkp = &linkp[offset..];
 
-    if linkp.len() >= 16 {
+    if !is_last && !linkp.is_empty() {
+        return Err(format!(
+            "unexpected got padding in between link streams ({} bytes)",
+            linkp.len()
+        ));
+    }
+
+    // NOTE: >16 is correct -- if the link table size is a multiple of 16 they insert
+    // 16 bytes of padding.
+    if linkp.len() > 16 {
         return Err(format!("got {} bytes after link stream ended", linkp.len()));
     }
 
@@ -545,7 +647,8 @@ fn read_segment(data: &[u8], link: &[u8], segment_lengths: &[usize]) -> Result<S
         assert!((pointer.src_offset & 3) == 0);
         for i in 0..2 {
             zeroed_data[pointer.src_offset as usize + i] = 0;
-            zeroed_data[pointer.src_offset as usize + i + pointer.lo_hi_offset as usize * 4] = 0;
+            zeroed_data[pointer.src_offset as usize + i + pointer.lo_hi_word_offset as usize * 4] =
+                0;
         }
     }
 
@@ -584,7 +687,22 @@ fn read_segment(data: &[u8], link: &[u8], segment_lengths: &[usize]) -> Result<S
     })
 }
 
+struct SegmentData {
+    data: Vec<u8>,
+    link: Vec<u8>,
+}
+
 impl Segment {
+    fn write(&self) -> SegmentData {
+        let mut data = self.data.clone();
+        let mut link: Vec<u8> = Vec::new();
+
+        write_pointer_links(&mut data, &self.pointers, &self.split_pointers, &mut link).unwrap();
+        write_symbol_type_links(&self.types, &self.symbols, &mut data, &mut link).unwrap();
+
+        SegmentData { data, link }
+    }
+
     fn new() -> Self {
         Self {
             pointers: Vec::new(),
@@ -597,6 +715,7 @@ impl Segment {
 }
 
 impl ObjectFile {
+    const VERSION: u32 = 3;
     pub fn new(name: &str) -> Self {
         Self {
             name: name.to_owned(),
@@ -605,10 +724,59 @@ impl ObjectFile {
     }
 
     pub fn write(&self) -> Vec<u8> {
+        let data: Vec<SegmentData> = self.segments.iter().map(|x| x.write()).collect();
+
+        const HEADER_SIZE: usize = 128;
+        let all_link_size: usize = data.iter().map(|seg| seg.link.len()).sum();
+        // NOTE: if the link size is a multiple of 16 already, 16 padding bytes
+        // are inserted.
+        let padded_link_size = (all_link_size + 1).next_multiple_of(16);
+
         let mut ret = Vec::new();
 
         // header: type tag
         ret.extend_from_slice(&0u32.to_le_bytes());
+        // header: link length
+        ret.extend_from_slice(&((HEADER_SIZE + padded_link_size) as u32).to_le_bytes());
+        // header: version
+        ret.extend_from_slice(&Self::VERSION.to_le_bytes());
+        // header: num segments
+        ret.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        // header name:
+        assert!(self.name.as_bytes().len() < 64);
+        ret.extend_from_slice(self.name.as_bytes());
+        // padding after name
+        assert!(ret.len() < 80);
+        ret.resize(80, 0);
+
+        // segment infos
+        let mut link_offset: u32 = HEADER_SIZE as u32;
+        let mut data_offset: u32 = 0;
+        for seg in &data {
+            SegmentInfo {
+                link_offset,
+                data_offset,
+                data_size: seg.data.len() as u32,
+                flag: 0,
+            }
+            .write(&mut ret)
+            .unwrap();
+
+            link_offset += seg.link.len() as u32;
+            data_offset += seg.data.len().next_multiple_of(16) as u32;
+        }
+
+        // link data
+        for seg in &data {
+            ret.extend_from_slice(seg.link.as_slice());
+        }
+
+        // padding for data
+        ret.resize(HEADER_SIZE + padded_link_size, 0);
+        for seg in &data {
+            ret.extend_from_slice(seg.data.as_slice());
+            ret.resize(ret.len().next_multiple_of(16), 0);
+        }
 
         ret
     }
@@ -626,7 +794,7 @@ impl ObjectFile {
         }
         let link_length = read_u32(&mut p)?;
         let version = read_u32(&mut p)?;
-        if version != 3 {
+        if version != Self::VERSION {
             return Err(format!(
                 "invalid version {version} in ObjectHeaderV3 (expected 3)"
             ));
@@ -687,7 +855,10 @@ impl ObjectFile {
                 .to_owned(),
             segments: data
                 .iter()
-                .map(|x| -> Result<Segment, String> { read_segment(x.data, x.link, &seg_lengths) })
+                .enumerate()
+                .map(|(i, seg)| -> Result<Segment, String> {
+                    read_segment(seg.data, seg.link, &seg_lengths, i + 1 == data.len())
+                })
                 .collect::<Result<Vec<_>, _>>()?,
         })
     }
