@@ -175,70 +175,107 @@ fn get_link(link: &[u8], offset: usize, ctxt: &str) -> Result<u8, String> {
         .ok_or_else(|| format!("unexpected end of link data: {ctxt}"))?)
 }
 
-//fn write_pointer_links(
-//    data: &mut [u8],
-//    ptrs: &Vec<PointerLink>,
-//    splits: &Vec<SplitPointerLink>,
-//    out: &mut impl Write,
-//) -> io::Result<()> {
-//    enum Link {
-//        Ptr(PointerLink),
-//        Split(SplitPointerLink),
-//    }
-//
-//    let src_offset = |link: &Link| -> isize {
-//        match link {
-//            Link::Ptr(x) => x.src_offset as isize,
-//            Link::Split(x) => x.src_offset as isize,
-//        }
-//    };
-//
-//    let write_terminator = || -> io::Result<()> { out.write_all(&[0u8]) };
-//    let mut write_integer = |mut x: u32| -> io::Result<()> {
-//        loop {
-//            // intentionally >=, next iteration writes a 0 if last byte is 0xff.
-//            if x >= 0xff {
-//                out.write_all(&[0xffu8])?;
-//                x -= 0xff;
-//            } else {
-//                return out.write_all(&[x as u8]);
-//            }
-//        }
-//    };
-//
-//
-//    let mut links: Vec<Link> = ptrs
-//        .iter()
-//        .map(|x| Link::Ptr(x.clone()))
-//        .chain(splits.iter().map(|x| Link::Split(x.clone())))
-//        .collect();
-//
-//    links.sort_by_key(src_offset);
-//
-//    let mut data_offset: isize = -4;
-//    let mut link_idx = 0;
-//
-//    loop {
-//        let link = &links[link_idx];
-//
-//        // seek to the next link
-//        let offset = src_offset(link);
-//        let seek = offset - data_offset;
-//        assert!((seek & 3) == 0);
-//        assert!(seek > 0);
-//        write_integer(seek as u32)?;
-//        data_offset += seek;
-//
-//        // write consecutive links
-//        loop {
-//
-//        }
-//
-//
-//    }
-//
-//    return out.write_all(&[0u8]);
-//}
+fn write_integer(mut x: u32, last: bool, out: &mut impl Write) -> io::Result<()> {
+    loop {
+        // intentionally >=, next iteration will write a 0 if last byte is 0xff.
+        if x >= 0xff {
+            out.write_all(&[0xffu8])?;
+            x -= 0xff;
+            // After receiving [0xff, 0x0], the linker always interprets the next
+            // value as a count and never a terminator, even if it's 0. Add an
+            // extra zero to do no work and check for the terminator.
+            if last && x == 0 {
+                out.write_all(&[0u8])?;
+            }
+        } else {
+            return out.write_all(&[x as u8]);
+        }
+    }
+}
+
+fn write_pointer_links(
+    data: &mut [u8],
+    ptrs: &Vec<PointerLink>,
+    splits: &Vec<SplitPointerLink>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    enum Link {
+        Ptr(PointerLink),
+        Split(SplitPointerLink),
+    }
+
+    let src_offset = |link: &Link| -> isize {
+        match link {
+            Link::Ptr(x) => x.src_offset as isize,
+            Link::Split(x) => x.src_offset as isize,
+        }
+    };
+
+    let mut links: Vec<Link> = ptrs
+        .iter()
+        .map(|x| Link::Ptr(x.clone()))
+        .chain(splits.iter().map(|x| Link::Split(x.clone())))
+        .collect();
+
+    links.sort_by_key(src_offset);
+
+    let mut data_offset: isize = -4;
+    let mut fixing_run: Option<usize> = None;
+
+    for link in &links {
+        let link_src_offset = src_offset(link) as usize;
+        // maintain or end the current run.
+        if let Some(count) = &mut fixing_run {
+            if data_offset as usize != link_src_offset {
+                write_integer(*count as u32, false, out)?;
+                fixing_run = None;
+            } else {
+                *count += 1;
+            }
+        }
+
+        // seek if we aren't in a run
+        if fixing_run.is_none() {
+            // seek to the next link
+            let offset = src_offset(link);
+            let seek = offset - data_offset;
+            assert!((seek & 3) == 0);
+            assert!(seek > 0);
+            write_integer((seek / 4) as u32, false, out)?;
+            data_offset += seek;
+            fixing_run = Some(1);
+        }
+
+        // write data
+        match link {
+            Link::Ptr(x) => {
+                let bytes = x.dst_offset.to_le_bytes();
+                for i in 0..4 {
+                    data[link_src_offset + i] = bytes[i];
+                }
+                assert!(bytes[3] == 0);
+            }
+            Link::Split(x) => {
+                let bytes = x.dst_offset.to_le_bytes();
+                assert!(x.lo_hi_offset < 16 && x.lo_hi_offset > 0);
+                assert!(x.dst_seg < 16);
+                data[link_src_offset + 1] = x.dst_seg | (x.lo_hi_offset << 4);
+                let lo_offset = link_src_offset + x.lo_hi_offset as usize * 4;
+                data[lo_offset] = bytes[0];
+                data[lo_offset + 1] = bytes[1];
+                data[link_src_offset] = bytes[2];
+                assert!(bytes[3] == 0);
+            }
+        }
+        data_offset += 4;
+    }
+
+    if let Some(count) = &mut fixing_run {
+        write_integer(*count as u32, true, out)?;
+    }
+
+    return out.write_all(&[0u8]);
+}
 
 /// Read the first half of the link data, pointer links, validate them, and return them. The link
 /// data is in a stream that allows the runtime linker to easily split up the work over multiple
@@ -347,6 +384,8 @@ fn read_pointer_links(
                 fixing = !fixing;
             } // otherwise, stay in mode.
 
+            // yes, this continues past the terminator check below. You have to put in
+            // another zero to be consumed as the next count if you really want to end here.
             continue;
         }
 
@@ -395,6 +434,22 @@ fn get_symbol_link_offsets(link: &[u8]) -> Result<(usize, Vec<u32>), String> {
             return Ok((link_offset + 1, result));
         }
     }
+}
+
+fn write_symbol_link_offsets(out: &mut impl Write, data: &Vec<u32>) -> io::Result<()> {
+    assert!(!data.is_empty());
+    let mut prev = 0;
+
+    let mut sorted = data.clone();
+    sorted.sort();
+    assert!(sorted.array_windows().all(|[a, b]| a != b));
+
+    for x in sorted {
+        assert!((x & 3) == 0);
+        write_integer((x - prev) / 4, false, out)?;
+        prev = x;
+    }
+    out.write_all(&[0u8])
 }
 
 // Read symbol and type links

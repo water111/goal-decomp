@@ -75,9 +75,19 @@ struct Environment {
     bindings: BTreeMap<Symbol, Object>,
 }
 
+struct KeywordParam {
+    name: Symbol,
+    default_value: Option<Object>,
+}
+
+struct Parameters {
+    plain: Vec<Symbol>,
+    key: Vec<KeywordParam>,
+}
+
 /// Arena-allocated and GC'd closure.
 struct Closure {
-    // TODO params
+    params: Parameters,
     body: Object,
     env: EnvId,
 }
@@ -89,7 +99,9 @@ pub trait ArenaId: Copy {
 }
 
 /// slot in an arena, either representing a Live (allocated) object, or an empty slot. The empty
-/// slots store the index of the next free slot.
+/// slots store the index of the next free slot. Live values have a mark bit for GC, and
+/// a root bit for the user to flag this object as a root, for example for constant
+/// definitions that the compiler holds on to.
 enum Slot<Id, T> {
     Live { value: T, marked: bool },
     Free(Option<Id>),
@@ -199,7 +211,7 @@ impl<Id: ArenaId, T> Arena<Id, T> {
 
     /// GC function: mark a live slot as processed by the mark phase.
     fn mark(&mut self, i: Id) -> (bool, &T) {
-        let Slot::Live { marked, value } = &mut self.slots[i.index()] else {
+        let Slot::Live { marked, value, .. } = &mut self.slots[i.index()] else {
             panic!("attempted to mark a free slot.")
         };
         (std::mem::replace(marked, true), value)
@@ -243,6 +255,17 @@ impl Heap {
         self.allocated_count() > self.next_gc
     }
 
+    pub fn alloc_pair(&mut self, car: Object, cdr: Object) -> PairId {
+        self.pairs.alloc(Pair { car, cdr })
+    }
+
+    pub fn alloc_pair_obj(&mut self, car: Object, cdr: Object, span: Option<SpanRef>) -> Object {
+        Object {
+            value: Value::Pair(self.alloc_pair(car, cdr)),
+            span: span,
+        }
+    }
+
     /// Collect garbage.
     pub fn gc(&mut self, roots: &[&Object]) {
         // MARK - flag all known-live objects.
@@ -268,9 +291,14 @@ impl Heap {
                 Value::Closure(i) => {
                     let (already_marked, value) = self.closures.mark(i);
                     if !already_marked {
-                        // TODO add env parameters once we have them.
                         work.push(value.body.value);
                         work.push(Value::Env(value.env));
+                        for param in &value.params.key {
+                            match &param.default_value {
+                                Some(x) => work.push(x.value),
+                                _ => (),
+                            }
+                        }
                     }
                 }
                 Value::Env(i) => {
@@ -299,7 +327,6 @@ impl Heap {
 }
 
 impl Object {
-
     pub fn make_sinteger(value: i64, span: SpanRef) -> Self {
         Self {
             value: Value::SInteger(value),

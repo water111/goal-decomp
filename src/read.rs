@@ -1,8 +1,8 @@
 use crate::intern::SymbolTable;
-use crate::scheme_object::Heap;
 use crate::scheme_object::Object;
 use crate::scheme_object::Pair;
 use crate::scheme_object::PairId;
+use crate::scheme_object::{Heap, Symbol, Value};
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::ops::Range;
@@ -165,6 +165,7 @@ fn skip_whitespace_and_comments(source: &str, mut pos: usize) -> Result<usize, P
         if !is_whitespace(c) {
             return Ok(pos);
         }
+
         pos += 1;
     }
     Ok(pos)
@@ -374,6 +375,7 @@ fn atom_to_int_as_decimal(bytes: &[u8]) -> Option<Result<i64, &'static str>> {
 
 /// Try converting this atom to an integer. Return None if it's not an integer,
 /// or Some(Err) if it is an invalid integer constant (overflow or invalid #b/#x)
+
 fn atom_to_int(bytes: &[u8]) -> Option<Result<Integer, &'static str>> {
     if let Some(x) = atom_to_int_as_hex(bytes) {
         Some(x.map(|y| Integer::Unsigned(y)))
@@ -474,49 +476,226 @@ struct InProgressList {
 /// Helper to build a linked list in the reader.
 struct ListBuilder {
     list: Option<InProgressList>,
+    dot: Option<Span>,
+    incomplete_final: Option<Object>,
 }
 
 impl ListBuilder {
     /// Create an empty list.
     pub fn new() -> Self {
-        Self { list: None }
-    }
-
-    /// Add an item to the back of the list.
-    pub fn push_back(&mut self, obj: Object, heap: &mut Heap) {
-        // TODO: decide how the spans should work -- currently each pair uses its car's span.
-        let span = obj.span.clone();
-        let next_pair_id = heap.pairs.alloc(Pair {
-            car: obj,
-            cdr: Object::empty_list(),
-        });
-        let next_pair = Object::make_pair(next_pair_id, span);
-
-        if let Some(list) = &mut self.list {
-            heap.pairs.get_mut(list.tail_pair).cdr = next_pair;
-            list.tail_pair = next_pair_id;
-        } else {
-            self.list = Some(InProgressList {
-                head_pair: next_pair,
-                tail_pair: next_pair_id,
-            });
+        Self {
+            list: None,
+            dot: None,
+            incomplete_final: None,
         }
     }
 
-    /// Get the current list, destructive.
-    pub fn list(&mut self) -> Object {
-        self.list
-            .take()
-            .map(|x| x.head_pair)
-            .unwrap_or_else(Object::empty_list)
+    pub fn push_dot(&mut self, span: Span) -> Result<(), ParseError> {
+        if self.dot.is_some() {
+            return Err(ParseError {
+                err: "got more than 1 .",
+                span,
+            });
+        }
+        if self.list.is_none() {
+            return Err(ParseError {
+                err: "got a . as the head of a list.",
+                span,
+            });
+        }
+        self.dot = Some(span);
+        Ok(())
     }
 
-    /// Get the current list, terminated with the given object rather than the standard empty list.
-    /// This is used for incomplete list notation like (a b . c)
-    pub fn incomplete_list(&mut self, last: Object, heap: &mut Heap) -> Object {
-        let list = self.list.take().unwrap();
-        heap.pairs.get_mut(list.tail_pair).cdr = last;
-        list.head_pair
+    /// Add an item to the back of the list.
+    pub fn push_back(
+        &mut self,
+        obj: Object,
+        heap: &mut Heap,
+        span: Span,
+    ) -> Result<(), ParseError> {
+        if self.dot.is_some() {
+            if self.incomplete_final.is_some() {
+                return Err(ParseError {
+                    err: "got more than one object after .",
+                    span: span,
+                });
+            }
+            self.incomplete_final = Some(obj);
+        } else {
+            // TODO: decide how the spans should work -- currently each pair uses its car's span.
+            let obj_span = obj.span.clone();
+            let next_pair_id = heap.pairs.alloc(Pair {
+                car: obj,
+                cdr: Object::empty_list(),
+            });
+            let next_pair = Object::make_pair(next_pair_id, obj_span);
+
+            if let Some(list) = &mut self.list {
+                heap.pairs.get_mut(list.tail_pair).cdr = next_pair;
+                list.tail_pair = next_pair_id;
+            } else {
+                self.list = Some(InProgressList {
+                    head_pair: next_pair,
+                    tail_pair: next_pair_id,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Get the current list, destructive.
+    pub fn list(self, heap: &mut Heap) -> Result<Object, ParseError> {
+        match self.dot {
+            Some(dot_span) => match self.incomplete_final {
+                None => Err(ParseError {
+                    err: "missing item after .",
+                    span: dot_span,
+                }),
+                Some(obj) => {
+                    let list = self.list.unwrap();
+                    heap.pairs.get_mut(list.tail_pair).cdr = obj;
+                    Ok(list.head_pair)
+                }
+            },
+            None => Ok(self
+                .list
+                .map(|x| x.head_pair)
+                .unwrap_or_else(Object::empty_list)),
+        }
+    }
+}
+
+enum ReaderFrameKind {
+    List { items: ListBuilder, root: bool },
+    Quote { name: Object },
+}
+
+struct ReaderFrame {
+    kind: ReaderFrameKind,
+    start_pos: u32,
+}
+
+struct ReaderStack {
+    frames: Vec<ReaderFrame>,
+}
+
+fn reader_macro_list(name: Object, item: Object, heap: &mut Heap) -> Object {
+    let span = item.span.clone();
+    let rest = heap.alloc_pair_obj(item, Object::empty_list(), span.clone());
+    heap.alloc_pair_obj(name, rest, span)
+}
+
+impl ReaderStack {
+    fn new() -> Self {
+        ReaderStack {
+            frames: vec![ReaderFrame {
+                kind: ReaderFrameKind::List {
+                    items: ListBuilder::new(),
+                    root: true,
+                },
+                start_pos: 0,
+            }],
+        }
+    }
+
+    fn push_object(
+        &mut self,
+        mut item: Object,
+        heap: &mut Heap,
+        mut span: Span,
+    ) -> Result<(), ParseError> {
+        loop {
+            let top = self.frames.last_mut().unwrap();
+            match &mut top.kind {
+                ReaderFrameKind::List { items, .. } => return items.push_back(item, heap, span),
+                ReaderFrameKind::Quote { .. } => {
+                    let Some(ReaderFrame {
+                        kind: ReaderFrameKind::Quote { name },
+                        start_pos,
+                    }) = self.frames.pop()
+                    else {
+                        unreachable!();
+                    };
+                    item = reader_macro_list(name, item, heap);
+                    span.start = start_pos;
+                }
+            }
+        }
+    }
+
+    fn push_quote(&mut self, name: Object, start_pos: u32) {
+        self.frames.push(ReaderFrame {
+            kind: ReaderFrameKind::Quote { name },
+            start_pos,
+        })
+    }
+
+    fn push_list(&mut self, start_pos: u32) {
+        self.frames.push(ReaderFrame {
+            kind: ReaderFrameKind::List {
+                items: ListBuilder::new(),
+                root: false,
+            },
+            start_pos,
+        })
+    }
+
+    fn push_dot(&mut self, span: Span) -> Result<(), ParseError> {
+        match &mut self.frames.last_mut().unwrap().kind {
+            ReaderFrameKind::Quote { .. } => Err(ParseError {
+                err: "got . after reader macro",
+                span,
+            }),
+            ReaderFrameKind::List { items, root } => {
+                if *root {
+                    return Err(ParseError {
+                        err: "got . in the top level.",
+                        span,
+                    });
+                }
+                items.push_dot(span)
+            }
+        }
+    }
+
+    fn pop_list(&mut self, heap: &mut Heap, span: Span) -> Result<(), ParseError> {
+        let frame = self.frames.pop().unwrap();
+        match frame.kind {
+            ReaderFrameKind::Quote { .. } => Err(ParseError {
+                err: "got ) after reader macro",
+                span,
+            }),
+            ReaderFrameKind::List { items, root, .. } => {
+                if root {
+                    return Err(ParseError {
+                        err: "unexpected )",
+                        span,
+                    });
+                }
+                self.push_object(items.list(heap)?, heap, frame.start_pos..span.end)
+            }
+        }
+    }
+
+    fn pop_top_level(&mut self, heap: &mut Heap, pos: u32) -> Result<Object, ParseError> {
+        let frame = self.frames.pop().unwrap();
+        match frame.kind {
+            ReaderFrameKind::Quote { .. } => Err(ParseError {
+                err: "unexpected end of file after reader macro",
+                span: frame.start_pos..pos,
+            }),
+            ReaderFrameKind::List { items, root } => {
+                if !root {
+                    Err(ParseError {
+                        err: "missing close paren",
+                        span: frame.start_pos..pos,
+                    })
+                } else {
+                    items.list(heap)
+                }
+            }
+        }
     }
 }
 
@@ -572,49 +751,57 @@ impl Reader {
         self.update_file_contents(id, file_contents)
     }
 
-    /*
-    fn parse(source: &str) -> Result<(), ParseError> {
-        struct Frame {
-            items: Vec<Object>,
-            root: bool,
-        }
+    fn parse(
+        source: &str,
+        heap: &mut Heap,
+        st: &mut SymbolTable,
+        file_id: FileId,
+        revision: RevisionId,
+    ) -> Result<Object, ParseError> {
         let mut pos: usize = 0;
-        let mut stack: Vec<Frame> = Vec::new();
-        stack.push(Frame {
-            items: Vec::new(),
-            root: true,
-        });
+        let mut stack = ReaderStack::new();
+
+        let intern = |tok: &Token, name: &str, st: &mut SymbolTable| -> Object {
+            Object {
+                value: Value::Symbol(Symbol::Interned(st.intern(name))),
+                span: Some(SpanRef {
+                    file: file_id,
+                    revision,
+                    span: tok.span.clone(),
+                }),
+            }
+        };
 
         loop {
             let tok = next_token(source, pos)?;
-
             match tok.kind {
-                TokenKind::OpenParen => {
-                    stack.push(Frame {
-                        items: Vec::new(),
-                        root: false,
-                    });
+                TokenKind::OpenParen => stack.push_list(tok.span.start),
+                TokenKind::CloseParen => stack.pop_list(heap, tok.span.clone())?,
+                TokenKind::Dot => stack.push_dot(tok.span.clone())?,
+                TokenKind::Quote => stack.push_quote(intern(&tok, "quote", st), tok.span.start),
+                TokenKind::QuasiQuote => {
+                    stack.push_quote(intern(&tok, "quasiquote", st), tok.span.start)
                 }
-                TokenKind::CloseParen => {
-                    // worst case this pops the root frame, should always be at least one frame
-                    // here.
-                    let f = stack.pop().unwrap();
-                    if f.root {
-                        return Err(ParseError {
-                            err: "unexpected close paren.",
-                            span: tok.span,
-                        });
-                    }
-
-                }
+                TokenKind::Unquote => stack.push_quote(intern(&tok, "unquote", st), tok.span.start),
+                TokenKind::Splice => stack.push_quote(intern(&tok, "splice", st), tok.span.start),
+                TokenKind::Concat => stack.push_quote(intern(&tok, "concat", st), tok.span.start),
+                TokenKind::End => return stack.pop_top_level(heap, tok.span.end),
+                TokenKind::Atom => stack.push_object(
+                    atom_to_object(source, &tok.span, file_id, revision, st).map_err(|err| {
+                        ParseError {
+                            err,
+                            span: tok.span.clone(),
+                        }
+                    })?,
+                    heap,
+                    tok.span.clone(),
+                )?,
+                _ => panic!(),
             }
 
             pos = tok.span.end as usize;
         }
-
-        Ok(())
     }
-    */
 }
 
 #[cfg(test)]
