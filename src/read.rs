@@ -242,10 +242,17 @@ fn next_token(source: &str, mut pos: usize) -> Result<Token, ParseError> {
                 end += 1;
             }
 
-            Ok(Token {
-                kind: TokenKind::Atom,
-                span: to_span(pos..end),
-            })
+            if end - pos == 1 && source.as_bytes()[pos] == b'.' {
+                Ok(Token {
+                    kind: TokenKind::Dot,
+                    span: to_span(pos..end),
+                })
+            } else {
+                Ok(Token {
+                    kind: TokenKind::Atom,
+                    span: to_span(pos..end),
+                })
+            }
         }
     }
 }
@@ -344,6 +351,11 @@ fn atom_to_int_as_decimal(bytes: &[u8]) -> Option<Result<i64, &'static str>> {
     let mut ret: u64 = 0;
     let neg = bytes[0] == b'-';
     let start = if neg { 1 } else { 0 };
+
+    // plain - shouldn't be a decimal.
+    if start == bytes.len() {
+        return None;
+    }
 
     for i in start..bytes.len() {
         let Some(x) = ret.checked_mul(10) else {
@@ -465,6 +477,28 @@ fn atom_to_object(
 
     // symbol.
     Ok(Object::make_symbol(st.intern(atom_str), span_ref))
+}
+
+fn token_to_string(
+    source: &str,
+    span: Span,
+    file: FileId,
+    revision: RevisionId,
+    heap: &mut Heap,
+) -> Object {
+    // TODO: string escapes.
+    let str_id = heap
+        .strings
+        .alloc(source[span.start as usize + 1..span.end as usize - 1].to_owned());
+    let span_ref = SpanRef {
+        span: span,
+        file,
+        revision,
+    };
+    Object {
+        value: Value::String(str_id),
+        span: Some(span_ref),
+    }
 }
 
 /// Internal state of ListBuilder.
@@ -699,6 +733,66 @@ impl ReaderStack {
     }
 }
 
+fn format_span(span: &Span, source: &str, path: &PathBuf) -> String {
+    use std::fmt::Write as _;
+
+    let bytes = source.as_bytes();
+    let start = span.start as usize;
+    let end = span.end as usize;
+    assert!(start <= end && end <= bytes.len());
+
+    let count_newlines = |s: &[u8]| s.iter().filter(|&&b| b == b'\n').count();
+
+    let before = &bytes[..start];
+    // find the count of lines before the span start.
+    let first_line = 1 + count_newlines(before);
+
+    // go back and find the start of the line containing start
+    let mut line_start = before
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    // and the column of the span's start
+    let column = start - line_start + 1;
+
+    // similar for the end
+    let last_byte = if start < end { end - 1 } else { start };
+    let last_line = first_line + count_newlines(&bytes[start..last_byte]);
+
+    // the left border will display line numbers
+    let border = last_line.to_string().len();
+
+    // -> file.gc:line:col
+    let mut out = format!(" --> {}:{first_line}:{column}\n", path.display());
+    writeln!(out, "{:border$} |", "").unwrap();
+
+    // print lines
+    for (i, raw_line) in source[line_start..].split('\n').enumerate() {
+        let n = first_line + i;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+
+        if i < 2 || last_line - n < 2 {
+            // first or last two lines printed
+            let from = start.saturating_sub(line_start).min(line.len());
+            let to = end.saturating_sub(line_start).min(line.len());
+            let carets = "^".repeat((to - from).max(1));
+
+            writeln!(out, "{n:>border$} | {line}").unwrap();
+            writeln!(out, "{:border$} | {:from$}{carets}", "", "").unwrap();
+        } else if i == 2 {
+            // print ... in between start and end lines
+            writeln!(out, "{:border$} | ...", "").unwrap();
+        }
+
+        if n == last_line {
+            break;
+        }
+        line_start += raw_line.len() + 1;
+    }
+
+    out
+}
+
 impl Reader {
     /// Get the FileId for a relative-path
     pub fn intern_file(&mut self, relative_path: &str) -> FileId {
@@ -727,28 +821,49 @@ impl Reader {
         &mut self.files[id.0 as usize]
     }
 
+    /// Update the file to contain the new text.
+    /// If parsing fails, the file isn't modified and the revision stays the same.
     pub fn update_file_contents(
         &mut self,
         id: FileId,
         new_contents: String,
+        heap: &mut Heap,
+        st: &mut SymbolTable,
     ) -> Result<ReadResult, String> {
         let file = self.file_mut(id);
         let rev = RevisionId(file.revision.0 + 1);
-        file.revision = rev;
-        file.contents = new_contents;
 
-        Ok(ReadResult {
-            rev,
-            code: Object::empty_list(),
-        })
+        match Self::parse(new_contents.as_str(), heap, st, id, rev) {
+            Err(e) => {
+                return Err(format!(
+                    "{}\n{}",
+                    e.err,
+                    format_span(&e.span, &new_contents, &file.relative_path)
+                ));
+            }
+            Ok(result) => {
+                file.revision = rev;
+                file.contents = new_contents;
+
+                Ok(ReadResult { rev, code: result })
+            }
+        }
     }
 
-    pub fn update_file_from_disk(&mut self, id: FileId) -> Result<ReadResult, String> {
+    /// Re-read a file from disk and parse it, incrementing revision.
+    /// This currently updates the revision even if the file hasn't changed.
+    /// If parsing fails, returns the error and doesn't modify the file.
+    pub fn update_file_from_disk(
+        &mut self,
+        id: FileId,
+        heap: &mut Heap,
+        st: &mut SymbolTable,
+    ) -> Result<ReadResult, String> {
         let file = self.file(id);
         let full_path = self.root_path.join(&file.relative_path);
         let file_contents = std::fs::read_to_string(&full_path)
             .map_err(|x| format!("failed to read {}: {x}", full_path.display()))?;
-        self.update_file_contents(id, file_contents)
+        self.update_file_contents(id, file_contents, heap, st)
     }
 
     fn parse(
@@ -796,7 +911,11 @@ impl Reader {
                     heap,
                     tok.span.clone(),
                 )?,
-                _ => panic!(),
+                TokenKind::String => stack.push_object(
+                    token_to_string(source, tok.span.clone(), file_id, revision, heap),
+                    heap,
+                    tok.span.clone(),
+                )?,
             }
 
             pos = tok.span.end as usize;

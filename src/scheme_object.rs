@@ -117,7 +117,7 @@ pub struct Arena<Id: ArenaId, T> {
 /// Arenas for GOOS objects.
 pub struct Heap {
     pub pairs: Arena<PairId, Pair>,
-    strings: Arena<StringId, String>,
+    pub strings: Arena<StringId, String>,
     envs: Arena<EnvId, Environment>,
     closures: Arena<ClosureId, Closure>,
     next_gc: usize,
