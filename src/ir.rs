@@ -25,7 +25,7 @@ pub struct VRegDef {
     /// by default, the allocator may assign different
     /// registers to the same vreg, but the user can
     /// disable this feature if desired.
-    // pub single_web: bool,
+    pub single_web: bool,
     pub debug_name: String,
 }
 

@@ -17,11 +17,6 @@ pub struct BitSet<Index> {
     marker: PhantomData<Index>,
 }
 
-pub struct UnionFind<Index> {
-    entry: Vec<isize>,
-    marker: PhantomData<Index>,
-}
-
 impl<T: Default, const N: usize> ArrayVec<T, N> {
     pub fn new() -> Self {
         Self {
@@ -42,6 +37,14 @@ impl<T: Default, const N: usize> ArrayVec<T, N> {
         assert!(self.len < N);
         self.data[self.len] = obj;
         self.len += 1;
+    }
+}
+
+impl<T, const N: usize> std::ops::Index<usize> for ArrayVec<T, N> {
+    type Output = T;
+
+    fn index(&self, i: usize) -> &T {
+        &self.data[..self.len][i]
     }
 }
 
@@ -126,55 +129,5 @@ impl<Index: Idx> BitSet<Index> {
                     Some(word_idx * 64 + bit)
                 })
             })
-    }
-}
-
-impl<Index: Idx> UnionFind<Index> {
-    pub fn new() -> Self {
-        Self {
-            entry: Vec::new(),
-            marker: PhantomData,
-        }
-    }
-
-    pub fn new_piece(&mut self) -> Index {
-        let id = self.entry.len();
-        self.entry.push(-1);
-        Index::new(id as usize)
-    }
-
-    pub fn find(&mut self, pc: Index) -> Index {
-        let mut x = pc.index();
-        let mut prev = x;
-        loop {
-            let parent = self.entry[x];
-            if parent < 0 {
-                return Index::new(x as usize);
-            }
-
-            // path comrpession
-            self.entry[prev] = parent;
-            prev = x;
-
-            x = parent as usize;
-        }
-    }
-
-    pub fn union(&mut self, a: Index, b: Index) {
-        let mut x = self.find(a).index();
-        let mut y = self.find(b).index();
-        if x == y {
-            return;
-        }
-
-        if self.entry[x] > self.entry[y] {
-            std::mem::swap(&mut x, &mut y);
-        }
-        self.entry[x] += self.entry[y];
-        self.entry[y] = x as isize;
-    }
-
-    pub fn len(&self) -> usize {
-        self.entry.len()
     }
 }

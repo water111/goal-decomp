@@ -6,14 +6,14 @@
 
 use crate::{
     RegKind,
-    containers::{ArrayVec, BitSet, Idx, UnionFind},
+    containers::{ArrayVec, BitSet, Idx},
     ee::{self, fprr, gprr},
     ir::{self, IrReg, VRegDef, VRegId},
 };
 use std::ops::Range;
 
 /// User-provided register allocation preference order.
-struct RegBank {
+pub struct RegBank {
     gpr_temp: Vec<ee::Register>,
     gpr_saved: Vec<ee::Register>,
     fpr_temp: Vec<ee::Register>,
@@ -21,7 +21,7 @@ struct RegBank {
 }
 
 /// Instruction kinds
-enum RaInstructionKind {
+pub enum RaInstructionKind {
     Normal,
     /// Move between register of the same class, can be omitted if
     /// the source and destination are the same.
@@ -33,34 +33,36 @@ enum RaInstructionKind {
 }
 
 /// The metadata about an instruction needed for register allocation
-struct RaInstruction {
+pub struct RaInstruction {
     src: ArrayVec<IrReg, 3>,
     dst: Option<IrReg>,
     kind: RaInstructionKind,
 }
 
-struct RaInstructionOut {
-    src: ArrayVec<ee::Register, 3>,
+pub struct RaInstructionOut {
+    src: ArrayVec<Option<ee::Register>, 3>,
     dst: Option<ee::Register>,
     eliminated: bool,
 }
 
 /// Basic block of instructions - a "straight line" of instructions without
 /// any entering/exiting branches, excluding the start/end of the block.
-struct BasicBlock {
+pub struct BasicBlock {
     instructions: Range<usize>,
     successors: ArrayVec<usize, 2>,
 }
 
 /// User-provided input for register allocation.
-struct RegisterAllocationInput<'a> {
+/// Unreachable blocks should still be in the block list,
+/// but should have no successors.
+pub struct RegisterAllocationInput<'a> {
     instructions: &'a [RaInstruction],
     vregs: &'a [VRegDef],
     blocks: &'a [BasicBlock],
 }
 
 /// Precomputed register metadata usable across different functions.
-struct RegisterAllocator {
+pub struct RegisterAllocator {
     gpr_alloc_order: Vec<HWRegId>,
     fpr_alloc_order: Vec<HWRegId>,
     gpr_pool: u64,
@@ -269,13 +271,9 @@ impl Idx for RegIndex {
     }
 }
 
-// The first section is determining which registers are alive at each point.
-// To avoid storing bitmasks per instruction, we store sets per block.
+// This first section is determining which registers are alive at each point.
+// To avoid storing bitmasks per instruction, we store this information per block.
 // The per-instruction values can be built when needed.
-
-// The current implementation here is a little odd in how it handles
-// unreachable blocks. I believe there could be a simpler way to handle
-// unreachable code.
 
 /// Liveness information for a block, indexed by register indexing.
 struct BlockFlow {
@@ -287,8 +285,6 @@ struct BlockFlow {
     input: BitSet<RegIndex>,
     /// registers live at the end of the block
     output: BitSet<RegIndex>,
-    /// If the block can be reached by normal control flow.
-    reachable: bool,
 }
 
 /// Given an updated set of live-out registers, update both output and input,
@@ -317,39 +313,20 @@ fn block_liveness(
 ) -> Result<Vec<BlockFlow>, String> {
     let reg_count = input.vregs.len() + HW_REG_COUNT;
 
-    // initialize all as unreachable and empty
+    // Start with empty liveness sets for every block.
     let mut result: Vec<BlockFlow> = Vec::from_fn(input.blocks.len(), |_| BlockFlow {
         uses: BitSet::new(reg_count),
         defs: BitSet::new(reg_count),
         input: BitSet::new(reg_count),
         output: BitSet::new(reg_count),
-        reachable: false,
     });
-
-    // DFS from the first block to find all reachable blocks.
-    assert!(!input.blocks.is_empty());
-    result[0].reachable = true;
-    let mut stack: Vec<usize> = vec![0];
-    while let Some(i) = stack.pop() {
-        for &s in input.blocks[i].successors.iter() {
-            if !result[s].reachable {
-                result[s].reachable = true;
-                stack.push(s);
-            }
-        }
-    }
 
     // first pass, set per-block use and def.
     // a block "uses" a register if the register's value from outside
     // the block is read.
     // use is set for registers read before definition,
     // def is set for all registers written.
-    // TODO: I suspect this can run on all blocks, not just reachable.
     for (block, flow) in input.blocks.iter().zip(result.iter_mut()) {
-        if !flow.reachable {
-            continue;
-        }
-
         for instr_idx in block.instructions.clone() {
             let instr = &input.instructions[instr_idx];
 
@@ -385,9 +362,6 @@ fn block_liveness(
 
         // propagate information backward
         for (i, block) in input.blocks.iter().enumerate().rev() {
-            if !result[i].reachable {
-                continue;
-            }
             // this block's new live out is its successor's live-in:
             out.clear_all();
             for &s in block.successors.iter() {
@@ -418,209 +392,16 @@ fn block_liveness(
     Ok(result)
 }
 
-// The register allocator detects when a virtual register can
-// be split into separate "webs", which might get separate physical register
-// assignments.
+// The allocator can assign multiple hardware registers to the same virtual register.
+// In order to do this safely, we need to split apart virtual registers into isolated
+// "webs" -- effectively places where we could split the virtual register into different
+// program variables.
 
-// To compute webs, we create a "piece" each time a register
-// is written, and for live-in registers,
-// then follow def-use chains to merge pieces together where values must be shared, using
-// union-find.
+// For the actual interference graph, we'll use both webs and hardware registers
+// as nodes. The Node type below uses the first 64 indices as hardware registers,
+// and web indices for the rest.
 
-// While this approach is standard, I am not sure what the original compiler did here.
-// The original result seems to have webs ordered by vregs first, then by instruction position,
-// which implies that it might have run a web-finding algorithm per vreg, rather than union-find.
-// Union-find might have left ordering in a weirder order. (I'm glad they didn't do this!!)
-
-// The Piece index is for each piece in the union-find. This is not web index,
-// multiple pieces will map to the same web.
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Piece(u32);
-
-impl Idx for Piece {
-    fn index(self) -> usize {
-        self.0 as usize
-    }
-
-    fn new(index: usize) -> Self {
-        Self(index as u32)
-    }
-}
-
-/// Per-instruction src/dst for pieces.
-#[derive(Default)]
-struct InstrPieces {
-    src: [Option<Piece>; 3],
-    dst: Option<Piece>,
-}
-
-/// Piece created by setting a vreg at instr_idx
-struct DefPiece {
-    piece: Piece,
-    vreg: VRegId,
-    instr_idx: usize,
-}
-
-/// Piece created by a vreg being live-in to a block.
-struct BlockEntryPiece {
-    piece: Piece,
-    vreg: VRegId,
-}
-
-/// Representation of the function using pieces
-struct PieceInfo {
-    instructions: Vec<InstrPieces>,
-    defs: Vec<DefPiece>,
-    // single vector for all blocks, entry_ranges stores the range
-    // of entry for each basic block.
-    entries: Vec<BlockEntryPiece>,
-    entry_ranges: Vec<Range<usize>>,
-    uf: UnionFind<Piece>,
-}
-
-/// First part of webs - re-write in terms of pieces and add to union-find.
-fn build_pieces(input: &RegisterAllocationInput, block_flow: &[BlockFlow]) -> PieceInfo {
-    let mut instr_pieces: Vec<InstrPieces> = Vec::new();
-    instr_pieces.resize_with(input.instructions.len(), InstrPieces::default);
-
-    let mut defs: Vec<DefPiece> = Vec::new();
-    let mut uf = UnionFind::<Piece>::new();
-
-    // create pieces for each virtual register write, filling out instr.dst's
-    for (instr_idx, instr) in input.instructions.iter().enumerate() {
-        if let Some(IrReg::VReg(dst)) = instr.dst {
-            let piece = uf.new_piece();
-            instr_pieces[instr_idx].dst = Some(piece);
-            defs.push(DefPiece {
-                piece,
-                vreg: dst,
-                instr_idx,
-            });
-        }
-    }
-
-    let mut entry_ranges: Vec<Range<usize>> = vec![0..0; input.blocks.len()];
-    let mut entries: Vec<BlockEntryPiece> = Vec::new();
-
-    // also create a piece for virtual registers live-in to each block,
-    // fill out entries
-    for (i, block_flow) in block_flow.iter().enumerate() {
-        if !block_flow.reachable {
-            continue;
-        }
-        let start = entries.len();
-        for x in block_flow.input.iter_ones() {
-            if let Some(vreg) = x.virt() {
-                entries.push(BlockEntryPiece {
-                    vreg,
-                    piece: uf.new_piece(),
-                });
-            }
-        }
-        entry_ranges[i] = start..entries.len();
-    }
-
-    // iterate through blocks, filling out their instructions and
-    // joining across blocks
-    // The current piece stores the piece in reach vreg.
-    let mut current: Vec<Option<Piece>> = vec![None; input.vregs.len()];
-    for ((block, block_flow), entry_range) in input
-        .blocks
-        .iter()
-        .zip(block_flow.iter())
-        .zip(entry_ranges.iter())
-    {
-        if !block_flow.reachable {
-            continue;
-        }
-        // initialize with live-in pieces.
-        for entry in &entries[entry_range.clone()] {
-            current[entry.vreg.index()] = Some(entry.piece);
-        }
-
-        // iterate over instructions, setting its src pieces by
-        // from current[vreg] and updating current[vreg] to the piece written to.
-        for instr_idx in block.instructions.clone() {
-            let instr = &input.instructions[instr_idx];
-
-            // handle reads
-            for (slot, src) in instr.src.iter().enumerate() {
-                if let IrReg::VReg(vreg) = src {
-                    // if our block liveness is right, this unwrap shouldn't panic.
-                    instr_pieces[instr_idx].src[slot] = Some(current[vreg.index()].unwrap());
-                }
-            }
-
-            // and update current from write
-            if let Some(IrReg::VReg(vreg)) = instr.dst {
-                current[vreg.index()] = Some(instr_pieces[instr_idx].dst.unwrap());
-            }
-        }
-
-        // propagate to successors: live-out current merge with live-in of successor
-        // of the same vreg.
-        for s in block.successors.iter() {
-            for entry in &entries[entry_ranges[*s].clone()] {
-                uf.union(current[entry.vreg.index()].unwrap(), entry.piece);
-            }
-        }
-    }
-
-    // awkward case for unreachable - there's probably an easier way...
-    // also kinda inefficient...
-    // and we have so little examples of this that I'm not certain it's right.
-    let mut unreachable_pieces: Vec<Option<Piece>> = vec![None; input.vregs.len()];
-    for (block, block_flow) in input.blocks.iter().zip(block_flow.iter()) {
-        if block_flow.reachable {
-            continue;
-        }
-
-        for instr_idx in block.instructions.clone() {
-            let instr = &input.instructions[instr_idx];
-            for (slot, src) in instr.src.iter().enumerate() {
-                if let IrReg::VReg(vreg) = src {
-                    if unreachable_pieces[vreg.index()].is_none() {
-                        let piece = uf.new_piece();
-                        unreachable_pieces[vreg.index()] = Some(piece);
-                        defs.push(DefPiece {
-                            piece,
-                            vreg: *vreg,
-                            // sort after all other uses of this vreg.
-                            instr_idx: input.instructions.len(),
-                        });
-                    }
-                    instr_pieces[instr_idx].src[slot] =
-                        Some(unreachable_pieces[vreg.index()].unwrap());
-                }
-            }
-        }
-    }
-
-    // TODO - here is a spot we could merge some webs into a single one.
-
-    // We'll later iterate through defs to assign node IDs.
-    // Sort by vreg first, to keep nodes in vreg order,
-    // then instruction index to break ties (unreachable last)
-    // The evidence for the tie-break here isn't definitive.
-    // (this is probably evidence that we have the implementation slight and
-    // that webs were found per-vreg.)
-    defs.sort_by_key(|def| (def.vreg.index(), def.instr_idx));
-
-    PieceInfo {
-        instructions: instr_pieces,
-        defs,
-        entries,
-        entry_ranges,
-        uf,
-    }
-}
-
-// Next up are the interference graph nodes.
-// The first 64 are physical registers, the rest are webs.
-// This will be the final representation for the program, we'll use it
-// to construct graphs.
-
+/// Index of interference graph vertex. Can be a web or a hardware register.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Node(u32);
 
@@ -668,87 +449,269 @@ impl Idx for Node {
     }
 }
 
+/// The nodes that an instruction operates on.
 struct InstrNodes {
     src: [Option<Node>; 3],
     dst: Option<Node>,
 }
 
-struct BlockEntryNode {
-    node: Node,
+// Segments to find webs.
+// We'll build a graph of segments.
+// Each vertex is a segment: a group of uses of the same value
+// within the same block, and the definition (a defining instruction, or live-in to the block)
+// Edges follow these values across control flow.
+// Finding connected components of this segment graph will give us webs.
+// The algorithm here is chosen to be both sane and produce web
+// ordering consistent with the compile code.
+
+/// Reference to a specific vreg read: the instruction and src slot
+struct RegisterRead {
+    instr_idx: usize,
+    slot: usize,
+}
+
+/// A segment is a fragment of a vreg's def-use chain within a block
+/// It contains the definition, and all uses within the block.
+struct Segment {
+    /// instruction index of definition, or None if defined outside the block.
+    definition: Option<usize>,
+    /// reads within the block
+    reads: Vec<RegisterRead>,
+    /// indices of connected segments in this vreg's graph, in other blocks
+    /// (or this block, if there's a self-loop)
+    neighbors: Vec<usize>,
+}
+
+/// The segment associated with vreg on entry to a block
+struct BlockEntry {
     vreg: VRegId,
+    /// local index in this vreg's segment graph
+    segment: usize,
 }
 
-/// Mostly a mirror of PieceInfo
-struct NodeInfo {
-    instructions: Vec<InstrNodes>,
-    // per web kind!!
-    web_kinds: Vec<ir::RegKind>,
-    entries: Vec<BlockEntryNode>,
+struct SegmentGraph {
+    /// Per-vreg segment graphs. All segment indices are local to that vreg.
+    segments: Vec<Vec<Segment>>,
+    /// per-instruction, local segment index within the destination vreg.
+    definitions: Vec<Option<usize>>,
+    /// live-in vregs/segments
+    block_entries: Vec<Vec<BlockEntry>>,
 }
 
-/// Second part of building nodes: assign Node Ids and map pieces to nodes.
-/// PieceInfo only mutable for union find path compression.
-fn build_nodes(input: &RegisterAllocationInput, pieces: &mut PieceInfo) -> NodeInfo {
-    let mut web_kinds: Vec<ir::RegKind> = Vec::new();
-    let mut piece_to_node: Vec<Option<Node>> = vec![None; pieces.uf.len()];
+/// Create the graph without adding any edges or reads yet.
+fn build_segments(input: &RegisterAllocationInput, flows: &[BlockFlow]) -> SegmentGraph {
+    let mut block_entries: Vec<Vec<BlockEntry>> = Vec::new();
+    block_entries.resize_with(input.blocks.len(), Vec::new);
 
-    // assign web indices in (vreg then instr) order.
-    // (note that this might be wrong for never-defined pieces)
-    for def in pieces.defs.iter() {
-        // union find will assign an arbitrary but consistent piece as the root
-        // for the connected component
-        let root = pieces.uf.find(def.piece);
-
-        if piece_to_node[root.index()].is_none() {
-            let node = Node::from_web(web_kinds.len());
-            web_kinds.push(input.vregs[def.vreg.index()].kind);
-            piece_to_node[root.index()] = Some(node);
-        }
-    }
-
-    let mut piece_to_node =
-        |piece: Piece| -> Node { piece_to_node[pieces.uf.find(piece).index()].unwrap() };
-
-    let mut to_node = |reg: &IrReg, piece: Option<Piece>| -> Option<Node> {
-        match reg {
-            IrReg::Hreg(r) => hw(r).map(Node::from_reg),
-            IrReg::VReg(_) => Some(piece_to_node(piece.unwrap())),
-            IrReg::None => None,
-        }
+    let mut segments: Vec<Vec<Segment>> = Vec::new();
+    segments.resize_with(input.vregs.len(), Vec::new);
+    let mut graph = SegmentGraph {
+        segments,
+        definitions: vec![None; input.instructions.len()],
+        block_entries,
     };
 
-    // map instr and entries
-    // TODO i now think that hardware registers now went through the web/piece stuff too,
-    // could avoid all this awkwardness.
-    let instructions: Vec<InstrNodes> = input
-        .instructions
-        .iter()
-        .zip(&pieces.instructions)
-        .map(|(op, slots)| {
-            let mut src = [None; 3];
-            for (i, reg) in op.src.iter().enumerate() {
-                src[i] = to_node(reg, slots.src[i]);
-            }
-
-            let dst = op.dst.as_ref().and_then(|reg| to_node(reg, slots.dst));
-            InstrNodes { src, dst }
-        })
-        .collect();
-
-    let entries: Vec<BlockEntryNode> = pieces
-        .entries
-        .iter()
-        .map(|entry| BlockEntryNode {
-            node: piece_to_node(entry.piece),
-            vreg: entry.vreg,
-        })
-        .collect();
-
-    NodeInfo {
-        instructions,
-        web_kinds,
-        entries,
+    // insert segments for each definition, in instruction order.
+    for (instr_idx, op) in input.instructions.iter().enumerate() {
+        if let Some(IrReg::VReg(vreg)) = op.dst {
+            let segments = &mut graph.segments[vreg.index()];
+            let segment = segments.len();
+            segments.push(Segment {
+                definition: Some(instr_idx),
+                reads: Vec::new(),
+                neighbors: Vec::new(),
+            });
+            graph.definitions[instr_idx] = Some(segment);
+        }
     }
+
+    // insert segments for block entries.
+    for (block, flow) in flows.iter().enumerate() {
+        for vreg in flow.input.iter_ones().filter_map(|reg| reg.virt()) {
+            let segments = &mut graph.segments[vreg.index()];
+            let segment = segments.len();
+            graph.block_entries[block].push(BlockEntry { vreg, segment });
+            segments.push(Segment {
+                definition: None,
+                reads: Vec::new(),
+                neighbors: Vec::new(),
+            });
+        }
+    }
+
+    graph
+}
+
+/// Mark segment a and b as connected.
+fn connect_segments(segments: &mut [Segment], a: usize, b: usize) {
+    if a != b {
+        segments[a].neighbors.push(b);
+        segments[b].neighbors.push(a);
+    }
+}
+
+/// Add edges to graph to represent definitions/uses crossing control flow,
+/// add reads to segments
+fn connect_def_uses(graph: &mut SegmentGraph, input: &RegisterAllocationInput) {
+    // Iterate through instructions, propagating which segment is held by each
+    // vreg at each point.
+
+    let mut current: Vec<Option<usize>> = vec![None; input.vregs.len()];
+
+    // loop over blocks
+    for (block_index, block) in input.blocks.iter().enumerate() {
+        // initialize to block entry segments
+        for entry in &graph.block_entries[block_index] {
+            current[entry.vreg.index()] = Some(entry.segment);
+        }
+        // loop over instructions, filling out reads, updating current.
+        for instr_idx in block.instructions.clone() {
+            let op = &input.instructions[instr_idx];
+            for (slot, reg) in op.src.iter().enumerate() {
+                if let IrReg::VReg(vreg) = reg {
+                    let segment = current[vreg.index()].unwrap();
+                    graph.segments[vreg.index()][segment]
+                        .reads
+                        .push(RegisterRead { instr_idx, slot });
+                }
+            }
+            if let Some(IrReg::VReg(vreg)) = op.dst {
+                current[vreg.index()] = graph.definitions[instr_idx];
+            }
+        }
+
+        // connect to successors
+        for &successor in block.successors.iter() {
+            for entry in &graph.block_entries[successor] {
+                connect_segments(
+                    &mut graph.segments[entry.vreg.index()],
+                    current[entry.vreg.index()].unwrap(),
+                    entry.segment,
+                );
+            }
+        }
+    }
+}
+
+/// Output of assign_nodes - instructions in terms of nodes and web info
+struct NodeInfo {
+    instructions: Vec<InstrNodes>,
+    web_kinds: Vec<ir::RegKind>,
+    entries: Vec<Vec<Node>>,
+}
+
+/// Assign instructions using this segment to the given node.
+fn assign_segment(segment: &Segment, node: Node, instructions: &mut [InstrNodes]) {
+    if let Some(instr_idx) = segment.definition {
+        instructions[instr_idx].dst = Some(node);
+    }
+    for read in &segment.reads {
+        instructions[read.instr_idx].src[read.slot] = Some(node);
+    }
+}
+
+/// Construct webs, create instructions in terms of nodes.
+fn assign_nodes(graph: &SegmentGraph, input: &RegisterAllocationInput) -> NodeInfo {
+    let mut result = NodeInfo {
+        // start with only hw regs filled out.
+        instructions: input
+            .instructions
+            .iter()
+            .map(InstrNodes::from_hw_only)
+            .collect(),
+        web_kinds: Vec::new(),
+        entries: Vec::with_capacity(input.blocks.len()),
+    };
+
+    // Per-vreg segment -> node mapping, also used to fill out block entries.
+    let mut assigned: Vec<Vec<Option<Node>>> = graph
+        .segments
+        .iter()
+        .map(|segments| vec![None; segments.len()])
+        .collect();
+
+    // dfs stack - holds vreg-local segment index.
+    let mut stack: Vec<usize> = Vec::new();
+
+    // loop over each vreg, then segments within the vreg
+    for (vreg, segments) in graph.segments.iter().enumerate() {
+        let assigned = &mut assigned[vreg];
+        if segments.is_empty() {
+            continue;
+        }
+
+        // If the user requested a single web, just create one web
+        // and assign to all segments for the vreg.
+        if input.vregs[vreg].single_web {
+            let node = Node::from_web(result.web_kinds.len());
+            result.web_kinds.push(input.vregs[vreg].kind);
+            assigned.fill(Some(node));
+            for segment in segments {
+                assign_segment(segment, node, &mut result.instructions);
+            }
+            continue;
+        }
+
+        // loop over all segments, if we haven't seen this yet do DFS
+        // to find connected components and assign them all a new web.
+        for seed in 0..segments.len() {
+            if assigned[seed].is_some() {
+                // already assigned during DFS.
+                continue;
+            }
+            let node = Node::from_web(result.web_kinds.len());
+            result.web_kinds.push(input.vregs[vreg].kind);
+            assigned[seed] = Some(node);
+            stack.push(seed);
+
+            // follow graph to assign webs
+            while let Some(segment) = stack.pop() {
+                let segment = &segments[segment];
+                assign_segment(segment, node, &mut result.instructions);
+                for &neighbor in &segment.neighbors {
+                    if assigned[neighbor].is_none() {
+                        assigned[neighbor] = Some(node);
+                        stack.push(neighbor);
+                    }
+                }
+            }
+        }
+    }
+    for entries in &graph.block_entries {
+        result.entries.push(
+            entries
+                .iter()
+                .map(|entry| assigned[entry.vreg.index()][entry.segment].unwrap())
+                .collect(),
+        );
+    }
+    result
+}
+
+impl InstrNodes {
+    fn from_hw_only(op: &RaInstruction) -> Self {
+        fn hardware_node(reg: &IrReg) -> Option<Node> {
+            match reg {
+                IrReg::Hreg(reg) => hw(reg).map(Node::from_reg),
+                _ => None,
+            }
+        }
+        let mut src = [None; 3];
+        for (slot, reg) in op.src.iter().enumerate() {
+            src[slot] = hardware_node(reg);
+        }
+        Self {
+            src,
+            dst: op.dst.as_ref().and_then(hardware_node),
+        }
+    }
+}
+
+/// Discover connected def/use components and assign their final graph IDs.
+fn build_nodes(input: &RegisterAllocationInput, flows: &[BlockFlow]) -> NodeInfo {
+    let mut graph = build_segments(input, flows);
+    connect_def_uses(&mut graph, input);
+    assign_nodes(&graph, input)
 }
 
 struct InterferenceGraph {
@@ -793,16 +756,12 @@ fn build_graph(
     nodes: &NodeInfo,
     input: &RegisterAllocationInput,
     block_flows: &[BlockFlow],
-    pieces: &PieceInfo,
 ) -> InterferenceGraph {
     let mut graph = InterferenceGraph::new(nodes.web_kinds.len() + HW_REG_COUNT);
     let mut live = BitSet::<Node>::new(graph.len());
 
     for (i, block) in input.blocks.iter().enumerate() {
         let block_flow = &block_flows[i];
-        if !block_flow.reachable {
-            continue;
-        }
         live.clear_all();
 
         // iterate backward through instructions in the block to determine per-instruction
@@ -813,8 +772,8 @@ fn build_graph(
 
         // union of successor live-in is our live-out
         for &s in block.successors.iter() {
-            for entry in nodes.entries[pieces.entry_ranges[s].clone()].iter() {
-                live.set(entry.node);
+            for &node in &nodes.entries[s] {
+                live.set(node);
             }
         }
 
@@ -1021,58 +980,64 @@ fn color(
     Ok(())
 }
 
-fn web_to_reg(web: Node, merges: &Vec<Node>) -> HWRegId {
+fn web_to_reg(mut web: Node, merges: &mut [Node]) -> HWRegId {
     let mut p = web;
-
-    // follow chain back to register
-    loop {
-        if let Some(reg) = p.hw() {
-            return reg;
-        } else {
-            p = merges[p.index()];
+    let reg = loop {
+        match p.hw() {
+            Some(reg) => break reg,
+            None => (),
         }
+        let next = merges[p.index()];
+        assert!(next != p);
+        p = next;
+    };
+
+    while web.is_web() {
+        let old = merges[web.index()];
+        merges[web.index()] = p;
+        web = old;
     }
+
+    reg
 }
 
-//fn ir_to_final(ir: &IrReg, merges: &Vec<Node>) -> Option<ee::Register> {
-//    match ir {
-//        IrReg::Hreg(x) => Some(*x),
-//        IrReg::VReg(v)
-//    }
-//}
+fn ir_to_final(ir: &IrReg, node: Option<Node>, merges: &mut [Node]) -> Option<ee::Register> {
+    match ir {
+        IrReg::Hreg(reg) => Some(reg.clone()),
+        IrReg::VReg(_) => Some(web_to_reg(node.unwrap(), merges).ee()),
+        IrReg::None => None,
+    }
+}
 
 fn allocate_registers(
     input: &RegisterAllocationInput,
     alloc: &RegisterAllocator,
-) -> Result<(), String> {
+) -> Result<Vec<RaInstructionOut>, String> {
+    if input.instructions.is_empty() && input.blocks.is_empty() {
+        return Ok(Vec::new());
+    }
     let block_flow = block_liveness(input, alloc)?;
-    let mut pieces = build_pieces(input, block_flow.as_slice());
-    let nodes = build_nodes(input, &mut pieces);
-    let mut graph = build_graph(alloc, &nodes, input, block_flow.as_slice(), &pieces);
+    let nodes = build_nodes(input, &block_flow);
+    let mut graph = build_graph(alloc, &nodes, input, &block_flow);
     let mut merges = coalesce(input, &nodes, &mut graph, alloc);
     color(&mut graph, &mut merges, &nodes, alloc)?;
 
-    Ok(())
-}
-/*
-
-
-fn coalesce(instructions: &[RaInstruction], info: &WebInfo) {
-    for instr_idx in 0..instructions.len() {
-        let instr = &instructions[instr_idx];
-        if !matches!(instr.kind, RaInstructionKind::Copy) {
-            continue;
+    let mut output = Vec::with_capacity(input.instructions.len());
+    for (instr, slots) in input.instructions.iter().zip(&nodes.instructions) {
+        let mut src = ArrayVec::new();
+        for (operand, node) in instr.src.iter().zip(slots.src) {
+            src.push(ir_to_final(operand, node, &mut merges));
         }
-
-        // TODO...
+        let dst = instr
+            .dst
+            .as_ref()
+            .and_then(|x| ir_to_final(x, slots.dst, &mut merges));
+        let eliminated = matches!(instr.kind, RaInstructionKind::Copy) && (src[0] == dst);
+        output.push(RaInstructionOut {
+            src,
+            dst,
+            eliminated,
+        });
     }
+    Ok(output)
 }
-
-// reachable
-// liveness
-// connect webs
-// number webs
-// build graph
-// coalese
-// color
-*/
