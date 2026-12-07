@@ -9,3 +9,8 @@ mod intern;
 mod scheme_object;
 mod read;
 mod allegro_hash_table;
+mod regalloc;
+mod containers;
+mod ir;
+
+pub mod goos;

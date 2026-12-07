@@ -1,5 +1,5 @@
 use core::fmt;
-use std::fmt::Write;
+use std::{collections::BTreeMap, fmt::Write};
 
 use crate::ImmediateKind::AddrOffsetI16;
 
@@ -476,7 +476,7 @@ pub enum RegKind {
 /// MIPS operations, but are actually 128-bit registers used by the "multimedia" integer instructions.
 /// These have nicknames shared between GOAL and MIPS assembly, although we suspect that original GOAL
 /// may have renamed t0-t3 to a4-a7 and shuffled other names around.
-#[derive(PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug, Clone)]
 pub struct Gpr(u8);
 
 impl Gpr {
@@ -488,9 +488,28 @@ impl Gpr {
     pub const A1: Gpr = Gpr(5);
     pub const A2: Gpr = Gpr(6);
     pub const A3: Gpr = Gpr(7);
+    pub const T0: Gpr = Gpr(8);
+    pub const T1: Gpr = Gpr(9);
+    pub const T2: Gpr = Gpr(10);
+    pub const T3: Gpr = Gpr(11);
+    pub const T4: Gpr = Gpr(12);
+    pub const T5: Gpr = Gpr(13);
+    pub const T6: Gpr = Gpr(14);
+    pub const T7: Gpr = Gpr(15);
+    pub const S0: Gpr = Gpr(16);
+    pub const S1: Gpr = Gpr(17);
+    pub const S2: Gpr = Gpr(18);
+    pub const S3: Gpr = Gpr(19);
+    pub const S4: Gpr = Gpr(20);
+    pub const S5: Gpr = Gpr(21);
+    pub const S6: Gpr = Gpr(22);
     pub const S7: Gpr = Gpr(23);
     pub const T8: Gpr = Gpr(24);
     pub const T9: Gpr = Gpr(25);
+    pub const K0: Gpr = Gpr(26);
+    pub const K1: Gpr = Gpr(27);
+    pub const GP: Gpr = Gpr(28);
+    pub const SP: Gpr = Gpr(29);
     pub const FP: Gpr = Gpr(30);
     pub const RA: Gpr = Gpr(31);
     pub const COUNT: usize = 32;
@@ -500,7 +519,7 @@ impl Gpr {
         "fp", "ra",
     ];
 
-    fn from_index(idx: usize) -> Result<Gpr, String> {
+    pub fn from_index(idx: usize) -> Result<Gpr, String> {
         if idx < Self::COUNT {
             Ok(Gpr(idx as u8))
         } else {
@@ -508,9 +527,17 @@ impl Gpr {
         }
     }
 
+    pub fn index(&self) -> u8 {
+        self.0
+    }
+
     fn name(&self) -> &'static str {
         Self::NAMES[self.0 as usize]
     }
+}
+
+pub fn gprr(reg: Gpr) -> Register {
+    Register::Gpr(reg)
 }
 
 impl fmt::Display for Gpr {
@@ -520,7 +547,7 @@ impl fmt::Display for Gpr {
 }
 
 /// Single precision floating point registers. These are 32-bits.
-#[derive(PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug, Clone)]
 pub struct Fpr(u8);
 
 impl Fpr {
@@ -531,7 +558,7 @@ impl Fpr {
         "f27", "f28", "f29", "f30", "f31",
     ];
 
-    fn from_index(idx: usize) -> Result<Fpr, String> {
+    pub fn from_index(idx: usize) -> Result<Fpr, String> {
         if idx < Self::COUNT {
             Ok(Fpr(idx as u8))
         } else {
@@ -542,6 +569,15 @@ impl Fpr {
     fn name(&self) -> &'static str {
         Self::NAMES[self.0 as usize]
     }
+    
+    pub fn index(&self) -> u8 {
+        self.0
+    }
+}
+
+pub fn fprr(idx: u8) -> Register {
+    assert!(idx < 32);
+    Register::Fpr(Fpr(idx))
 }
 
 impl fmt::Display for Fpr {
@@ -552,7 +588,7 @@ impl fmt::Display for Fpr {
 
 /// Coprocessor 0 registers. These are "system control" registers for processor state, exceptions,
 /// virtual memory, and configuration. These are used by debuggers, operating systems, etc.
-#[derive(PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug, Clone)]
 pub struct Cop0Reg(u8);
 
 impl Cop0Reg {
@@ -617,7 +653,7 @@ impl fmt::Display for Cop0Reg {
 
 /// Performance counter registers. There are only 2, and they count "events" like
 /// cache misses, cycle counts, retired instructions, etc.
-#[derive(PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug, Clone)]
 pub struct PcReg(u8);
 
 impl PcReg {
@@ -644,7 +680,7 @@ impl fmt::Display for PcReg {
 }
 
 /// Floating-point control registers. Configuration of floating-point unit.
-#[derive(PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug, Clone)]
 pub struct FpcReg(u8);
 
 impl FpcReg {
@@ -676,7 +712,7 @@ impl fmt::Display for FpcReg {
 /// regsiters on VU, working with operations like `add`, `load`, etc.
 /// The remaining 16 are weird and can only be access through CFC2/CTC2,
 /// and may be up to 32-bits in length.
-#[derive(PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug, Clone)]
 pub struct ViReg(u8);
 
 impl ViReg {
@@ -741,7 +777,7 @@ impl fmt::Display for ViReg {
 /// Vector Unit 0's vector float registers, accessible from EE.
 /// These store 4 floats: x, y, z, w (in that order).
 /// VF0 is hard-wired to [0, 0, 0, 1.0]
-#[derive(PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug, Clone)]
 pub struct VfReg(u8);
 
 impl VfReg {
@@ -772,7 +808,7 @@ impl fmt::Display for VfReg {
 }
 
 /// Specifier for an EE register.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Register {
     Gpr(Gpr),
     Fpr(Fpr),
@@ -2578,6 +2614,7 @@ impl DecodeNode {
 pub struct OpcodeTable {
     ops: Vec<OpcodeInfo>,
     decode: DecodeNode,
+    name_to_op: BTreeMap<String, usize>,
 }
 
 fn verify_encoding(op: &OpcodeInfo) {
@@ -2937,7 +2974,7 @@ impl OpcodeTable {
         def(Opcode::Pcpyud, drd_srs_srt_m3("pcpyud", Mmi3Op::Pcpyud));
 
         def(Opcode::Pdivbw, srs_srt_m2("pdivbw", Mmi2Op::Pdivbw));
-        def(Opcode::Pdivuw, srs_srt_m3("pdivbw", Mmi3Op::Pdivuw));
+        def(Opcode::Pdivuw, srs_srt_m3("pdivuw", Mmi3Op::Pdivuw));
         def(Opcode::Pdivw, srs_srt_m2("pdivw", Mmi2Op::Pdivw));
 
         def(Opcode::Pexch, drd_srt_m3("pexch", Mmi3Op::Pexch));
@@ -3045,7 +3082,7 @@ impl OpcodeTable {
         def(Opcode::Mfdab, mfc0_special("mfdab", Cop0Special::Dab));
         def(Opcode::Mfdabm, mfc0_special("mfdabm", Cop0Special::Dabm));
         def(Opcode::Mfdvb, mfc0_special("mfdvb", Cop0Special::Dvb));
-        def(Opcode::Mfdvbm, mfc0_special("mfdvb", Cop0Special::Dvbm));
+        def(Opcode::Mfdvbm, mfc0_special("mfdvbm", Cop0Special::Dvbm));
         def(Opcode::Mfiab, mfc0_special("mfiab", Cop0Special::Iab));
         def(Opcode::Mfiabm, mfc0_special("mfiabm", Cop0Special::Iabm));
 
@@ -3295,13 +3332,13 @@ impl OpcodeTable {
         def(Opcode::Vadd, c2_156d_dfd_sfs_sft("vadd", MacF156Op::Vadd));
         def(Opcode::Vaddi, c2_156d_dfd_sfs_i("vaddi", MacF156Op::Vaddi));
         def(Opcode::Vaddq, c2_156d_dfd_sfs_q("vaddq", MacF156Op::Vaddq));
-        def(Opcode::Vaddbc, c2_0d_dfd_sfs_bsft("vadd", MacF0Op::Vaddbc));
+        def(Opcode::Vaddbc, c2_0d_dfd_sfs_bsft("vadd.", MacF0Op::Vaddbc));
         def(Opcode::Vadda, c2_34d_dacc_sfs_sft("vadda", MacF34Op::Vadda));
         def(Opcode::Vaddai, c2_34d_da_sfs_i("vaddai", MacF34Op::Vaddai));
         def(Opcode::Vaddaq, c2_34d_da_sfs_q("vaddaq", MacF34Op::Vaddaq));
         def(
             Opcode::Vaddabc,
-            c2_2d_da_sfs_bsft("vadda", MacF2Op::Vaddabc),
+            c2_2d_da_sfs_bsft("vadda.", MacF2Op::Vaddabc),
         );
         def(
             Opcode::Vcallms,
@@ -3407,7 +3444,7 @@ impl OpcodeTable {
         );
         def(
             Opcode::Vmaddbc,
-            c2_0d_dfd_sfs_bsft("vmadd", MacF0Op::Vmaddbc),
+            c2_0d_dfd_sfs_bsft("vmadd.", MacF0Op::Vmaddbc),
         );
         def(
             Opcode::Vmadda,
@@ -3423,11 +3460,11 @@ impl OpcodeTable {
         );
         def(
             Opcode::Vmaddabc,
-            c2_2d_da_sfs_bsft("vmadda", MacF2Op::Vmaddabc),
+            c2_2d_da_sfs_bsft("vmadda.", MacF2Op::Vmaddabc),
         );
         def(Opcode::Vmax, c2_156d_dfd_sfs_sft("vmax", MacF156Op::Vmax));
         def(Opcode::Vmaxi, c2_156d_dfd_sfs_i("vmaxi", MacF156Op::Vmaxi));
-        def(Opcode::Vmaxbc, c2_0d_dfd_sfs_bsft("vmax", MacF0Op::Vmaxbc));
+        def(Opcode::Vmaxbc, c2_0d_dfd_sfs_bsft("vmax.", MacF0Op::Vmaxbc));
         def(
             Opcode::Vmfir,
             OpcodeInfo {
@@ -3447,7 +3484,7 @@ impl OpcodeTable {
         );
         def(
             Opcode::Vminibc,
-            c2_0d_dfd_sfs_bsft("vmini", MacF0Op::Vminibc),
+            c2_0d_dfd_sfs_bsft("vmini.", MacF0Op::Vminibc),
         );
         def(Opcode::Vmove, c2_34d_dft_sfs("vmove", MacF34Op::Vmove));
         def(Opcode::Vmr32, c2_34d_dft_sfs("vmr32", MacF34Op::Vmr32));
@@ -3465,7 +3502,7 @@ impl OpcodeTable {
         );
         def(
             Opcode::Vmsubbc,
-            c2_0d_dfd_sfs_bsft("vmsub", MacF0Op::Vmsubbc),
+            c2_0d_dfd_sfs_bsft("vmsub.", MacF0Op::Vmsubbc),
         );
         def(
             Opcode::Vmsuba,
@@ -3481,7 +3518,7 @@ impl OpcodeTable {
         );
         def(
             Opcode::Vmsubabc,
-            c2_2d_da_sfs_bsft("vmsuba", MacF2Op::Vmsubabc),
+            c2_2d_da_sfs_bsft("vmsuba.", MacF2Op::Vmsubabc),
         );
         def(
             Opcode::Vmtir,
@@ -3495,13 +3532,13 @@ impl OpcodeTable {
         def(Opcode::Vmul, c2_156d_dfd_sfs_sft("vmul", MacF156Op::Vmul));
         def(Opcode::Vmuli, c2_156d_dfd_sfs_i("vmuli", MacF156Op::Vmuli));
         def(Opcode::Vmulq, c2_156d_dfd_sfs_q("vmulq", MacF156Op::Vmulq));
-        def(Opcode::Vmulbc, c2_0d_dfd_sfs_bsft("vmul", MacF0Op::Vmulbc));
+        def(Opcode::Vmulbc, c2_0d_dfd_sfs_bsft("vmul.", MacF0Op::Vmulbc));
         def(Opcode::Vmula, c2_34d_dacc_sfs_sft("vmula", MacF34Op::Vmula));
         def(Opcode::Vmulai, c2_34d_da_sfs_i("vmulai", MacF34Op::Vmulai));
         def(Opcode::Vmulaq, c2_34d_da_sfs_q("vmulaq", MacF34Op::Vmulaq));
         def(
             Opcode::Vmulabc,
-            c2_2d_da_sfs_bsft("vmula", MacF2Op::Vmulabc),
+            c2_2d_da_sfs_bsft("vmula.", MacF2Op::Vmulabc),
         );
         def(
             Opcode::Vnop,
@@ -3595,13 +3632,13 @@ impl OpcodeTable {
         def(Opcode::Vsub, c2_156d_dfd_sfs_sft("vsub", MacF156Op::Vsub));
         def(Opcode::Vsubi, c2_156d_dfd_sfs_i("vsubi", MacF156Op::Vsubi));
         def(Opcode::Vsubq, c2_156d_dfd_sfs_q("vsubq", MacF156Op::Vsubq));
-        def(Opcode::Vsubbc, c2_0d_dfd_sfs_bsft("vsub", MacF0Op::Vsubbc));
+        def(Opcode::Vsubbc, c2_0d_dfd_sfs_bsft("vsub.", MacF0Op::Vsubbc));
         def(Opcode::Vsuba, c2_34d_dacc_sfs_sft("vsuba", MacF34Op::Vsuba));
         def(Opcode::Vsubai, c2_34d_da_sfs_i("vsubai", MacF34Op::Vsubai));
         def(Opcode::Vsubaq, c2_34d_da_sfs_q("vsubaq", MacF34Op::Vsubaq));
         def(
             Opcode::Vsubabc,
-            c2_2d_da_sfs_bsft("vsuba", MacF2Op::Vsubabc),
+            c2_2d_da_sfs_bsft("vsuba.", MacF2Op::Vsubabc),
         );
         def(
             Opcode::Vwaitq,
@@ -3615,7 +3652,15 @@ impl OpcodeTable {
         }
         sort_buckets(&mut dec);
 
-        OpcodeTable { ops, decode: dec }
+        let mut name_to_op: BTreeMap<String, usize> = BTreeMap::new();
+
+        for (i, def) in ops.iter().enumerate() {
+            if name_to_op.insert(def.mips_name.to_owned(), i).is_some() {
+                panic!("multiple ops named {}", def.mips_name);
+            }
+        }
+
+        OpcodeTable { ops, decode: dec, name_to_op }
     }
 }
 

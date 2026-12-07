@@ -3,9 +3,11 @@
 //! compiler. The garbage collector is relatively simple and currently cannot run during
 //! evaluation.
 
-use crate::intern::SymId;
+use crate::intern::{SymId, SymbolTable};
 use crate::read::SpanRef;
 use std::collections::BTreeMap;
+use std::fmt::Write;
+use std::fmt;
 
 /// Placeholder type to represent a GOOS "builtin" as an object.
 /// This allows users to do something like (map foo +) and it uses the built-in + implementation.
@@ -54,6 +56,39 @@ pub enum Value {
     Closure(ClosureId),
     Builtin(BuiltinId),
     Env(EnvId),
+}
+
+impl Symbol {
+    pub fn write(&self, st: &SymbolTable, out: &mut impl Write) -> fmt::Result {
+        match self {
+            Symbol::Interned(x) => write!(out, "{}", st.lookup(*x)),
+            Symbol::Gensym(x) => write!(out, "<GENSYM-{x}>"),
+        }
+    }
+}
+
+impl Value {
+    pub fn write(&self, heap: &Heap, st: &SymbolTable, out: &mut impl Write) -> fmt::Result {
+        match self {
+            Value::EmptyList => write!(out, "()"),
+            Value::SInteger(x) => write!(out, "{x}"),
+            Value::UInteger(x) => write!(out, "{x}u"),
+            Value::Symbol(x) => x.write(st, out),
+            Value::Float(x) => write!(out, "{:?}", x),
+            Value::String(s) => write!(out, "\"{}\"", heap.strings.get(*s)),
+            Value::Pair(p) => {
+                write!(out, "(")?;
+                let p = heap.pairs.get(*p);
+                p.car.write(heap, st, out)?;
+                write!(out, " . ")?;
+                p.cdr.write(heap, st, out)?;
+                write!(out, ")")
+            },
+            Value::Closure(x) => write!(out, "<PROCEDURE-{}>", x.0),
+            Value::Builtin(x) => write!(out, "<BUILTIN-{}>", x.0),
+            Value::Env(x) => write!(out, "<ENV-{}>", x.0),
+        }
+    }
 }
 
 /// GOOS object with an optional reference to where it came from.
@@ -241,6 +276,16 @@ impl Heap {
     /// Minimum threshold object count for GC.
     const MIN_GC: usize = 32;
 
+    pub fn new() -> Self {
+        Self {
+            pairs: Arena::new(),
+            strings: Arena::new(),
+            envs: Arena::new(),
+            closures: Arena::new(),
+            next_gc: Self::MIN_GC,
+        }
+    }
+
     /// Get the total number of allocated objects on the heap.
     pub fn allocated_count(&self) -> usize {
         self.pairs.allocated_count
@@ -262,7 +307,7 @@ impl Heap {
     pub fn alloc_pair_obj(&mut self, car: Object, cdr: Object, span: Option<SpanRef>) -> Object {
         Object {
             value: Value::Pair(self.alloc_pair(car, cdr)),
-            span: span,
+            span,
         }
     }
 
@@ -294,9 +339,8 @@ impl Heap {
                         work.push(value.body.value);
                         work.push(Value::Env(value.env));
                         for param in &value.params.key {
-                            match &param.default_value {
-                                Some(x) => work.push(x.value),
-                                _ => (),
+                            if let Some(x) = &param.default_value {
+                                work.push(x.value);
                             }
                         }
                     }
@@ -366,11 +410,15 @@ impl Object {
         Self::make_pair(heap.pairs.alloc(Pair { car, cdr }), span)
     }
 
-    // TODO remove this
     pub fn empty_list() -> Self {
         Object {
             value: Value::EmptyList,
             span: None,
         }
     }
+
+    pub fn write(&self, heap: &Heap, st: &SymbolTable, out: &mut impl Write) -> fmt::Result {
+        self.value.write(heap, st, out)
+    }
+
 }

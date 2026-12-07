@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::fmt;
 
 /// Identifier for a file. These are stable for the lifetime of the compiler.
 #[derive(Clone, Copy)]
@@ -30,18 +31,26 @@ pub struct SpanRef {
     span: Span,
 }
 
+/// Reference to a file path. This can either be a file relative to the root path,
+/// or can be a "virtual" path (any string) for inputs like REPL, strings, tests, etc.
+#[derive(PartialEq, Eq, Ord, PartialOrd, Clone)]
+pub enum FilePath {
+    Relative(PathBuf),
+    Virtual(String),
+}
+
 /// Reader's representation of a file
 pub struct File {
     contents: String,
     revision: RevisionId,
-    relative_path: PathBuf,
+    path: FilePath,
 }
 
 /// Reader manages source files within a root_path folder.
 /// It assigns FileIds, stores the contents of source files, and provides helpers to parse.
 pub struct Reader {
     files: Vec<File>,
-    file_map: BTreeMap<String, FileId>,
+    file_map: BTreeMap<FilePath, FileId>,
     root_path: PathBuf,
 }
 
@@ -52,8 +61,17 @@ pub struct FileSet {
 
 /// Result of reading a file or string.
 pub struct ReadResult {
-    rev: RevisionId,
-    code: Object,
+    pub rev: RevisionId,
+    pub code: Object,
+}
+
+impl fmt::Display for FilePath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FilePath::Virtual(x) => write!(f, "<{x}>"),
+            FilePath::Relative(x) => write!(f, "{}", x.display()),
+        }
+    }
 }
 
 /// Convert usize range to u32 range for spans.
@@ -387,7 +405,6 @@ fn atom_to_int_as_decimal(bytes: &[u8]) -> Option<Result<i64, &'static str>> {
 
 /// Try converting this atom to an integer. Return None if it's not an integer,
 /// or Some(Err) if it is an invalid integer constant (overflow or invalid #b/#x)
-
 fn atom_to_int(bytes: &[u8]) -> Option<Result<Integer, &'static str>> {
     if let Some(x) = atom_to_int_as_hex(bytes) {
         Some(x.map(|y| Integer::Unsigned(y)))
@@ -491,7 +508,7 @@ fn token_to_string(
         .strings
         .alloc(source[span.start as usize + 1..span.end as usize - 1].to_owned());
     let span_ref = SpanRef {
-        span: span,
+        span,
         file,
         revision,
     };
@@ -552,7 +569,7 @@ impl ListBuilder {
             if self.incomplete_final.is_some() {
                 return Err(ParseError {
                     err: "got more than one object after .",
-                    span: span,
+                    span,
                 });
             }
             self.incomplete_final = Some(obj);
@@ -733,7 +750,7 @@ impl ReaderStack {
     }
 }
 
-fn format_span(span: &Span, source: &str, path: &PathBuf) -> String {
+fn format_span(span: &Span, source: &str, path: &FilePath) -> String {
     use std::fmt::Write as _;
 
     let bytes = source.as_bytes();
@@ -763,7 +780,7 @@ fn format_span(span: &Span, source: &str, path: &PathBuf) -> String {
     let border = last_line.to_string().len();
 
     // -> file.gc:line:col
-    let mut out = format!(" --> {}:{first_line}:{column}\n", path.display());
+    let mut out = format!(" --> {}:{first_line}:{column}\n", path);
     writeln!(out, "{:border$} |", "").unwrap();
 
     // print lines
@@ -794,9 +811,16 @@ fn format_span(span: &Span, source: &str, path: &PathBuf) -> String {
 }
 
 impl Reader {
+    pub fn new(root_path: PathBuf) -> Self {
+        Reader {
+            root_path,
+            files: Vec::new(),
+            file_map: BTreeMap::new(),
+        }
+    }
     /// Get the FileId for a relative-path
-    pub fn intern_file(&mut self, relative_path: &str) -> FileId {
-        match self.file_map.entry(relative_path.to_owned()) {
+    pub fn intern_file(&mut self, path: &FilePath) -> FileId {
+        match self.file_map.entry(path.clone()) {
             Entry::Occupied(e) => *e.get(),
             Entry::Vacant(e) => {
                 let id = FileId(u16::try_from(self.files.len()).unwrap());
@@ -804,7 +828,7 @@ impl Reader {
                 self.files.push(File {
                     contents: String::new(),
                     revision: RevisionId(0),
-                    relative_path: PathBuf::from(relative_path),
+                    path: path.clone(),
                 });
                 id
             }
@@ -838,7 +862,7 @@ impl Reader {
                 return Err(format!(
                     "{}\n{}",
                     e.err,
-                    format_span(&e.span, &new_contents, &file.relative_path)
+                    format_span(&e.span, &new_contents, &file.path)
                 ));
             }
             Ok(result) => {
@@ -860,10 +884,14 @@ impl Reader {
         st: &mut SymbolTable,
     ) -> Result<ReadResult, String> {
         let file = self.file(id);
-        let full_path = self.root_path.join(&file.relative_path);
-        let file_contents = std::fs::read_to_string(&full_path)
-            .map_err(|x| format!("failed to read {}: {x}", full_path.display()))?;
-        self.update_file_contents(id, file_contents, heap, st)
+        if let FilePath::Relative(p) = &file.path {
+            let full_path = self.root_path.join(p);
+            let file_contents = std::fs::read_to_string(&full_path)
+                .map_err(|x| format!("failed to read {}: {x}", full_path.display()))?;
+            self.update_file_contents(id, file_contents, heap, st)
+        } else {
+            Err("Not a real file.".to_owned())
+        }
     }
 
     fn parse(
