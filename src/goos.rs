@@ -64,13 +64,18 @@ impl ListIterator {
     }
 
     pub fn ended_e(&self) -> Result<(), Error> {
-        match self.p.value {
-            Value::EmptyList => Ok(()),
-            _ => Err(Error {
+        if self.ended() {
+            Ok(())
+        } else {
+            Err(Error {
                 err: "expected end of list".to_string(),
                 loc: self.p.span,
-            }),
+            })
         }
+    }
+
+    pub fn ended(&self) -> bool {
+        matches!(self.p.value, Value::EmptyList)
     }
 
     pub fn collect_exact<const N: usize>(&mut self, heap: &Heap) -> Result<[Object; N], Error> {
@@ -101,6 +106,27 @@ fn fold_numbers<T>(
             loc: x.span,
         })
     })
+}
+
+fn negate_number(x: &Object) -> Result<Object, Error> {
+    match x.value {
+        Value::Float(x) => Ok(Object::make_float(-x, None)),
+        Value::SInteger(x) => Ok(Object::make_sinteger(-x, None)),
+        _ => Err(Error {
+            err: "expected float or integer".to_owned(),
+            loc: x.span,
+        }),
+    }
+}
+
+fn recip_number(x: &Object) -> Result<Object, Error> {
+    match x.value {
+        Value::Float(x) => Ok(Object::make_float(x.recip(), None)),
+        _ => Err(Error {
+            err: "expected float".to_owned(),
+            loc: x.span,
+        }),
+    }
 }
 
 impl Goos {
@@ -161,6 +187,9 @@ impl Goos {
                 sym!("eq?") => return self.eval_eq(p.car, p.cdr, env),
                 sym!("equal?") => return self.eval_equal(p.car, p.cdr, env),
                 sym!("+") => return self.eval_add(p.car, p.cdr, env),
+                sym!("*") => return self.eval_mul(p.car, p.cdr, env),
+                sym!("-") => return self.eval_sub(p.car, p.cdr, env),
+                sym!("/") => return self.eval_div(p.car, p.cdr, env),
                 _ => (),
             }
         }
@@ -324,20 +353,27 @@ impl Goos {
         }
     }
 
-    fn eval_add(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+    fn fold_num(
+        &mut self,
+        rest: Object,
+        env: EnvId,
+        int: impl Fn(i64, i64) -> Option<i64>,
+        uint: impl Fn(u64, u64) -> Option<u64>,
+        float: impl Fn(f64, f64) -> Option<f64>,
+        unary: Option<fn(&Object) -> Result<Object, Error>>,
+    ) -> Result<Object, Error> {
         let mut p = it(rest);
         let first = p.next_eval_e(self, env)?;
+        if let Some(unary) = unary
+            && p.ended()
+        {
+            return unary(&first);
+        }
         let rest = std::iter::from_fn(|| p.next_eval(self, env));
         let value = match first.value {
-            Value::SInteger(x) => {
-                Value::SInteger(fold_numbers(x, rest, Self::coerce_int, i64::checked_add)?)
-            }
-            Value::UInteger(x) => {
-                Value::UInteger(fold_numbers(x, rest, Self::coerce_uint, u64::checked_add)?)
-            }
-            Value::Float(x) => Value::Float(fold_numbers(x, rest, Self::coerce_float, |a, b| {
-                Some(a + b)
-            })?),
+            Value::SInteger(x) => Value::SInteger(fold_numbers(x, rest, Self::coerce_int, int)?),
+            Value::UInteger(x) => Value::UInteger(fold_numbers(x, rest, Self::coerce_uint, uint)?),
+            Value::Float(x) => Value::Float(fold_numbers(x, rest, Self::coerce_float, float)?),
             _ => {
                 return Err(Error {
                     err: "expected a number".to_owned(),
@@ -346,6 +382,26 @@ impl Goos {
             }
         };
         Ok(Object { value, span: None })
+    }
+
+    fn eval_add(&mut self, _: Object, r: Object, e: EnvId) -> Result<Object, Error> {
+        let flt = |a, b| Some(a + b);
+        self.fold_num(r, e, i64::checked_add, u64::checked_add, flt, None)
+    }
+
+    fn eval_mul(&mut self, _: Object, r: Object, e: EnvId) -> Result<Object, Error> {
+        let flt = |a, b| Some(a * b);
+        self.fold_num(r, e, i64::checked_mul, u64::checked_mul, flt, None)
+    }
+
+    fn eval_sub(&mut self, _: Object, r: Object, e: EnvId) -> Result<Object, Error> {
+        let flt = |a, b| Some(a - b);
+        self.fold_num(r, e, i64::checked_sub, u64::checked_sub, flt, Some(negate_number))
+    }
+
+    fn eval_div(&mut self, _: Object, r: Object, e: EnvId) -> Result<Object, Error> {
+        let flt = |a, b| Some(a / b);
+        self.fold_num(r, e, i64::checked_div, u64::checked_div, flt, Some(recip_number))
     }
 
     // exit
@@ -367,10 +423,6 @@ impl Goos {
     // eq?
     // null?
     // type?
-    // +
-    // -
-    // *
-    // /
     // =
     // <
     // >
@@ -494,7 +546,6 @@ mod tests {
     #[test]
     fn add() {
         let mut g = g();
-        // add
         assert_eq!(e(&mut g, "(+ 1)"), "1");
         assert_eq!(e(&mut g, "(+ 1.)"), "1.0");
         assert_eq!(e(&mut g, "(+ 1 2)"), "3");
@@ -502,5 +553,40 @@ mod tests {
         assert_eq!(e(&mut g, "(+ 1 1.1)"), "2");
         assert_eq!(e(&mut g, "(+ 1.1 1)"), "2.1");
         assert_eq!(e(&mut g, "(+ 1 1.4 1.4 1.4 1.4)"), "5");
+    }
+
+    #[test]
+    fn mul() {
+        let mut g = g();
+        assert_eq!(e(&mut g, "(* 2)"), "2");
+        assert_eq!(e(&mut g, "(* 2.)"), "2.0");
+        assert_eq!(e(&mut g, "(* 3 2)"), "6");
+        assert_eq!(e(&mut g, "(* 1.1 2.2)"), "2.42");
+        assert_eq!(e(&mut g, "(* 1 1.1)"), "1");
+        assert_eq!(e(&mut g, "(* 1.1 1)"), "1.1");
+        assert_eq!(e(&mut g, "(* 3 1.4 1.4 1.4 1.4)"), "3");
+    }
+
+    #[test]
+    fn sub() {
+        let mut g = g();
+        assert_eq!(e(&mut g, "(- 2)"), "-2");
+        assert_eq!(e(&mut g, "(- -2)"), "2");
+        assert_eq!(e(&mut g, "(- 2.)"), "-2.0");
+        assert_eq!(e(&mut g, "(- 3 2)"), "1");
+        assert_eq!(e(&mut g, "(- 1.1 2.2)"), "-1.1");
+        assert_eq!(e(&mut g, "(- 1 1.1)"), "0");
+        assert_eq!(e(&mut g, "(- 1.1 1)"), "0.1");
+        assert_eq!(e(&mut g, "(- 3 1.4 1.4 1.4 1.4)"), "-1");
+    }
+
+    #[test]
+    fn div() {
+        let mut g = g();
+        assert_eq!(e(&mut g, "(/ 2.)"), "0.5");
+        assert_eq!(e(&mut g, "(/ 16 2)"), "8");
+        assert_eq!(e(&mut g, "(/ 9. 2)"), "4.5");
+        assert_eq!(e(&mut g, "(/ 3 2.)"), "1");
+        assert_eq!(e(&mut g, "(/ 4. 2. 4.)"), "0.5");
     }
 }

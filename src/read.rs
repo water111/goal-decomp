@@ -479,7 +479,7 @@ fn atom_to_object(
     if let Some(i) = atom_to_int(atom_str.as_bytes()) {
         return match i {
             Ok(v) => match v {
-                Integer::Signed(x) => Ok(Object::make_sinteger(x, span_ref)),
+                Integer::Signed(x) => Ok(Object::make_sinteger(x, Some(span_ref))),
                 Integer::Unsigned(x) => Ok(Object::make_uinteger(x, span_ref)),
             },
             Err(e) => Err(e),

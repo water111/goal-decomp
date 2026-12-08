@@ -481,10 +481,10 @@ impl Heap {
 }
 
 impl Object {
-    pub fn make_sinteger(value: i64, span: SpanRef) -> Self {
+    pub fn make_sinteger(value: i64, span: Option<SpanRef>) -> Self {
         Self {
             value: Value::SInteger(value),
-            span: Some(span),
+            span: span,
         }
     }
 
