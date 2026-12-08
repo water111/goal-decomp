@@ -37,8 +37,20 @@ impl SymId {
     }
 }
 
+pub(crate) struct StupidWrapper<const HASH: u64>;
+
+impl<const HASH: u64> StupidWrapper<HASH> {
+    pub(crate) const ID: SymId = SymId(HASH);
+}
+
+macro_rules! sym {
+    ($name:literal) => {
+        $crate::intern::StupidWrapper::<{ $crate::intern::fnv64($name.as_bytes()) }>::ID
+    };
+}
+pub(crate) use sym;
+
 /// Table for interning and looking up strings.
-#[derive(Default)]
 pub struct SymbolTable {
     id_to_sym: BTreeMap<SymId, String>,
 }
@@ -62,6 +74,16 @@ impl SymbolTable {
     pub fn lookup(&self, id: SymId) -> &str {
         self.id_to_sym.get(&id).unwrap()
     }
+
+    pub fn new() -> Self {
+        let mut ret = SymbolTable {
+            id_to_sym: BTreeMap::new(),
+        };
+        for x in ["#t", "#f"] {
+            ret.intern(x);
+        }
+        ret
+    }
 }
 
 #[cfg(test)]
@@ -77,7 +99,7 @@ mod tests {
 
     #[test]
     fn interning() {
-        let mut table = SymbolTable::default();
+        let mut table = SymbolTable::new();
         let id_foo = table.intern("foo");
         let id_bar = table.intern("bar");
 

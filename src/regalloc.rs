@@ -5,7 +5,6 @@
 //! and metadata about the register use of each instruction.
 
 use crate::{
-    RegKind,
     containers::{ArrayVec, BitSet, Idx},
     ee::{self, fprr, gprr},
     ir::{self, IrReg, VRegDef, VRegId},

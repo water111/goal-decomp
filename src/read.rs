@@ -5,9 +5,8 @@ use crate::scheme_object::PairId;
 use crate::scheme_object::{Heap, Symbol, Value};
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::ops::Range;
-use std::path::PathBuf;
 use std::fmt;
+use std::path::PathBuf;
 
 /// Identifier for a file. These are stable for the lifetime of the compiler.
 #[derive(Clone, Copy)]
@@ -17,14 +16,14 @@ pub struct FileId(u16);
 /// This is only used to detect internal compiler errors where stale metadata
 /// references an older revision of the file. The compiler only considers
 /// the latest revision.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct RevisionId(u32);
 
 /// Section of bytes in a source file.
-type Span = Range<u32>;
+type Span = (u32, u32);
 
 /// Reference to bytes in a specific revision of a source file.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct SpanRef {
     file: FileId,
     revision: RevisionId,
@@ -76,7 +75,7 @@ impl fmt::Display for FilePath {
 
 /// Convert usize range to u32 range for spans.
 fn to_span(range: std::ops::Range<usize>) -> Span {
-    (range.start as u32)..(range.end as u32)
+    (range.start as u32, range.end as u32)
 }
 
 /// Is the character whitespace? Whitespace separates tokens and is otherwise ignored.
@@ -453,11 +452,11 @@ fn float_reject(text: &[u8]) -> bool {
 
 /// Try converting an atom to a float. This accepts only values with a decimal (to distinguish from
 /// integers). Scientific notation is supported.
-fn atom_to_float(atom: &str) -> Option<f32> {
+fn atom_to_float(atom: &str) -> Option<f64> {
     if !float_reject(atom.as_bytes()) {
         None
     } else {
-        atom.parse::<f32>().ok()
+        atom.parse::<f64>().ok()
     }
 }
 
@@ -469,7 +468,7 @@ fn atom_to_object(
     revision: RevisionId,
     st: &mut SymbolTable,
 ) -> Result<Object, &'static str> {
-    let atom_str = &source[span.start as usize..span.end as usize];
+    let atom_str = &source[span.0 as usize..span.1 as usize];
     let span_ref = SpanRef {
         span: span.clone(),
         file,
@@ -489,7 +488,7 @@ fn atom_to_object(
 
     // float
     if let Some(i) = atom_to_float(atom_str) {
-        return Ok(Object::make_float(i, span_ref));
+        return Ok(Object::make_float(i, Some(span_ref)));
     }
 
     // symbol.
@@ -506,7 +505,7 @@ fn token_to_string(
     // TODO: string escapes.
     let str_id = heap
         .strings
-        .alloc(source[span.start as usize + 1..span.end as usize - 1].to_owned());
+        .alloc(source[span.0 as usize + 1..span.1 as usize - 1].to_owned());
     let span_ref = SpanRef {
         span,
         file,
@@ -633,7 +632,7 @@ struct ReaderStack {
 
 fn reader_macro_list(name: Object, item: Object, heap: &mut Heap) -> Object {
     let span = item.span.clone();
-    let rest = heap.alloc_pair_obj(item, Object::empty_list(), span.clone());
+    let rest = heap.alloc_pair_obj(item, Object::make_empty_list(item.span), span.clone());
     heap.alloc_pair_obj(name, rest, span)
 }
 
@@ -669,7 +668,7 @@ impl ReaderStack {
                         unreachable!();
                     };
                     item = reader_macro_list(name, item, heap);
-                    span.start = start_pos;
+                    span.0 = start_pos;
                 }
             }
         }
@@ -710,7 +709,13 @@ impl ReaderStack {
         }
     }
 
-    fn pop_list(&mut self, heap: &mut Heap, span: Span) -> Result<(), ParseError> {
+    fn pop_list(
+        &mut self,
+        heap: &mut Heap,
+        span: Span,
+        file: FileId,
+        revision: RevisionId,
+    ) -> Result<(), ParseError> {
         let frame = self.frames.pop().unwrap();
         match frame.kind {
             ReaderFrameKind::Quote { .. } => Err(ParseError {
@@ -724,7 +729,31 @@ impl ReaderStack {
                         span,
                     });
                 }
-                self.push_object(items.list(heap)?, heap, frame.start_pos..span.end)
+                let list_span = (frame.start_pos, span.1);
+                let tail = items.list.as_ref().map(|list| list.tail_pair);
+                let dotted = items.dot.is_some();
+
+                let mut item = items.list(heap)?;
+                match tail {
+                    None => {
+                        item.span = Some(SpanRef {
+                            file,
+                            revision,
+                            span: list_span,
+                        });
+                    }
+                    Some(tail) if !dotted => {
+                        heap.pairs.get_mut(tail).cdr.span = Some(SpanRef {
+                            file,
+                            revision,
+                            span,
+                        });
+                    }
+                    Some(_) => {}
+                }
+
+                self.push_object(item, heap, list_span)
+                //self.push_object(items.list(heap)?, heap, (frame.start_pos, span.1))
             }
         }
     }
@@ -734,13 +763,13 @@ impl ReaderStack {
         match frame.kind {
             ReaderFrameKind::Quote { .. } => Err(ParseError {
                 err: "unexpected end of file after reader macro",
-                span: frame.start_pos..pos,
+                span: (frame.start_pos, pos),
             }),
             ReaderFrameKind::List { items, root } => {
                 if !root {
                     Err(ParseError {
                         err: "missing close paren",
-                        span: frame.start_pos..pos,
+                        span: (frame.start_pos, pos),
                     })
                 } else {
                     items.list(heap)
@@ -754,8 +783,8 @@ fn format_span(span: &Span, source: &str, path: &FilePath) -> String {
     use std::fmt::Write as _;
 
     let bytes = source.as_bytes();
-    let start = span.start as usize;
-    let end = span.end as usize;
+    let start = span.0 as usize;
+    let end = span.1 as usize;
     assert!(start <= end && end <= bytes.len());
 
     let count_newlines = |s: &[u8]| s.iter().filter(|&&b| b == b'\n').count();
@@ -874,6 +903,16 @@ impl Reader {
         }
     }
 
+    pub fn format_err_span(&self, span: &Option<SpanRef>) -> String {
+        if let Some(s) = span {
+            let file = self.file(s.file);
+            assert!(file.revision == s.revision);
+            format_span(&s.span, file.contents.as_str(), &file.path)
+        } else {
+            "unknown location".to_owned()
+        }
+    }
+
     /// Re-read a file from disk and parse it, incrementing revision.
     /// This currently updates the revision even if the file hasn't changed.
     /// If parsing fails, returns the error and doesn't modify the file.
@@ -918,17 +957,17 @@ impl Reader {
         loop {
             let tok = next_token(source, pos)?;
             match tok.kind {
-                TokenKind::OpenParen => stack.push_list(tok.span.start),
-                TokenKind::CloseParen => stack.pop_list(heap, tok.span.clone())?,
+                TokenKind::OpenParen => stack.push_list(tok.span.0),
+                TokenKind::CloseParen => stack.pop_list(heap, tok.span.clone(), file_id, revision)?,
                 TokenKind::Dot => stack.push_dot(tok.span.clone())?,
-                TokenKind::Quote => stack.push_quote(intern(&tok, "quote", st), tok.span.start),
+                TokenKind::Quote => stack.push_quote(intern(&tok, "quote", st), tok.span.0),
                 TokenKind::QuasiQuote => {
-                    stack.push_quote(intern(&tok, "quasiquote", st), tok.span.start)
+                    stack.push_quote(intern(&tok, "quasiquote", st), tok.span.0)
                 }
-                TokenKind::Unquote => stack.push_quote(intern(&tok, "unquote", st), tok.span.start),
-                TokenKind::Splice => stack.push_quote(intern(&tok, "splice", st), tok.span.start),
-                TokenKind::Concat => stack.push_quote(intern(&tok, "concat", st), tok.span.start),
-                TokenKind::End => return stack.pop_top_level(heap, tok.span.end),
+                TokenKind::Unquote => stack.push_quote(intern(&tok, "unquote", st), tok.span.0),
+                TokenKind::Splice => stack.push_quote(intern(&tok, "splice", st), tok.span.0),
+                TokenKind::Concat => stack.push_quote(intern(&tok, "concat", st), tok.span.0),
+                TokenKind::End => return stack.pop_top_level(heap, tok.span.1),
                 TokenKind::Atom => stack.push_object(
                     atom_to_object(source, &tok.span, file_id, revision, st).map_err(|err| {
                         ParseError {
@@ -946,7 +985,7 @@ impl Reader {
                 )?,
             }
 
-            pos = tok.span.end as usize;
+            pos = tok.span.1 as usize;
         }
     }
 }

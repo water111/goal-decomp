@@ -454,7 +454,7 @@ pub struct Bitfield {
 }
 
 /// EE Register kinds
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum RegKind {
     /// General purpose register, also 128-bit integer registers
     Gpr,
@@ -527,6 +527,13 @@ impl Gpr {
         }
     }
 
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::NAMES
+            .iter()
+            .position(|&x| x == name)
+            .map(|x| Self(x as u8))
+    }
+
     pub fn index(&self) -> u8 {
         self.0
     }
@@ -569,7 +576,14 @@ impl Fpr {
     fn name(&self) -> &'static str {
         Self::NAMES[self.0 as usize]
     }
-    
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::NAMES
+            .iter()
+            .position(|&x| x == name)
+            .map(|x| Self(x as u8))
+    }
+
     pub fn index(&self) -> u8 {
         self.0
     }
@@ -995,8 +1009,8 @@ impl fmt::Display for Operand {
 /// Format of an operand and where it appears in an instruction.
 #[derive(Debug)]
 pub struct OperandInfo {
-    kind: OperandKind,
-    field: Bitfield,
+    pub kind: OperandKind,
+    pub field: Bitfield,
 }
 
 /// Specification for how to encode an instruction
@@ -1006,7 +1020,7 @@ pub struct OpcodeInfo {
     pub mips_name: &'static str,
     encoding_mask: u32,
     encoding: u32,
-    operands: Vec<OperandInfo>,
+    pub operands: Vec<OperandInfo>,
 }
 
 /// A decoded instruction, broken down into opcode + operands
@@ -2790,6 +2804,10 @@ impl OpcodeTable {
         &self.ops[op as usize]
     }
 
+    pub fn info_by_name(&self, name: &str) -> Option<&OpcodeInfo> {
+        self.name_to_op.get(name).map(|i| &self.ops[*i])
+    }
+
     pub fn new() -> Self {
         let mut ops: Vec<OpcodeInfo> = Vec::new();
         let mut dec = make_decode();
@@ -3660,7 +3678,11 @@ impl OpcodeTable {
             }
         }
 
-        OpcodeTable { ops, decode: dec, name_to_op }
+        OpcodeTable {
+            ops,
+            decode: dec,
+            name_to_op,
+        }
     }
 }
 

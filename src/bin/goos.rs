@@ -5,7 +5,7 @@ use std::io::{self, Write};
 fn run() -> Result<(), String> {
     let mut goos = Goos::new(PathBuf::new());
 
-    loop {
+    while !goos.want_exit {
         let mut input = String::new();
         print!("goos> ");
         io::stdout().flush().unwrap();
@@ -15,7 +15,7 @@ fn run() -> Result<(), String> {
                 Err(x) => println!("{}", x),
             }
             println!(" heap {} allocs", goos.heap.allocated_count());
-            goos.heap.gc(&[]);
+            goos.heap.gc();
             println!(" heap {} allocs", goos.heap.allocated_count());
         } else {
             break;
