@@ -1,6 +1,9 @@
 use crate::intern::{SymbolTable, sym};
 use crate::read::{FileId, FilePath, Reader, SpanRef};
-use crate::scheme_object::{EnvId, Environment, Error, Heap, Object, PairId, Symbol, Value};
+use crate::scheme_object::{
+    Closure, ClosureId, EnvId, Environment, Error, Heap, KeywordParam, Object, PairId, Parameters,
+    Symbol, Value,
+};
 use std::path::PathBuf;
 
 pub struct Goos {
@@ -10,6 +13,7 @@ pub struct Goos {
     st: SymbolTable,
     repl_file: FileId,
     root_env: EnvId,
+    next_gensym: u64,
 }
 
 pub struct ListIterator {
@@ -29,10 +33,7 @@ impl ListIterator {
                 self.p = p.cdr.clone();
                 Some(Ok(p.car.clone()))
             }
-            _ => Some(Err(Error {
-                err: "Unexpected improper list".to_string(),
-                loc: self.p.span.clone(),
-            })),
+            _ => Some(Err(self.p.err("Unexpected improper list"))),
         }
     }
 
@@ -40,10 +41,7 @@ impl ListIterator {
         if let Some(next) = self.next(heap) {
             next
         } else {
-            Err(Error {
-                err: "Unexpected end of list".to_string(),
-                loc: self.p.span.clone(),
-            })
+            Err(self.p.err("Unexpected end of list"))
         }
     }
 
@@ -56,10 +54,7 @@ impl ListIterator {
         if let Some(next) = self.next_eval(goos, env) {
             next
         } else {
-            Err(Error {
-                err: "Unexpected end of list".to_string(),
-                loc: self.p.span.clone(),
-            })
+            Err(self.p.err("Unexpected end of list"))
         }
     }
 
@@ -67,10 +62,7 @@ impl ListIterator {
         if self.ended() {
             Ok(())
         } else {
-            Err(Error {
-                err: "expected end of list".to_string(),
-                loc: self.p.span,
-            })
+            Err(self.p.err("expected end of list"))
         }
     }
 
@@ -86,10 +78,48 @@ impl ListIterator {
         self.ended_e()?;
         Ok(items)
     }
+
+    pub fn collect_exact_eval<const N: usize>(
+        &mut self,
+        goos: &mut Goos,
+        env: EnvId,
+    ) -> Result<[Object; N], Error> {
+        let mut items = [Object::empty_list(); N];
+        for slot in &mut items {
+            *slot = self.next_eval_e(goos, env)?;
+        }
+        self.ended_e()?;
+        Ok(items)
+    }
 }
 
 fn it(obj: Object) -> ListIterator {
     ListIterator::new(obj)
+}
+
+struct ListBuilder {
+    head: Object,
+    tail: Option<PairId>,
+}
+
+impl ListBuilder {
+    pub fn new() -> Self {
+        Self {
+            head: Object::empty_list(),
+            tail: None,
+        }
+    }
+
+    pub fn push(&mut self, heap: &mut Heap, obj: Object) {
+        let pair = heap.alloc_pair(obj, Object::empty_list());
+        let obj = Object::make_pair(pair, None);
+        if let Some(tail) = self.tail {
+            heap.pairs.get_mut(tail).cdr = obj;
+        } else {
+            self.head = obj;
+        }
+        self.tail = Some(pair);
+    }
 }
 
 fn fold_numbers<T>(
@@ -101,10 +131,7 @@ fn fold_numbers<T>(
     rest.try_fold(first, |acc, x| {
         let x = x?;
         let val = convert(&x)?;
-        combine(acc, val).ok_or_else(|| Error {
-            err: "arith error".to_owned(),
-            loc: x.span,
-        })
+        combine(acc, val).ok_or_else(|| x.err("arith error"))
     })
 }
 
@@ -112,20 +139,14 @@ fn negate_number(x: &Object) -> Result<Object, Error> {
     match x.value {
         Value::Float(x) => Ok(Object::make_float(-x, None)),
         Value::SInteger(x) => Ok(Object::make_sinteger(-x, None)),
-        _ => Err(Error {
-            err: "expected float or integer".to_owned(),
-            loc: x.span,
-        }),
+        _ => Err(x.err("expected float or integer")),
     }
 }
 
 fn recip_number(x: &Object) -> Result<Object, Error> {
     match x.value {
         Value::Float(x) => Ok(Object::make_float(x.recip(), None)),
-        _ => Err(Error {
-            err: "expected float".to_owned(),
-            loc: x.span,
-        }),
+        _ => Err(x.err("expected float")),
     }
 }
 
@@ -135,13 +156,19 @@ impl Goos {
         let repl_file = reader.intern_file(&FilePath::Virtual("repl".to_owned()));
         let mut heap = Heap::new();
         let root_env = heap.envs.alloc_root(Environment::new(None));
+        let mut st = SymbolTable::new();
+        heap.envs
+            .get_mut(root_env)
+            .bindings
+            .insert(Symbol::Interned(st.intern("*global-env*")), Object::env(root_env));
         Self {
             want_exit: false,
             reader,
             heap,
-            st: SymbolTable::new(),
+            st,
             repl_file,
             root_env,
+            next_gensym: 0,
         }
     }
 
@@ -164,13 +191,14 @@ impl Goos {
 
     fn eval_pair(&mut self, pair: PairId, env: EnvId) -> Result<Object, Error> {
         let p = &self.heap.pairs.get(pair);
-        if let Value::Symbol(Symbol::Interned(sid)) = p.car.value {
+        let (car, rest) = (p.car, p.cdr);
+        if let Value::Symbol(Symbol::Interned(sid)) = car.value {
             match sid {
                 sym!("define") => return self.eval_define(p.car, p.cdr, env),
-                sym!("set!") => (),
+                sym!("set!") => return self.eval_set(p.car, p.cdr, env),
                 sym!("let") => (),
                 sym!("let*") => (),
-                sym!("lambda") => (),
+                sym!("lambda") => return self.eval_lambda(p.car, p.cdr, env),
                 sym!("macro") => (),
                 sym!("cond") => (),
                 sym!("or") => (),
@@ -190,11 +218,152 @@ impl Goos {
                 sym!("*") => return self.eval_mul(p.car, p.cdr, env),
                 sym!("-") => return self.eval_sub(p.car, p.cdr, env),
                 sym!("/") => return self.eval_div(p.car, p.cdr, env),
+                sym!("=") => return self.eval_num_equal(p.car, p.cdr, env),
+                sym!("<") => return self.eval_num_less(p.car, p.cdr, env),
+                sym!(">") => return self.eval_num_greater(p.car, p.cdr, env),
+                sym!("<=") => return self.eval_num_less_equal(p.car, p.cdr, env),
+                sym!(">=") => return self.eval_num_greater_equal(p.car, p.cdr, env),
+                sym!("eval") => return self.eval_eval(p.car, p.cdr, env),
+                sym!("car") => return self.eval_car(p.car, p.cdr, env),
+                sym!("cdr") => return self.eval_cdr(p.car, p.cdr, env),
+                sym!("set-car!") => return self.eval_set_car(p.car, p.cdr, env),
+                sym!("set-cdr!") => return self.eval_set_cdr(p.car, p.cdr, env),
+                sym!("cons") => return self.eval_cons(p.car, p.cdr, env),
+                sym!("gensym") => return self.eval_gensym(p.car, p.cdr, env),
+                sym!("null?") => return self.eval_null(p.car, p.cdr, env),
+                sym!("type?") => return self.eval_type(p.car, p.cdr, env),
+                sym!("type-of") => return self.eval_type_of(p.car, p.cdr, env),
                 _ => (),
             }
         }
 
+        // application!
+        let head = self.eval(&car, env)?;
+        if let Value::Closure(closure) = head.value {
+            let func_env = self.bind_arguments(closure, rest, env)?;
+            let func_env = self.heap.envs.alloc(func_env);
+            let body = self.heap.closures.get(closure).body;
+            return self.eval_body(head, body, func_env);
+        }
+
+        // todo: builtin application.
+
         todo!();
+    }
+
+    fn get_keyword_key(
+        &self,
+        form: Object,
+        params: &Parameters,
+        env: &Environment,
+    ) -> Result<Option<Symbol>, Error> {
+        let Value::Symbol(Symbol::Interned(s)) = form.value else {
+            return Ok(None);
+        };
+        let Some(keyword) = self.st.lookup(s).strip_prefix(':') else {
+            return Ok(None);
+        };
+
+        let key = params.key.iter().find(|k| match k.name {
+            Symbol::Interned(s) => self.st.lookup(s) == keyword,
+            _ => false,
+        });
+
+        let Some(key) = key else {
+            return Err(form.err(format!("unknown keyword argument: :{keyword}")));
+        };
+
+        if env.bindings.contains_key(&key.name) {
+            return Err(form.err(format!("duplicate keyword argument: :{keyword}")));
+        }
+
+        Ok(Some(key.name))
+    }
+
+    fn bind_defaults(
+        &mut self,
+        id: ClosureId,
+        caller_env: EnvId,
+        func_env: &mut Environment,
+        loc: Option<SpanRef>,
+    ) -> Result<(), Error> {
+        let nkeys = self.heap.closures.get(id).params.key.len();
+        for i in 0..nkeys {
+            let key = &self.heap.closures.get(id).params.key[i];
+            let name = key.name;
+
+            if func_env.bindings.contains_key(&name) {
+                continue;
+            }
+
+            let Some(default) = key.default_value else {
+                return Err(Error {
+                    err: format!("missing keyword argument: :{}", name.to_string(&self.st)),
+                    loc,
+                });
+            };
+
+            let value = self.eval(&default, caller_env)?;
+            func_env.bindings.insert(name, value);
+        }
+
+        Ok(())
+    }
+
+    fn bind_arguments(
+        &mut self,
+        id: ClosureId,
+        forms: Object,
+        caller_env: EnvId,
+    ) -> Result<Environment, Error> {
+        let mut p = it(forms);
+        let mut plain = 0;
+        let mut rest_list = ListBuilder::new();
+        let mut func_env = Environment::new(Some(self.heap.closures.get(id).env));
+        let func = self.heap.closures.get(id).func;
+
+        while let Some(form) = p.next(&self.heap) {
+            let form = form?;
+            let params = &self.heap.closures.get(id).params;
+
+            let (name, form) = if let Some(key) = self.get_keyword_key(form, params, &func_env)? {
+                (Some(key), p.next_e(&self.heap)?)
+            } else if plain < params.plain.len() {
+                let name = params.plain[plain];
+                plain += 1;
+                (Some(name), form)
+            } else if params.rest.is_some() {
+                (None, form)
+            } else {
+                return Err(form.err("too many plain arguments"));
+            };
+
+            let value = if func {
+                self.eval(&form, caller_env)?
+            } else {
+                form
+            };
+
+            if let Some(name) = name {
+                func_env.bindings.insert(name, value);
+            } else {
+                rest_list.push(&mut self.heap, value);
+            }
+        }
+
+        let params = &self.heap.closures.get(id).params;
+        if plain < params.plain.len() {
+            return Err(forms.err("too few plain arguments"));
+        }
+
+        if let Some(name) = params.rest {
+            func_env.bindings.insert(name, rest_list.head);
+        }
+
+        // Set missing keywords to defaults.
+        self.bind_defaults(id, caller_env, &mut func_env, forms.span)?;
+
+        Ok(func_env)
     }
 
     fn env_lookup(&self, sym: &Symbol, mut env: EnvId) -> Option<Object> {
@@ -210,6 +379,58 @@ impl Goos {
                 return None;
             }
         }
+    }
+
+    fn parse_keyword_param(&self, param: Object) -> Result<KeywordParam, Error> {
+        match param.value {
+            Value::Symbol(name) => Ok(KeywordParam {
+                name,
+                default_value: None,
+            }),
+            Value::Pair(_) => {
+                let [name, default] = it(param).collect_exact::<2>(&self.heap)?;
+                Ok(KeywordParam {
+                    name: name.sym_e()?,
+                    default_value: Some(default),
+                })
+            }
+            _ => Err(param.err("expected keyword parameter")),
+        }
+    }
+
+    fn parse_parameters(&self, param_list: Object) -> Result<Parameters, Error> {
+        let mut p = ListIterator::new(param_list);
+        let mut params = Parameters::default();
+        while let Some(it) = p.next(&self.heap) {
+            let mut dup = None;
+            let it = it?;
+            let sym = it.sym_e()?;
+            if sym == Symbol::Interned(sym!("&rest")) {
+                let name = p.next_e(&self.heap)?.sym_e()?;
+                if params.contains_name(name) {
+                    dup = Some(name);
+                }
+                params.rest = Some(name);
+                p.ended_e()?;
+            } else if sym == Symbol::Interned(sym!("&key")) {
+                let param = self.parse_keyword_param(p.next_e(&self.heap)?)?;
+                if params.contains_name(param.name) {
+                    dup = Some(param.name);
+                }
+                params.key.push(param);
+            } else {
+                if params.contains_name(sym) {
+                    dup = Some(sym);
+                }
+                params.plain.push(sym);
+            }
+            if let Some(dup) = dup {
+                return Err(
+                    it.err(format!("duplicate parameter name: {}", dup.to_string(&self.st)))
+                );
+            }
+        }
+        Ok(params)
     }
 
     fn eval_symbol(
@@ -273,6 +494,26 @@ impl Goos {
         Ok(val)
     }
 
+    fn eval_set(&mut self, _: Object, rest: Object, mut env: EnvId) -> Result<Object, Error> {
+        let mut p = ListIterator::new(rest);
+        let name = p.next_e(&self.heap)?;
+        let sym = name.sym_e()?;
+        let val = p.next_eval_e(self, env)?;
+        p.ended_e()?;
+
+        loop {
+            let e = self.heap.envs.get_mut(env);
+            if let Some(v) = e.bindings.get_mut(&sym) {
+                *v = val;
+                return Ok(val);
+            }
+            let Some(parent) = e.parent else {
+                return Err(name.err(format!("{} not bound", sym.to_string(&self.st))));
+            };
+            env = parent;
+        }
+    }
+
     fn eval_read(&mut self, obj: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
         let mut p = ListIterator::new(rest);
         let val = p.next_eval_e(self, env)?.str_e()?;
@@ -283,10 +524,7 @@ impl Goos {
         let contents = self.heap.strings.get(val).clone();
         self.reader
             .update_file_contents(file, contents, &mut self.heap, &mut self.st)
-            .map_err(|e| Error {
-                err: format!("Failed to read\n{} From", e),
-                loc: obj.span,
-            })
+            .map_err(|e| obj.err(format!("Failed to read\n{} From", e)))
             .map(|x| x.code)
     }
 
@@ -322,10 +560,7 @@ impl Goos {
             Value::Float(x) => Ok(x),
             Value::SInteger(x) => Ok(x as f64),
             Value::UInteger(x) => Ok(x as f64),
-            _ => Err(Error {
-                err: "expected number".to_string(),
-                loc: x.span,
-            }),
+            _ => Err(x.err("expected number")),
         }
     }
 
@@ -334,10 +569,7 @@ impl Goos {
             Value::Float(x) => Ok(x as i64),
             Value::SInteger(x) => Ok(x),
             Value::UInteger(x) => Ok(x as i64),
-            _ => Err(Error {
-                err: "expected number".to_string(),
-                loc: x.span,
-            }),
+            _ => Err(x.err("expected number")),
         }
     }
 
@@ -346,10 +578,7 @@ impl Goos {
             Value::Float(x) => Ok(x as u64),
             Value::SInteger(x) => Ok(x as u64),
             Value::UInteger(x) => Ok(x),
-            _ => Err(Error {
-                err: "expected number".to_string(),
-                loc: x.span,
-            }),
+            _ => Err(x.err("expected number")),
         }
     }
 
@@ -375,13 +604,29 @@ impl Goos {
             Value::UInteger(x) => Value::UInteger(fold_numbers(x, rest, Self::coerce_uint, uint)?),
             Value::Float(x) => Value::Float(fold_numbers(x, rest, Self::coerce_float, float)?),
             _ => {
-                return Err(Error {
-                    err: "expected a number".to_owned(),
-                    loc: first.span,
-                });
+                return Err(first.err("expected a number"));
             }
         };
         Ok(Object { value, span: None })
+    }
+
+    fn eval_compare(
+        &mut self,
+        rest: Object,
+        env: EnvId,
+        pred: impl Fn(std::cmp::Ordering) -> bool,
+    ) -> Result<Object, Error> {
+        let [a, b] = self.eval_n(&it(rest).collect_exact::<2>(&self.heap)?, env)?;
+
+        let ord = match a.value {
+            Value::SInteger(x) => x.partial_cmp(&Self::coerce_int(&b)?),
+            Value::UInteger(x) => x.partial_cmp(&Self::coerce_uint(&b)?),
+            Value::Float(x) => x.partial_cmp(&Self::coerce_float(&b)?),
+            _ => {
+                return Err(a.err("expected a number"));
+            }
+        };
+        Ok(Object::bool(ord.map(pred).unwrap_or(false)))
     }
 
     fn eval_add(&mut self, _: Object, r: Object, e: EnvId) -> Result<Object, Error> {
@@ -404,30 +649,144 @@ impl Goos {
         self.fold_num(r, e, i64::checked_div, u64::checked_div, flt, Some(recip_number))
     }
 
+    fn eval_num_equal(&mut self, _: Object, r: Object, e: EnvId) -> Result<Object, Error> {
+        self.eval_compare(r, e, std::cmp::Ordering::is_eq)
+    }
+
+    fn eval_num_less(&mut self, _: Object, r: Object, e: EnvId) -> Result<Object, Error> {
+        self.eval_compare(r, e, std::cmp::Ordering::is_lt)
+    }
+
+    fn eval_num_greater(&mut self, _: Object, r: Object, e: EnvId) -> Result<Object, Error> {
+        self.eval_compare(r, e, std::cmp::Ordering::is_gt)
+    }
+
+    fn eval_num_less_equal(&mut self, _: Object, r: Object, e: EnvId) -> Result<Object, Error> {
+        self.eval_compare(r, e, std::cmp::Ordering::is_le)
+    }
+
+    fn eval_num_greater_equal(&mut self, _: Object, r: Object, e: EnvId) -> Result<Object, Error> {
+        self.eval_compare(r, e, std::cmp::Ordering::is_ge)
+    }
+
+    fn eval_eval(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+        let [a] = it(rest).collect_exact_eval(self, env)?;
+        self.eval(&a, env)
+    }
+
+    fn eval_car_cdr(&mut self, rest: Object, env: EnvId, car: bool) -> Result<Object, Error> {
+        let [a] = it(rest).collect_exact_eval(self, env)?;
+        match a.value {
+            Value::Pair(x) => Ok(if car {
+                self.heap.pairs.get(x).car
+            } else {
+                self.heap.pairs.get(x).cdr
+            }),
+            _ => Err(a.err("expected a pair")),
+        }
+    }
+
+    fn eval_car(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+        self.eval_car_cdr(rest, env, true)
+    }
+
+    fn eval_cdr(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+        self.eval_car_cdr(rest, env, false)
+    }
+
+    fn eval_set_car_cdr(&mut self, rest: Object, env: EnvId, car: bool) -> Result<Object, Error> {
+        let [a, b] = it(rest).collect_exact_eval(self, env)?;
+        match a.value {
+            Value::Pair(x) => {
+                if car {
+                    self.heap.pairs.get_mut(x).car = b;
+                } else {
+                    self.heap.pairs.get_mut(x).cdr = b;
+                }
+                Ok(a)
+            }
+            _ => Err(a.err("expected a pair")),
+        }
+    }
+
+    fn eval_set_car(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+        self.eval_set_car_cdr(rest, env, true)
+    }
+
+    fn eval_set_cdr(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+        self.eval_set_car_cdr(rest, env, false)
+    }
+
+    fn eval_cons(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+        let [car, cdr] = it(rest).collect_exact_eval(self, env)?;
+        Ok(Object::make_pair(self.heap.alloc_pair(car, cdr), None))
+    }
+
+    fn eval_gensym(&mut self, _: Object, rest: Object, _: EnvId) -> Result<Object, Error> {
+        it(rest).ended_e()?;
+        let sym = self.next_gensym;
+        self.next_gensym += 1;
+        Ok(Object::make_gensym(sym, None))
+    }
+
+    fn eval_null(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+        let [a] = it(rest).collect_exact_eval(self, env)?;
+        Ok(Object::bool(matches!(a.value, Value::EmptyList)))
+    }
+
+    fn eval_type(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+        let [expected, obj] = it(rest).collect_exact_eval(self, env)?;
+        match expected.symi_e()? {
+            sym!("sinteger") => Ok(Object::bool(matches!(obj.value, Value::SInteger(_)))),
+            sym!("uinteger") => Ok(Object::bool(matches!(obj.value, Value::UInteger(_)))),
+            sym!("symbol") => Ok(Object::bool(matches!(obj.value, Value::Symbol(_)))),
+            sym!("float") => Ok(Object::bool(matches!(obj.value, Value::Float(_)))),
+            sym!("string") => Ok(Object::bool(matches!(obj.value, Value::String(_)))),
+            sym!("pair") => Ok(Object::bool(matches!(obj.value, Value::Pair(_)))),
+            sym!("closure") => Ok(Object::bool(matches!(obj.value, Value::Closure(_)))),
+            sym!("builtin") => Ok(Object::bool(matches!(obj.value, Value::Builtin(_)))),
+            sym!("env") => Ok(Object::bool(matches!(obj.value, Value::Env(_)))),
+            sym!("empty-list") => Ok(Object::bool(matches!(obj.value, Value::EmptyList))),
+            _ => Err(expected.err("expected a type")),
+        }
+    }
+
+    fn eval_type_of(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+        let [obj] = it(rest).collect_exact_eval(self, env)?;
+        match obj.value {
+            Value::SInteger(_) => Ok(Object::symbol(self.st.intern("sinteger"))),
+            Value::UInteger(_) => Ok(Object::symbol(self.st.intern("uinteger"))),
+            Value::Symbol(_) => Ok(Object::symbol(self.st.intern("symbol"))),
+            Value::Float(_) => Ok(Object::symbol(self.st.intern("float"))),
+            Value::String(_) => Ok(Object::symbol(self.st.intern("string"))),
+            Value::Pair(_) => Ok(Object::symbol(self.st.intern("pair"))),
+            Value::Closure(_) => Ok(Object::symbol(self.st.intern("closure"))),
+            Value::Builtin(_) => Ok(Object::symbol(self.st.intern("builtin"))),
+            Value::Env(_) => Ok(Object::symbol(self.st.intern("env"))),
+            Value::EmptyList => Ok(Object::symbol(self.st.intern("empty-list"))),
+        }
+    }
+
+    fn eval_lambda(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+        let mut p = it(rest);
+        let params = self.parse_parameters(p.next_e(&self.heap)?)?;
+
+        Ok(Object::closure(self.heap.closures.alloc(Closure {
+            func: true,
+            params,
+            body: p.p,
+            env,
+        })))
+    }
+
     // exit
     // read-data-file
     // read-file
     // load-file
     // try-load-file
 
-    // print
     // inspect
-    // gensym
-    // eval
     // error
-    // cons
-    // car
-    // cdr
-    // set-car!
-    // set-cdr!
-    // eq?
-    // null?
-    // type?
-    // =
-    // <
-    // >
-    // <=
-    // >=
     // ash
     // fmt
     // string-ref
@@ -588,5 +947,248 @@ mod tests {
         assert_eq!(e(&mut g, "(/ 9. 2)"), "4.5");
         assert_eq!(e(&mut g, "(/ 3 2.)"), "1");
         assert_eq!(e(&mut g, "(/ 4. 2. 4.)"), "0.5");
+    }
+
+    #[test]
+    fn num_eq() {
+        let mut g = g();
+        assert_eq!(e(&mut g, "(= 16 2)"), "#f");
+        assert_eq!(e(&mut g, "(= 2 2)"), "#t");
+        assert_eq!(e(&mut g, "(= 16.3 2.4)"), "#f");
+        assert_eq!(e(&mut g, "(= 2.2 2.2)"), "#t");
+        assert_eq!(e(&mut g, "(= 2.0 2)"), "#t");
+        assert_eq!(e(&mut g, "(= 2 2.2)"), "#t");
+        assert_eq!(e(&mut g, "(= 2.2 2)"), "#f");
+        assert_eq!(e(&mut g, "(= 2 3.2)"), "#f");
+    }
+
+    #[test]
+    fn lt() {
+        let mut g = g();
+        assert_eq!(e(&mut g, "(< 16 2)"), "#f");
+        assert_eq!(e(&mut g, "(< 2 2)"), "#f");
+        assert_eq!(e(&mut g, "(< 1 2)"), "#t");
+        assert_eq!(e(&mut g, "(< 16.8 16.2)"), "#f");
+        assert_eq!(e(&mut g, "(< 2.2 2.2)"), "#f");
+        assert_eq!(e(&mut g, "(< 1.9 2.1)"), "#t");
+        assert_eq!(e(&mut g, "(< 1.1 2)"), "#t");
+        assert_eq!(e(&mut g, "(< 1 2.1)"), "#t");
+        assert_eq!(e(&mut g, "(< 2.2 2)"), "#f");
+        assert_eq!(e(&mut g, "(< 2 2.2)"), "#f");
+    }
+
+    #[test]
+    fn le() {
+        let mut g = g();
+        assert_eq!(e(&mut g, "(<= 16 2)"), "#f");
+        assert_eq!(e(&mut g, "(<= 2 2)"), "#t");
+        assert_eq!(e(&mut g, "(<= 1 2)"), "#t");
+        assert_eq!(e(&mut g, "(<= 16.8 16.2)"), "#f");
+        assert_eq!(e(&mut g, "(<= 2.2 2.2)"), "#t");
+        assert_eq!(e(&mut g, "(<= 1.9 2.1)"), "#t");
+        assert_eq!(e(&mut g, "(<= 1.1 2)"), "#t");
+        assert_eq!(e(&mut g, "(<= 1 2.1)"), "#t");
+        assert_eq!(e(&mut g, "(<= 2.2 2)"), "#f");
+        assert_eq!(e(&mut g, "(<= 2 2.2)"), "#t");
+    }
+
+    #[test]
+    fn gt() {
+        let mut g = g();
+        assert_eq!(e(&mut g, "(> 16 2)"), "#t");
+        assert_eq!(e(&mut g, "(> 2 2)"), "#f");
+        assert_eq!(e(&mut g, "(> 1 2)"), "#f");
+        assert_eq!(e(&mut g, "(> 16.8 16.2)"), "#t");
+        assert_eq!(e(&mut g, "(> 2.2 2.2)"), "#f");
+        assert_eq!(e(&mut g, "(> 1.9 2.1)"), "#f");
+        assert_eq!(e(&mut g, "(> 1.1 2)"), "#f");
+        assert_eq!(e(&mut g, "(> 1 2.1)"), "#f");
+        assert_eq!(e(&mut g, "(> 2.2 2)"), "#t");
+        assert_eq!(e(&mut g, "(> 2 2.2)"), "#f");
+    }
+
+    #[test]
+    fn ge() {
+        let mut g = g();
+        assert_eq!(e(&mut g, "(>= 16 2)"), "#t");
+        assert_eq!(e(&mut g, "(>= 2 2)"), "#t");
+        assert_eq!(e(&mut g, "(>= 1 2)"), "#f");
+        assert_eq!(e(&mut g, "(>= 16.8 16.2)"), "#t");
+        assert_eq!(e(&mut g, "(>= 2.2 2.2)"), "#t");
+        assert_eq!(e(&mut g, "(>= 1.9 2.1)"), "#f");
+        assert_eq!(e(&mut g, "(>= 1.1 2)"), "#f");
+        assert_eq!(e(&mut g, "(>= 1 2.1)"), "#f");
+        assert_eq!(e(&mut g, "(>= 2.2 2)"), "#t");
+        assert_eq!(e(&mut g, "(>= 2 2.2)"), "#t");
+    }
+
+    #[test]
+    fn eval() {
+        let mut g = g();
+        assert_eq!(e(&mut g, "(eval '(+ 1 2))"), "3");
+    }
+
+    #[test]
+    fn car_cdr() {
+        let mut g = g();
+        assert_eq!(e(&mut g, "(car '(1 2))"), "1");
+        assert_eq!(e(&mut g, "(cdr '(1 2))"), "(2)");
+    }
+
+    #[test]
+    fn cons_set_car_cdr() {
+        let mut g = g();
+        e(&mut g, "(define x (cons 1 2))");
+        assert_eq!(e(&mut g, "(set-car! x (+ 1 3))"), "(4 . 2)");
+        assert_eq!(e(&mut g, "x"), "(4 . 2)");
+        assert_eq!(e(&mut g, "(set-cdr! x (+ 2 3))"), "(4 . 5)");
+        assert_eq!(e(&mut g, "x"), "(4 . 5)");
+    }
+
+    #[test]
+    fn gensym() {
+        let mut g = g();
+        assert_eq!(e(&mut g, "(gensym)"), "<GENSYM-0>");
+        assert_eq!(e(&mut g, "(gensym)"), "<GENSYM-1>");
+        assert_eq!(e(&mut g, "(eq? (gensym) (gensym))"), "#f");
+        assert_eq!(e(&mut g, "(equal? (gensym) (gensym))"), "#f");
+        e(&mut g, "(define x (gensym))");
+        assert_eq!(e(&mut g, "(eq? x x)"), "#t");
+        assert_eq!(e(&mut g, "(equal? x x)"), "#t");
+    }
+
+    #[test]
+    fn null() {
+        let mut g = g();
+        assert_eq!(e(&mut g, "(null? '(1 2))"), "#f");
+        assert_eq!(e(&mut g, "(null? '())"), "#t");
+    }
+
+    #[test]
+    fn type_predicate() {
+        let mut g = g();
+        assert_eq!(e(&mut g, "(type? 'empty-list '())"), "#t");
+        assert_eq!(e(&mut g, "(type? 'empty-list 1)"), "#f");
+
+        assert_eq!(e(&mut g, "(type? 'sinteger 2)"), "#t");
+        assert_eq!(e(&mut g, "(type? 'sinteger '())"), "#f");
+
+        assert_eq!(e(&mut g, "(type? 'uinteger #x02)"), "#t");
+        assert_eq!(e(&mut g, "(type? 'uinteger '())"), "#f");
+
+        assert_eq!(e(&mut g, "(type? 'float 2.)"), "#t");
+        assert_eq!(e(&mut g, "(type? 'float '())"), "#f");
+
+        assert_eq!(e(&mut g, "(type? 'symbol 'a)"), "#t");
+        assert_eq!(e(&mut g, "(type? 'symbol '())"), "#f");
+
+        assert_eq!(e(&mut g, "(type? 'string \"test\")"), "#t");
+        assert_eq!(e(&mut g, "(type? 'string '())"), "#f");
+
+        assert_eq!(e(&mut g, "(type? 'pair '(1 . 2))"), "#t");
+        assert_eq!(e(&mut g, "(type? 'pair '())"), "#f");
+
+        // assert_eq!(e(&mut g, "(type? 'array '#(1 2))"), "#t");
+        // assert_eq!(e(&mut g, "(type? 'array '())"), "#f");
+
+        // assert_eq!(e(&mut g, "(type? 'lambda (lambda () 1))"), "#t");
+        // assert_eq!(e(&mut g, "(type? 'lambda '())"), "#f");
+
+        // assert_eq!(e(&mut g, "(type? 'macro (macro () 1))"), "#t");
+        // assert_eq!(e(&mut g, "(type? 'macro '())"), "#f");
+
+        assert_eq!(e(&mut g, "(type? 'env *global-env*)"), "#t");
+        assert_eq!(e(&mut g, "(type? 'env '())"), "#f");
+    }
+
+    #[test]
+    fn self_eval() {
+        let mut g = g();
+        assert_eq!(e(&mut g, "10"), "10");
+    }
+
+    #[test]
+    fn lambda_keyword_args() {
+        let mut g = g();
+        e(&mut g, "(define test (lambda (a b &key c &key d) c))");
+        assert_eq!(e(&mut g, "(test 1 2 :c 3 :d 4)"), "3");
+        assert_eq!(e(&mut g, "(test 1 2 :d 3 :c 4)"), "4");
+
+        e(&mut g, "(define test (lambda (a b &key c &key d) (+ b d)))");
+        assert_eq!(e(&mut g, "(test 1 2 :c 3 :d 4)"), "6");
+        assert_eq!(e(&mut g, "(test 1 2 :d 3 :c 4)"), "5");
+        assert_eq!(e(&mut g, "(test 1 :d 3 2 :c 4)"), "5");
+        assert_eq!(e(&mut g, "(test :d 3 1 2 :c 4)"), "5");
+    }
+
+    #[test]
+    fn lambda_keyword_defaults() {
+        let mut g = g();
+        e(&mut g, "(define test (lambda (a b &key (c 3) &key d) c))");
+        assert_eq!(e(&mut g, "(test 1 2 :c 7 :d 4)"), "7");
+        assert_eq!(e(&mut g, "(test 1 2 :d 4)"), "3");
+    }
+
+    #[test]
+    fn set() {
+        let mut g = g();
+        assert_eq!(
+            e(
+                &mut g,
+                r#"
+                (define *test-value*
+                  (begin
+                    (define x 10)
+                    #|
+                    asdfasdfasdfa
+                    |#
+                    (define y 20)
+                    (set! x y)
+                    x
+                    ; y
+                    ))
+                "#
+            ),
+            "20"
+        );
+    }
+
+    #[test]
+    fn lambda1() {
+        let mut g = g();
+        assert_eq!(
+            e(
+                &mut g,
+                r#"
+                (define x 10)
+
+                (define f (lambda (x) ((lambda () x))))
+
+                (define *test-actual* (f 20))
+                "#
+            ),
+            "20"
+        );
+    }
+
+    #[test]
+    fn lambda2() {
+        let mut g = g();
+        assert_eq!(
+            e(
+                &mut g,
+                r#"
+                (define make-returner (lambda (thing-to-return)
+                                        (lambda () thing-to-return)))
+
+                (define my-func (make-returner "beans"))
+                (define fake-func (make-returner "cheese"))
+                (fake-func)
+                (define *test-actual* (fake-func))
+                (set! *test-actual* (my-func))
+                "#
+            ),
+            "\"beans\""
+        );
     }
 }

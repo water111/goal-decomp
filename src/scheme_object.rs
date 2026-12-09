@@ -194,21 +194,24 @@ pub struct Environment {
     pub bindings: BTreeMap<Symbol, Object>,
 }
 
-struct KeywordParam {
-    name: Symbol,
-    default_value: Option<Object>,
+pub struct KeywordParam {
+    pub name: Symbol,
+    pub default_value: Option<Object>,
 }
 
-struct Parameters {
-    plain: Vec<Symbol>,
-    key: Vec<KeywordParam>,
+#[derive(Default)]
+pub struct Parameters {
+    pub plain: Vec<Symbol>,
+    pub key: Vec<KeywordParam>,
+    pub rest: Option<Symbol>,
 }
 
 /// Arena-allocated and GC'd closure.
-struct Closure {
-    params: Parameters,
-    body: Object,
-    env: EnvId,
+pub struct Closure {
+    pub func: bool,
+    pub params: Parameters,
+    pub body: Object,
+    pub env: EnvId,
 }
 
 /// trait for types that index into an arena.
@@ -238,7 +241,7 @@ pub struct Heap {
     pub pairs: Arena<PairId, Pair>,
     pub strings: Arena<StringId, String>,
     pub envs: Arena<EnvId, Environment>,
-    closures: Arena<ClosureId, Closure>,
+    pub closures: Arena<ClosureId, Closure>,
     next_gc: usize,
 }
 
@@ -509,6 +512,13 @@ impl Object {
         }
     }
 
+    pub fn make_gensym(value: u64, span: Option<SpanRef>) -> Self {
+        Self {
+            value: Value::Symbol(Symbol::Gensym(value)),
+            span,
+        }
+    }
+
     pub fn make_pair(value: PairId, span: Option<SpanRef>) -> Self {
         Self {
             value: Value::Pair(value),
@@ -519,6 +529,13 @@ impl Object {
     pub fn symbol(value: SymId) -> Self {
         Self {
             value: Value::Symbol(Symbol::Interned(value)),
+            span: None,
+        }
+    }
+
+    pub fn env(value: EnvId) -> Self {
+        Self {
+            value: Value::Env(value),
             span: None,
         }
     }
@@ -559,6 +576,16 @@ impl Object {
         }
     }
 
+    pub fn symi_e(&self) -> Result<SymId, Error> {
+        match self.value {
+            Value::Symbol(Symbol::Interned(s)) => Ok(s),
+            _ => Err(Error {
+                err: "expected symbol (excluding gensyms)".to_string(),
+                loc: self.span,
+            }),
+        }
+    }
+
     pub fn str_e(&self) -> Result<StringId, Error> {
         match self.value {
             Value::String(s) => Ok(s),
@@ -571,5 +598,27 @@ impl Object {
 
     pub fn to_string(&self, heap: &Heap, st: &SymbolTable) -> String {
         self.value.to_string(heap, st)
+    }
+
+    pub fn closure(closure: ClosureId) -> Self {
+        Self {
+            value: Value::Closure(closure),
+            span: None,
+        }
+    }
+
+    pub fn err(&self, err: impl Into<String>) -> Error {
+        Error {
+            err: err.into(),
+            loc: self.span,
+        }
+    }
+}
+
+impl Parameters {
+    pub fn contains_name(&self, name: Symbol) -> bool {
+        self.plain.contains(&name)
+            || self.key.iter().any(|k| k.name == name)
+            || self.rest.map_or(false, |r| r == name)
     }
 }
