@@ -1,4 +1,4 @@
-use crate::intern::{SymbolTable, sym};
+use crate::intern::{SymId, SymbolTable, sym};
 use crate::read::{FileId, FilePath, Reader, SpanRef};
 use crate::scheme_object::{
     Closure, ClosureId, EnvId, Environment, Error, Heap, KeywordParam, Object, PairId, Parameters,
@@ -30,8 +30,8 @@ impl ListIterator {
             Value::EmptyList => None,
             Value::Pair(p) => {
                 let p = heap.pairs.get(*p);
-                self.p = p.cdr.clone();
-                Some(Ok(p.car.clone()))
+                self.p = p.cdr;
+                Some(Ok(p.car))
             }
             _ => Some(Err(self.p.err("Unexpected improper list"))),
         }
@@ -120,6 +120,15 @@ impl ListBuilder {
         }
         self.tail = Some(pair);
     }
+
+    pub fn end_with_splice(self, heap: &mut Heap, obj: Object) -> Object {
+        if let Some(tail) = self.tail {
+            heap.pairs.get_mut(tail).cdr = obj;
+            self.head
+        } else {
+            obj
+        }
+    }
 }
 
 fn fold_numbers<T>(
@@ -150,18 +159,26 @@ fn recip_number(x: &Object) -> Result<Object, Error> {
     }
 }
 
+const STANDARD_LIB: &str = include_str!("scommon.gs");
+
 impl Goos {
-    pub fn new(root_path: PathBuf) -> Self {
+    pub fn new(root_path: PathBuf) -> Result<Self, String> {
         let mut reader = Reader::new(root_path);
         let repl_file = reader.intern_file(&FilePath::Virtual("repl".to_owned()));
         let mut heap = Heap::new();
-        let root_env = heap.envs.alloc_root(Environment::new(None));
+        let mut root_env = Environment::new(None);
+        for s in [sym!("#f"), sym!("#t")] {
+            root_env
+                .bindings
+                .insert(Symbol::Interned(s), Object::symbol(s));
+        }
+        let root_env = heap.envs.alloc_root(root_env);
         let mut st = SymbolTable::new();
         heap.envs
             .get_mut(root_env)
             .bindings
             .insert(Symbol::Interned(st.intern("*global-env*")), Object::env(root_env));
-        Self {
+        let mut goos = Self {
             want_exit: false,
             reader,
             heap,
@@ -169,7 +186,16 @@ impl Goos {
             repl_file,
             root_env,
             next_gensym: 0,
-        }
+        };
+
+        let path = FilePath::Relative(PathBuf::from("scommon.gs"));
+        let id = goos.reader.intern_file(&path);
+        let code = goos
+            .reader
+            .update_file_contents(id, STANDARD_LIB.to_owned(), &mut goos.heap, &mut goos.st)?;
+        goos.eval_body(code.code, goos.root_env)
+            .map_err(|e| format!("{}\n{}", e.err, goos.reader.format_err_span(&e.loc)))?;
+        Ok(goos)
     }
 
     pub fn read_eval_print(&mut self, input: String) -> Result<String, String> {
@@ -181,7 +207,7 @@ impl Goos {
         )?;
 
         let eval_result = self
-            .eval_body(Object::empty_list(), read_result.code, self.root_env)
+            .eval_body(read_result.code, self.root_env)
             .map_err(|e| format!("{}\n{}", e.err, self.reader.format_err_span(&e.loc)))?;
 
         let mut ret = String::new();
@@ -196,19 +222,19 @@ impl Goos {
             match sid {
                 sym!("define") => return self.eval_define(p.car, p.cdr, env),
                 sym!("set!") => return self.eval_set(p.car, p.cdr, env),
-                sym!("let") => (),
-                sym!("let*") => (),
+                sym!("let") => return self.eval_let(p.car, p.cdr, env),
+                sym!("let*") => return self.eval_letstar(p.car, p.cdr, env),
                 sym!("lambda") => return self.eval_lambda(p.car, p.cdr, env),
-                sym!("macro") => (),
-                sym!("cond") => (),
-                sym!("or") => (),
-                sym!("and") => (),
-                sym!("while") => (),
+                sym!("macro") => return self.eval_macro(p.car, p.cdr, env),
+                sym!("cond") => return self.eval_cond(p.car, p.cdr, env),
+                sym!("or") => return self.eval_or(p.car, p.cdr, env),
+                sym!("and") => return self.eval_and(p.car, p.cdr, env),
+                sym!("while") => return self.eval_while(p.car, p.cdr, env),
                 sym!("quote") => return self.eval_quote(p.car, p.cdr, env),
-                sym!("quasiquote") => (),
+                sym!("quasiquote") => return self.eval_quasiquote(p.car, p.cdr, env),
 
                 // Non-special
-                sym!("begin") => return self.eval_body(p.car, p.cdr, env),
+                sym!("begin") => return self.eval_body(p.cdr, env),
                 sym!("read") => return self.eval_read(p.car, p.cdr, env),
                 sym!("print") => return self.eval_print(p.car, p.cdr, env),
                 sym!("exit") => return self.eval_exit(p.car, p.cdr, env),
@@ -240,15 +266,24 @@ impl Goos {
         // application!
         let head = self.eval(&car, env)?;
         if let Value::Closure(closure) = head.value {
-            let func_env = self.bind_arguments(closure, rest, env)?;
-            let func_env = self.heap.envs.alloc(func_env);
-            let body = self.heap.closures.get(closure).body;
-            return self.eval_body(head, body, func_env);
+            return self.invoke(closure, rest, env);
         }
 
         // todo: builtin application.
 
         todo!();
+    }
+
+    pub fn invoke(
+        &mut self,
+        closure: ClosureId,
+        rest: Object,
+        env: EnvId,
+    ) -> Result<Object, Error> {
+        let func_env = self.bind_arguments(closure, rest, env)?;
+        let func_env = self.heap.envs.alloc(func_env);
+        let body = self.heap.closures.get(closure).body;
+        self.eval_body(body, func_env)
     }
 
     fn get_keyword_key(
@@ -370,14 +405,10 @@ impl Goos {
         loop {
             let e = self.heap.envs.get(env);
             if let Some(v) = e.bindings.get(sym) {
-                return Some(v.clone());
+                return Some(*v);
             }
 
-            if let Some(p) = e.parent {
-                env = p;
-            } else {
-                return None;
-            }
+            env = e.parent?;
         }
     }
 
@@ -444,7 +475,7 @@ impl Goos {
         } else {
             Err(Error {
                 err: format!("{} not bound", sym.to_string(&self.st)),
-                loc: loc.clone(),
+                loc: *loc,
             })
         }
     }
@@ -458,7 +489,7 @@ impl Goos {
             | Value::String(_)
             | Value::Closure(_)
             | Value::Builtin(_)
-            | Value::Env(_) => Ok(obj.clone()),
+            | Value::Env(_) => Ok(*obj),
             Value::Pair(p) => self.eval_pair(p, env),
             Value::Symbol(sym) => self.eval_symbol(&sym, env, &obj.span),
         }
@@ -476,7 +507,7 @@ impl Goos {
         Ok(ret)
     }
 
-    fn eval_body(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+    fn eval_body(&mut self, rest: Object, env: EnvId) -> Result<Object, Error> {
         let mut p = ListIterator::new(rest);
         let mut ret = Object::empty_list();
         while let Some(it) = p.next_eval(self, env) {
@@ -767,16 +798,173 @@ impl Goos {
         }
     }
 
-    fn eval_lambda(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+    fn eval_lambda_macro(
+        &mut self,
+        rest: Object,
+        env: EnvId,
+        lambda: bool,
+    ) -> Result<Object, Error> {
         let mut p = it(rest);
         let params = self.parse_parameters(p.next_e(&self.heap)?)?;
 
         Ok(Object::closure(self.heap.closures.alloc(Closure {
-            func: true,
+            func: lambda,
             params,
             body: p.p,
             env,
         })))
+    }
+
+    fn eval_lambda(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+        self.eval_lambda_macro(rest, env, true)
+    }
+
+    fn eval_macro(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+        self.eval_lambda_macro(rest, env, false)
+    }
+
+    fn is_symbol(&self, x: &Object, sym: SymId) -> bool {
+        if let Value::Symbol(Symbol::Interned(s)) = x.value {
+            s == sym
+        } else {
+            false
+        }
+    }
+
+    fn unwrap_reader_macro(&self, pair: PairId, name: SymId) -> Option<Object> {
+        let p = self.heap.pairs.get(pair);
+        if !self.is_symbol(&p.car, name) {
+            return None;
+        }
+
+        if let Value::Pair(next) = p.cdr.value {
+            let p = self.heap.pairs.get(next);
+            if matches!(p.cdr.value, Value::EmptyList) {
+                return Some(p.car);
+            }
+        }
+        None
+    }
+
+    fn quasiquote(&mut self, form: Object, env: EnvId) -> Result<Object, Error> {
+        let mut p = it(form);
+        let mut list = ListBuilder::new();
+
+        // TODO: it may be a good idea to copy spans...
+        while let Some(next) = p.next(&self.heap) {
+            let next = next?;
+            if let Value::Pair(pair) = next.value {
+                if let Some(unquote) = self.unwrap_reader_macro(pair, sym!("unquote")) {
+                    let next_val = self.eval(&unquote, env)?;
+                    list.push(&mut self.heap, next_val);
+                } else if let Some(unquote) =
+                    self.unwrap_reader_macro(pair, sym!("unquote-splicing"))
+                {
+                    let next_val = self.eval(&unquote, env)?;
+                    if p.ended() {
+                        return Ok(list.end_with_splice(&mut self.heap, next_val));
+                    } else {
+                        let mut s = it(next_val);
+                        while let Some(next) = s.next(&self.heap) {
+                            let next = next?;
+                            list.push(&mut self.heap, next);
+                        }
+                    }
+                } else {
+                    let next_val = self.quasiquote(next, env)?;
+                    list.push(&mut self.heap, next_val);
+                }
+            } else {
+                list.push(&mut self.heap, next);
+            }
+        }
+
+        Ok(list.head)
+    }
+
+    fn eval_quasiquote(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+        let [arg] = it(rest).collect_exact(&self.heap)?;
+        self.quasiquote(arg, env)
+    }
+
+    fn eval_cond(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+        let mut p = it(rest);
+
+        while let Some(next) = p.next(&self.heap) {
+            let next = next?;
+
+            let mut entry = it(next);
+            let condition = entry.next_e(&self.heap)?;
+            if self.is_symbol(&condition, sym!("else")) {
+                return self.eval_body(entry.p, env);
+            } else {
+                let condition_result = self.eval(&condition, env)?;
+                if condition_result.truthy() {
+                    if entry.ended() {
+                        return Ok(condition_result);
+                    } else {
+                        return self.eval_body(entry.p, env);
+                    }
+                }
+            }
+        }
+        Ok(Object::symbol(sym!("#f")))
+    }
+
+    fn eval_short_circuit(&mut self, rest: Object, env: EnvId, and: bool) -> Result<Object, Error> {
+        let mut p = it(rest);
+        while let Some(next) = p.next(&self.heap) {
+            let next = self.eval(&next?, env)?;
+            if next.truthy() != and || p.ended() {
+                return Ok(next);
+            }
+        }
+        Ok(Object::symbol(if and { sym!("#t") } else { sym!("#f") }))
+    }
+
+    fn eval_or(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+        self.eval_short_circuit(rest, env, false)
+    }
+
+    fn eval_and(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+        self.eval_short_circuit(rest, env, true)
+    }
+
+    fn eval_let_letstar(&mut self, rest: Object, env: EnvId, star: bool) -> Result<Object, Error> {
+        let new_env = self.heap.envs.alloc(Environment::new(Some(env)));
+        let mut p = it(rest);
+        let bindings = p.next_e(&self.heap)?;
+        let body = p.p;
+
+        let mut bindings_p = it(bindings);
+        while let Some(binding) = bindings_p.next(&self.heap) {
+            let [name, value] = it(binding?).collect_exact(&self.heap)?;
+            let name = name.sym_e()?;
+            let value = self.eval(&value, if star { new_env } else { env })?;
+            self.heap.envs.get_mut(new_env).bindings.insert(name, value);
+        }
+
+        self.eval_body(body, new_env)
+    }
+
+    fn eval_let(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+        self.eval_let_letstar(rest, env, false)
+    }
+
+    fn eval_letstar(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+        self.eval_let_letstar(rest, env, true)
+    }
+
+    fn eval_while(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+        let mut result = Object::symbol(sym!("#f"));
+        let mut p = it(rest);
+        let condition = p.next_e(&self.heap)?;
+        let body = p.p;
+
+        while self.eval(&condition, env)?.truthy() {
+            result = self.eval_body(body, env)?;
+        }
+        Ok(result)
     }
 
     // exit
@@ -830,7 +1018,7 @@ mod tests {
     }
 
     fn g() -> Goos {
-        Goos::new(PathBuf::new())
+        Goos::new(PathBuf::new()).unwrap()
     }
 
     #[test]
@@ -1190,5 +1378,160 @@ mod tests {
             ),
             "\"beans\""
         );
+    }
+
+    #[test]
+    fn cond() {
+        let mut g = g();
+        assert_eq!(
+            e(
+                &mut g,
+                r#"
+(define s1 (cond
+         (#f a)
+         ((+ 2 3) (+ 3 4))
+         (#t 3333)
+         (#t this-cannot-be-evaluated)
+         )
+  )
+
+
+(define s2 (cond (2)))
+
+(define s3 (cond (#f a)
+                 (#t (define s4 10)
+                     (+ 1 1)
+             )
+         )
+  )
+
+(define *test-actual* (+ s1 s2 s3 s4))
+"#
+            ),
+            "21"
+        );
+
+        assert_eq!(
+            e(
+                &mut g,
+                r#"
+(define count-change
+    (lambda (amount)
+      (cc amount 5)
+      )
+  )
+
+(define cc
+    (lambda (amount kinds-of-coins)
+      (cond
+        ;; base case
+        ((= amount 0) 1)
+        ;; impossible
+        ((or (< amount 0) (= kinds-of-coins 0)) 0)
+        ;; otherwise
+        (#t (+ (cc amount (- kinds-of-coins 1))
+               (cc (- amount (first-denom kinds-of-coins)) kinds-of-coins)
+               )
+            )
+        )
+      )
+  )
+
+
+(define first-denom
+    (lambda (kinds-of-coins)
+      (cond
+        ((= kinds-of-coins 1) 1)
+        ((= kinds-of-coins 2) 5)
+        ((= kinds-of-coins 3) 10)
+        ((= kinds-of-coins 4) 25)
+        ((= kinds-of-coins 5) 50)
+        )
+      )
+  )
+
+(define *test-actual* (count-change 100))
+"#
+            ),
+            "292"
+        );
+    }
+
+    #[test]
+    fn lambda_with_rest() {
+        let mut g = g();
+        assert_eq!(
+            e(
+                &mut g,
+                r#"
+(define func (lambda (x &rest y) y))
+(define x (func -123 2 3 1))
+
+(define *test-actual* (+ (car x) (car (cdr x)) (car (cdr (cdr x)))))
+"#
+            ),
+            "6"
+        );
+    }
+
+    #[test]
+    fn lambda_arguments() {
+        let mut g = g();
+        e(&mut g, "(define f (lambda (a b c) b))");
+        assert_eq!(e(&mut g, "(f 1 2 3)"), "2");
+    }
+
+    #[test]
+    fn lambda_redefinition() {
+        let mut g = g();
+        e(&mut g, "(define f (lambda () 1))");
+        e(&mut g, "(define g (lambda () (f)))");
+        assert_eq!(e(&mut g, "(g)"), "1");
+        e(&mut g, "(set! f (lambda () 2))");
+        assert_eq!(e(&mut g, "(g)"), "2");
+    }
+
+    #[test]
+    fn lambda_scope() {
+        let mut g = g();
+        e(&mut g, "(define x 10)");
+        e(&mut g, "(define f (lambda (x) x))");
+        assert_eq!(e(&mut g, "(f 20)"), "20");
+        assert_eq!(e(&mut g, "x"), "10");
+        assert_eq!(e(&mut g, "((lambda (x) x) 30)"), "30");
+
+        e(&mut g, "(define f2 (lambda (x y) (set! y x) y))");
+        assert_eq!(e(&mut g, "(f2 11 12)"), "11");
+
+        e(&mut g, "(define f3 (lambda (x) (set! x (+ 1 x)) x))");
+        assert_eq!(e(&mut g, "(f3 14)"), "15");
+        assert_eq!(e(&mut g, "x"), "10");
+
+        e(&mut g, "(define x ((lambda (x) (set! x (+ x 1)) x) 16))");
+        assert_eq!(e(&mut g, "x"), "17");
+
+        e(&mut g, "(define add1 (lambda (x) (+ x 1)))");
+        e(&mut g, "(define add3 (lambda (x) (+ 2 (add1 x))))");
+        assert_eq!(e(&mut g, "(add3 (+ 1 2))"), "6");
+    }
+
+    #[test]
+    fn let_basic() {
+        let mut g = g();
+        assert_eq!(e(&mut g, "(let ((x (+ 1 2)) (y (+ 3 4))) (+ x y))"), "10");
+
+        e(&mut g, "(define var 2)");
+        assert_eq!(e(&mut g, "(let ((f (lambda () var))) (set! var 1000) (f))"), "1000");
+    }
+
+    #[test]
+    fn let_sequential() {
+        let mut g = g();
+        assert_eq!(e(&mut g, "(let* ((x (+ 1 2)) (y (+ x 5))) (+ x y))"), "11");
+
+        e(&mut g, "(define x 0)");
+        assert_eq!(e(&mut g, "(let ((x (+ 1 2)) (y x)) y)"), "0");
+        assert_eq!(e(&mut g, "(let* ((x (+ 1 2)) (y x)) y)"), "3");
+        assert_eq!(e(&mut g, "x"), "0");
     }
 }

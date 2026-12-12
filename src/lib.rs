@@ -12,6 +12,8 @@ mod allegro_hash_table;
 mod regalloc;
 mod containers;
 mod ir;
-mod regalloc_debug;
+mod project;
+mod definition;
+// mod regalloc_debug;
 
 pub mod goos;

@@ -3,7 +3,7 @@ use std::{path::PathBuf, process::ExitCode};
 use std::io::{self, Write};
 
 fn run() -> Result<(), String> {
-    let mut goos = Goos::new(PathBuf::new());
+    let mut goos = Goos::new(PathBuf::new())?;
 
     while !goos.want_exit {
         let mut input = String::new();

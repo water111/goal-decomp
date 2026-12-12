@@ -88,6 +88,14 @@ pub struct Error {
 }
 
 impl Value {
+    pub fn truthy(&self) -> bool {
+        if let Value::Symbol(Symbol::Interned(s)) = self {
+            *s != sym!("#f")
+        } else {
+            true
+        }
+    }
+
     pub fn to_string(&self, heap: &Heap, st: &SymbolTable) -> String {
         let mut s = String::new();
         self.write(heap, st, &mut s).unwrap();
@@ -533,6 +541,10 @@ impl Object {
         }
     }
 
+    // pub fn false() -> Self {
+    //     Self::symbol(sym!("#f"))
+    // }
+
     pub fn env(value: EnvId) -> Self {
         Self {
             value: Value::Env(value),
@@ -612,6 +624,10 @@ impl Object {
             err: err.into(),
             loc: self.span,
         }
+    }
+
+    pub fn truthy(&self) -> bool {
+        self.value.truthy()
     }
 }
 
