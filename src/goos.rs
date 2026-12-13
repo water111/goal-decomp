@@ -242,10 +242,7 @@ impl Goos {
         params: &Parameters,
         env: &Environment,
     ) -> Result<Option<Symbol>, Error> {
-        let Value::Symbol(Symbol::Interned(s)) = form.value else {
-            return Ok(None);
-        };
-        let Some(keyword) = self.st.lookup(s).strip_prefix(':') else {
+        let Some(keyword) = form.keyword(&self.st) else {
             return Ok(None);
         };
 

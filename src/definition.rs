@@ -157,12 +157,18 @@ pub struct DefinitionContext<'a> {
 
 impl DefinitionContext<'_> {
     fn try_lookup(&mut self, key: DefKey, at: SpanRef) -> Option<&DefValue> {
+        // Even a miss can affect the generated code.
+        if !self.pending.definitions.contains_key(&key) {
+            self.pending.uses.push(Usage { key, loc: at });
+        }
+        self.find(key)
+    }
+
+    fn find(&self, key: DefKey) -> Option<&DefValue> {
         if let Some(def) = self.pending.definitions.get(&key) {
             return Some(&def.value);
         }
 
-        // Even a miss can affect the generated code.
-        self.pending.uses.push(Usage { key, loc: at });
         let def = self.defs.definitions.get(&key)?;
         if def.visible(self.visible) {
             def.value.as_ref()
@@ -308,6 +314,31 @@ impl DefinitionContext<'_> {
 
     pub fn declare_type(&mut self, name: SymId, parent: SymId, at: SpanRef) -> Result<(), Error> {
         self.define(name, DefValue::TypeParent(Some(parent)), at)
+    }
+
+    /// Find the nearest visible, complete definition, starting with the type itself.
+    pub fn try_lookup_type_or_parent(
+        &mut self,
+        mut name: SymId,
+        at: SpanRef,
+    ) -> Result<Option<&Type>, Error> {
+        let mut seen = Vec::new();
+        while self.try_lookup_type(name, at).is_none() {
+            let Some(Some(parent)) = self.try_lookup_type_parent(name, at) else {
+                return Ok(None);
+            };
+            seen.push(name);
+            if seen.contains(&parent) {
+                return Err(at.err("cyclic type declaration"));
+            }
+            name = parent;
+        }
+        // The loop already recorded this use.
+        // TODO: we can probably find a way to avoid the double-lookup.
+        match self.find(DefKey::Type(name)) {
+            Some(DefValue::Type(ty)) => Ok(Some(ty)),
+            _ => unreachable!(),
+        }
     }
 
     pub fn try_lookup_type(&mut self, name: SymId, at: SpanRef) -> Option<&Type> {

@@ -6,6 +6,13 @@ use crate::intern::SymId;
 use crate::intern::{fnv64, fnv64_continue};
 use std::collections::BTreeMap;
 
+pub const POINTER_SIZE: u8 = 4;
+pub const BASIC_ALIGNMENT: u8 = 8;
+pub const BASIC_TAG_OFFSET: u8 = 4;
+pub const PAIR_TAG_OFFSET: u8 = 2;
+pub const STRUCTURE_ALIGNMENT: u8 = 16;
+pub const INLINE_ARRAY_STRIDE_ALIGNMENT: u8 = STRUCTURE_ALIGNMENT;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct TypeSpecId(u32);
 
@@ -70,48 +77,63 @@ impl TypeSpecTable {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ValueType {
     pub size: u8,
+    pub integer: bool,
     pub sign_extend: bool,
     pub fpr: bool,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Array {
     Constant(u32),
     Dynamic,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Field {
     pub name: SymId,
     pub ty: TypeSpecId,
-    pub offset: usize,
+    pub offset: u32,
+    pub align_override: Option<u8>,
     pub inline: bool,
     pub array: Option<Array>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct StructureType {
-    // TODO: can these sizes be simplified
     pub size: u32,
     pub align: u8,
-    pub array_align: u8,
     pub array_stride: u32,
-
     pub tag_offset: u8,
     pub dynamic: bool,
-    pub field: Vec<Field>,
+    pub fields: Vec<Field>,
+    pub process_size: Option<u32>,
 }
 
-#[derive(PartialEq, Eq)]
-pub struct BitFieldType {}
+#[derive(Clone, PartialEq, Eq)]
+pub struct BitField {
+    pub name: SymId,
+    pub ty: TypeSpecId,
+    pub offset: u32,
+    pub size: u32,
+}
 
-#[derive(PartialEq, Eq)]
-pub struct EnumType {}
+#[derive(Clone, PartialEq, Eq)]
+pub struct BitFieldType {
+    pub base: ValueType,
+    pub fields: Vec<BitField>,
+}
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
+pub struct EnumType {
+    pub base: ValueType,
+    pub bit_list: bool,
+    pub entries: BTreeMap<SymId, u64>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub enum TypeKind {
     None,
     Value(ValueType),
@@ -120,16 +142,49 @@ pub enum TypeKind {
     Enum(EnumType),
 }
 
-#[derive(PartialEq, Eq)]
+impl TypeKind {
+    pub fn value_type(&self) -> Option<ValueType> {
+        match self {
+            Self::Value(v) => Some(*v),
+            Self::BitField(b) => Some(b.base),
+            Self::Enum(e) => Some(e.base),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct Method {
     pub name: SymId,
     pub ty: TypeSpecId,
+    pub private: bool,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Type {
     pub name: SymId,
     pub parent: Option<SymId>,
     pub kind: TypeKind,
     pub methods: Vec<Method>,
+    pub heap_base: u16,
+    pub runtime: bool,
+}
+
+impl Type {
+    /// Size recorded in the type flags, before padding.
+    pub fn flag_size(&self) -> u32 {
+        match &self.kind {
+            TypeKind::None => 0,
+            TypeKind::Structure(s) => s.size,
+            TypeKind::Value(v) => v.size.into(),
+            TypeKind::BitField(b) => b.base.size.into(),
+            TypeKind::Enum(e) => e.base.size.into(),
+        }
+    }
+
+    pub fn flags(&self) -> u64 {
+        u64::from(self.flag_size() as u16)
+            | (u64::from(self.heap_base) << 16)
+            | ((self.methods.len() as u64) << 32)
+    }
 }

@@ -613,6 +613,25 @@ impl Object {
         self.value.write(heap, st, out)
     }
 
+    pub fn keyword<'a>(&self, st: &'a SymbolTable) -> Option<&'a str> {
+        match self.value {
+            Value::Symbol(Symbol::Interned(name)) => st.lookup(name).strip_prefix(':'),
+            _ => None,
+        }
+    }
+
+    pub fn span_e(&self) -> Result<SpanRef, Error> {
+        self.span.ok_or_else(|| self.err("missing source location"))
+    }
+
+    pub fn bool_e(&self) -> Result<bool, Error> {
+        match self.symi_e()? {
+            sym!("#t") => Ok(true),
+            sym!("#f") => Ok(false),
+            _ => Err(self.err("expected #t or #f")),
+        }
+    }
+
     pub fn sym_e(&self) -> Result<Symbol, Error> {
         match self.value {
             Value::Symbol(s) => Ok(s),

@@ -15,6 +15,7 @@ mod ir;
 mod project;
 mod definition;
 mod frontend;
+mod deftype;
 mod type_system;
 pub mod compiler;
 // mod regalloc_debug;
