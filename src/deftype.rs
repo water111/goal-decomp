@@ -1,4 +1,5 @@
 //! Compile-time handling of type definitions.
+use crate::definition::DefKey;
 use crate::frontend::FileCompiler;
 use crate::intern::{SymId, sym};
 use crate::scheme_object::{Error, ListIterator, Object, Value, it};
@@ -23,6 +24,7 @@ struct TypeOptions {
     align_inline: bool,
     heap_base: Option<u32>,
     assertions: Vec<(SymId, Object)>,
+    documentation: Option<String>,
 }
 
 struct FieldLayout {
@@ -127,12 +129,11 @@ impl FileCompiler<'_> {
         let mut max = None;
         while let Some(key) = args.next(&self.goos.heap) {
             let key = key?;
-            let val = args.next_e(&self.goos.heap)?;
             match key.symi_e()? {
-                sym!(":type") => parent = val.symi_e()?,
-                sym!(":bit-list") => bit_list = val.bool_e()?,
-                sym!(":min") => min = Some(val),
-                sym!(":max") => max = Some(val),
+                sym!(":type") => parent = args.next_e(&self.goos.heap)?.symi_e()?,
+                sym!(":bit-list") => bit_list = args.next_e(&self.goos.heap)?.bool_e()?,
+                sym!(":min") => min = Some(args.next_e(&self.goos.heap)?),
+                sym!(":max") => max = Some(args.next_e(&self.goos.heap)?),
                 _ => return Err(key.err("unsupported defenum option")),
             }
         }
@@ -231,94 +232,32 @@ impl FileCompiler<'_> {
         let name = args.next_e(&self.goos.heap)?;
         let id = name.symi_e()?;
         let mut parents = it(args.next_e(&self.goos.heap)?);
-        let mut ty = if matches!(id, sym!("object") | sym!("none")) {
-            Type {
-                name: id,
-                parent: None,
-                kind: if id == sym!("none") {
-                    TypeKind::None
-                } else {
-                    TypeKind::Value(ValueType {
-                        size: POINTER_SIZE,
-                        integer: false,
-                        sign_extend: false,
-                        fpr: false,
-                    })
-                },
-                methods: Vec::new(),
-                heap_base: 0,
-                runtime: id != sym!("none"),
-            }
+        let fields = args.next(&self.goos.heap).transpose()?;
+        let mut ty = if let Some(root) = Type::new_root(id) {
+            root
         } else {
             let parent = parents.next_e(&self.goos.heap)?;
-            let pid = parent.symi_e()?;
-            let mut ty = self.defs.lookup_type(pid, parent.span_e()?)?.clone();
-            ty.name = id;
-            ty.parent = Some(pid);
-            ty.heap_base = 0;
-            ty.runtime = true;
-            ty
+            let parent = self.defs.lookup_type(parent.symi_e()?, parent.span_e()?)?;
+            Type::new_child(id, parent, fields.is_some())
+                .ok_or_else(|| name.err("invalid bit-field parent"))?
         };
         parents.ended_e()?;
         self.define_type_global(name)?;
-        let fields = args.next(&self.goos.heap).transpose()?;
+
+        if let Some(fields) = fields {
+            match &mut ty.kind {
+                TypeKind::Structure(s) => self.structure_fields(s, fields)?,
+                TypeKind::BitField(bits) => self.bit_fields(bits, fields)?,
+                TypeKind::Value(_) => it(fields).ended_e()?,
+                _ => return Err(fields.err("type cannot have fields")),
+            }
+        }
+
         let mut opts = TypeOptions {
             pad_inline_arrays: true,
             align_inline: true,
             ..Default::default()
         };
-        if matches!(id, sym!("structure") | sym!("pair")) {
-            ty.kind = TypeKind::Structure(StructureType::default());
-        }
-        if let Some(fields) = fields {
-            match &mut ty.kind {
-                TypeKind::Structure(s) => {
-                    if id == sym!("basic") {
-                        s.tag_offset = BASIC_TAG_OFFSET;
-                    }
-                    if id == sym!("pair") {
-                        s.tag_offset = PAIR_TAG_OFFSET;
-                    }
-                    self.structure_fields(s, fields)?;
-                }
-                TypeKind::Value(_) if id == sym!("object") => it(fields).ended_e()?,
-                kind => {
-                    let base = kind
-                        .value_type()
-                        .filter(|v| v.integer)
-                        .ok_or_else(|| name.err("invalid bit-field parent"))?;
-                    let mut bits = match kind {
-                        TypeKind::BitField(b) => b.clone(),
-                        _ => BitFieldType {
-                            base,
-                            fields: Vec::new(),
-                        },
-                    };
-                    self.bit_fields(&mut bits, fields)?;
-                    ty.kind = TypeKind::BitField(bits);
-                    ty.runtime = false;
-                }
-            }
-        } else if let TypeKind::Value(v) = &mut ty.kind {
-            v.size = match id {
-                sym!("int8") | sym!("uint8") => 1,
-                sym!("int16") | sym!("uint16") => 2,
-                sym!("int32") | sym!("uint32") | sym!("float") => 4,
-                sym!("number") | sym!("object64") | sym!("int64") | sym!("uint64") => 8,
-                sym!("int128") | sym!("uint128") => 16,
-                _ => v.size,
-            };
-            if id == sym!("integer") {
-                v.integer = true;
-                v.sign_extend = true;
-            }
-            if id == sym!("uinteger") {
-                v.sign_extend = false;
-            }
-            if id == sym!("float") {
-                v.fpr = true;
-            }
-        }
         self.parse_type_options(&mut ty, &mut opts, args)?;
         self.finish_layout(&mut ty, &opts, name)?;
         for (key, val) in opts.assertions {
@@ -330,8 +269,16 @@ impl FileCompiler<'_> {
             };
             self.check_assertion(val, actual, key)?;
         }
+        if ty.name == sym!("object") && ty.methods.len() != usize::from(OBJECT_METHOD_COUNT) {
+            return Err(name.err(format!("object must have {OBJECT_METHOD_COUNT} methods")));
+        }
         // TODO: emit runtime type creation, inspector and field accessors.
-        self.defs.define_type(ty, name.span_e()?)
+        let key = DefKey::Type(ty.name);
+        self.defs.define_type(ty, name.span_e()?)?;
+        if let Some(doc) = opts.documentation {
+            self.defs.document(key, doc);
+        }
+        Ok(())
     }
 
     fn finish_layout(
@@ -434,7 +381,8 @@ impl FileCompiler<'_> {
                         s.dynamic = rest.next_e(&self.goos.heap)?.bool_e()?;
                     }
                     sym!(":documentation") => {
-                        rest.next_e(&self.goos.heap)?.str_e()?;
+                        let doc = rest.next_e(&self.goos.heap)?.str_e()?;
+                        opts.documentation = Some(self.goos.heap.strings.get(doc).to_owned());
                     }
                     sym!(":inspector")
                     | sym!(":allow-array-access")

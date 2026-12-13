@@ -2241,10 +2241,7 @@ fn cop2_mov_ctrl(mips_name: &'static str, interlock: bool, from_vu: bool) -> Opc
             | mask(&SA_FIELD)
             | mask(&SPECIAL_OP_FIELD),
         encoding: encode(&OP_FIELD, Op::Cop2 as u32)
-            | encode(
-                &COP_OP_FIELD,
-                if from_vu { CopOp::Mfc } else { CopOp::Mtc } as u32,
-            )
+            | encode(&COP_OP_FIELD, if from_vu { CopOp::Mfc } else { CopOp::Mtc } as u32)
             | if interlock { 1 } else { 0 },
         operands: if from_vu {
             vec![dst_gpr(RT_FIELD), src_reg(RegKind::Vi, FS_FIELD)]
@@ -2262,10 +2259,7 @@ fn cop2_mov(mips_name: &'static str, interlock: bool, from_vu: bool) -> OpcodeIn
             | mask(&SA_FIELD)
             | mask(&SPECIAL_OP_FIELD),
         encoding: encode(&OP_FIELD, Op::Cop2 as u32)
-            | encode(
-                &COP_OP_FIELD,
-                if from_vu { CopOp::Qmf } else { CopOp::Qmt } as u32,
-            )
+            | encode(&COP_OP_FIELD, if from_vu { CopOp::Qmf } else { CopOp::Qmt } as u32)
             | if interlock { 1 } else { 0 },
         operands: if from_vu {
             vec![dst_gpr(RT_FIELD), src_vf(FS_FIELD)]
@@ -2568,10 +2562,7 @@ fn add_decode(decode: &mut DecodeNode, op: Opcode, info: &OpcodeInfo) {
     match decode {
         DecodeNode::Invalid => *decode = DecodeNode::Op(op),
         DecodeNode::Op(existing_op) => {
-            panic!(
-                "Error in encoding for {:?}, ambiguous with {:?}",
-                op, existing_op
-            );
+            panic!("Error in encoding for {:?}, ambiguous with {:?}", op, existing_op);
         }
         DecodeNode::Child { field, children } => {
             let tree_mask = mask(&field);
@@ -2662,7 +2653,43 @@ fn verify_encoding(op: &OpcodeInfo) {
     }
 }
 
+impl OperandInfo {
+    fn encode_operand(&self, operand: &Operand) -> Option<u32> {
+        use ImmediateKind as K;
+        use Operand::Immediate as Imm;
+        use OperandKind::Immediate as Kind;
+
+        let bits = match (&self.kind, operand) {
+            (OperandKind::Register { kind: RegKind::Gpr, .. }, Operand::Register(Register::Gpr(r))) => {
+                u32::from(r.index())
+            }
+            (Kind(K::I16), Imm(Immediate::I16(n)))
+            | (Kind(K::AddrOffsetI16), Imm(Immediate::AddrOffsetI16(n))) => u32::from(*n as u16),
+            (Kind(K::U16), Imm(Immediate::U16(n))) => u32::from(*n),
+            _ => return None,
+        };
+        Some(encode(&self.field, bits))
+    }
+}
+
 impl OpcodeTable {
+    pub(crate) fn encode(&self, op: Opcode, operands: &[Operand]) -> Result<u32, String> {
+        let info = self.info(op);
+        if operands.len() != info.operands.len() {
+            return Err(format!("wrong operand count for {}", info.mips_name));
+        }
+        let mut word = info.encoding;
+        for (spec, operand) in info.operands.iter().zip(operands) {
+            word |= spec.encode_operand(operand).ok_or_else(|| {
+                format!(
+                    "invalid or unsupported operand {operand} for {} ({:?})",
+                    info.mips_name, spec.kind
+                )
+            })?;
+        }
+        Ok(word)
+    }
+
     fn decode_op(&self, instr: u32) -> Result<Opcode, String> {
         let op = self
             .decode
@@ -2917,10 +2944,7 @@ impl OpcodeTable {
         def(Opcode::Sw, srt_ai16_srs("sw", Op::Sw));
         def(Opcode::Swl, srt_ai16_srs("swl", Op::Swl));
         def(Opcode::Swr, srt_ai16_srs("swr", Op::Swr));
-        def(
-            Opcode::Syncl,
-            fixed_op("sync.l", encode(&SPECIAL_OP_FIELD, SpOp::Sync as u32)),
-        );
+        def(Opcode::Syncl, fixed_op("sync.l", encode(&SPECIAL_OP_FIELD, SpOp::Sync as u32)));
         def(
             Opcode::Syncp,
             fixed_op(
@@ -3355,10 +3379,7 @@ impl OpcodeTable {
         def(Opcode::Vadda, c2_34d_dacc_sfs_sft("vadda", MacF34Op::Vadda));
         def(Opcode::Vaddai, c2_34d_da_sfs_i("vaddai", MacF34Op::Vaddai));
         def(Opcode::Vaddaq, c2_34d_da_sfs_q("vaddaq", MacF34Op::Vaddaq));
-        def(
-            Opcode::Vaddabc,
-            c2_2d_da_sfs_bsft("vadda.", MacF2Op::Vaddabc),
-        );
+        def(Opcode::Vaddabc, c2_2d_da_sfs_bsft("vadda.", MacF2Op::Vaddabc));
         def(
             Opcode::Vcallms,
             OpcodeInfo {
@@ -3371,10 +3392,7 @@ impl OpcodeTable {
                 }],
             },
         );
-        def(
-            Opcode::Vcallmsr,
-            fixed_op("vcallmsr", 0b01001010000000001101100000111001),
-        );
+        def(Opcode::Vcallmsr, fixed_op("vcallmsr", 0b01001010000000001101100000111001));
         def(
             Opcode::Vclip,
             OpcodeInfo {
@@ -3387,19 +3405,10 @@ impl OpcodeTable {
         def(Opcode::Vdiv, c2_34_dq_fsfs_fsft("vdiv", MacF34Op::Vdiv));
         def(Opcode::Vftoi0, c2_34d_dft_sfs("vftoi0", MacF34Op::Vftoi0));
         def(Opcode::Vftoi4, c2_34d_dft_sfs("vftoi4", MacF34Op::Vftoi4));
-        def(
-            Opcode::Vftoi12,
-            c2_34d_dft_sfs("vftoi12", MacF34Op::Vftoi12),
-        );
-        def(
-            Opcode::Vftoi15,
-            c2_34d_dft_sfs("vftoi15", MacF34Op::Vftoi15),
-        );
+        def(Opcode::Vftoi12, c2_34d_dft_sfs("vftoi12", MacF34Op::Vftoi12));
+        def(Opcode::Vftoi15, c2_34d_dft_sfs("vftoi15", MacF34Op::Vftoi15));
         def(Opcode::Viadd, c2_156_did_sis_sit("viadd", MacF156Op::Viadd));
-        def(
-            Opcode::Viaddi,
-            c2_156_dit_sis_i5("viaddi", MacF156Op::Viaddi),
-        );
+        def(Opcode::Viaddi, c2_156_dit_sis_i5("viaddi", MacF156Op::Viaddi));
         def(Opcode::Viand, c2_156_did_sis_sit("viand", MacF156Op::Viand));
         def(
             Opcode::Vilwr,
@@ -3423,14 +3432,8 @@ impl OpcodeTable {
         );
         def(Opcode::Vitof0, c2_34d_dft_sfs("vitof0", MacF34Op::Vitof0));
         def(Opcode::Vitof4, c2_34d_dft_sfs("vitof4", MacF34Op::Vitof4));
-        def(
-            Opcode::Vitof12,
-            c2_34d_dft_sfs("vitof12", MacF34Op::Vitof12),
-        );
-        def(
-            Opcode::Vitof15,
-            c2_34d_dft_sfs("vitof15", MacF34Op::Vitof15),
-        );
+        def(Opcode::Vitof12, c2_34d_dft_sfs("vitof12", MacF34Op::Vitof12));
+        def(Opcode::Vitof15, c2_34d_dft_sfs("vitof15", MacF34Op::Vitof15));
         def(
             Opcode::Vlqd,
             OpcodeInfo {
@@ -3449,38 +3452,14 @@ impl OpcodeTable {
                 operands: vec![dest(), dst_vf(FT_FIELD), src_vi(FS_FIELD)],
             },
         );
-        def(
-            Opcode::Vmadd,
-            c2_156d_dfd_sfs_sft("vmadd", MacF156Op::Vmadd),
-        );
-        def(
-            Opcode::Vmaddi,
-            c2_156d_dfd_sfs_i("vmaddi", MacF156Op::Vmaddi),
-        );
-        def(
-            Opcode::Vmaddq,
-            c2_156d_dfd_sfs_q("vmaddq", MacF156Op::Vmaddq),
-        );
-        def(
-            Opcode::Vmaddbc,
-            c2_0d_dfd_sfs_bsft("vmadd.", MacF0Op::Vmaddbc),
-        );
-        def(
-            Opcode::Vmadda,
-            c2_34d_dacc_sfs_sft("vmadda", MacF34Op::Vmadda),
-        );
-        def(
-            Opcode::Vmaddai,
-            c2_34d_da_sfs_i("vmaddai", MacF34Op::Vmaddai),
-        );
-        def(
-            Opcode::Vmaddaq,
-            c2_34d_da_sfs_q("vmaddaq", MacF34Op::Vmaddaq),
-        );
-        def(
-            Opcode::Vmaddabc,
-            c2_2d_da_sfs_bsft("vmadda.", MacF2Op::Vmaddabc),
-        );
+        def(Opcode::Vmadd, c2_156d_dfd_sfs_sft("vmadd", MacF156Op::Vmadd));
+        def(Opcode::Vmaddi, c2_156d_dfd_sfs_i("vmaddi", MacF156Op::Vmaddi));
+        def(Opcode::Vmaddq, c2_156d_dfd_sfs_q("vmaddq", MacF156Op::Vmaddq));
+        def(Opcode::Vmaddbc, c2_0d_dfd_sfs_bsft("vmadd.", MacF0Op::Vmaddbc));
+        def(Opcode::Vmadda, c2_34d_dacc_sfs_sft("vmadda", MacF34Op::Vmadda));
+        def(Opcode::Vmaddai, c2_34d_da_sfs_i("vmaddai", MacF34Op::Vmaddai));
+        def(Opcode::Vmaddaq, c2_34d_da_sfs_q("vmaddaq", MacF34Op::Vmaddaq));
+        def(Opcode::Vmaddabc, c2_2d_da_sfs_bsft("vmadda.", MacF2Op::Vmaddabc));
         def(Opcode::Vmax, c2_156d_dfd_sfs_sft("vmax", MacF156Op::Vmax));
         def(Opcode::Vmaxi, c2_156d_dfd_sfs_i("vmaxi", MacF156Op::Vmaxi));
         def(Opcode::Vmaxbc, c2_0d_dfd_sfs_bsft("vmax.", MacF0Op::Vmaxbc));
@@ -3493,52 +3472,19 @@ impl OpcodeTable {
                 operands: vec![dest(), dst_vf(FT_FIELD), src_vi(FS_FIELD)],
             },
         );
-        def(
-            Opcode::Vmini,
-            c2_156d_dfd_sfs_sft("vmini", MacF156Op::Vmini),
-        );
-        def(
-            Opcode::Vminii,
-            c2_156d_dfd_sfs_i("vminii", MacF156Op::Vminii),
-        );
-        def(
-            Opcode::Vminibc,
-            c2_0d_dfd_sfs_bsft("vmini.", MacF0Op::Vminibc),
-        );
+        def(Opcode::Vmini, c2_156d_dfd_sfs_sft("vmini", MacF156Op::Vmini));
+        def(Opcode::Vminii, c2_156d_dfd_sfs_i("vminii", MacF156Op::Vminii));
+        def(Opcode::Vminibc, c2_0d_dfd_sfs_bsft("vmini.", MacF0Op::Vminibc));
         def(Opcode::Vmove, c2_34d_dft_sfs("vmove", MacF34Op::Vmove));
         def(Opcode::Vmr32, c2_34d_dft_sfs("vmr32", MacF34Op::Vmr32));
-        def(
-            Opcode::Vmsub,
-            c2_156d_dfd_sfs_sft("vmsub", MacF156Op::Vmsub),
-        );
-        def(
-            Opcode::Vmsubi,
-            c2_156d_dfd_sfs_i("vmsubi", MacF156Op::Vmsubi),
-        );
-        def(
-            Opcode::Vmsubq,
-            c2_156d_dfd_sfs_q("vmsubq", MacF156Op::Vmsubq),
-        );
-        def(
-            Opcode::Vmsubbc,
-            c2_0d_dfd_sfs_bsft("vmsub.", MacF0Op::Vmsubbc),
-        );
-        def(
-            Opcode::Vmsuba,
-            c2_34d_dacc_sfs_sft("vmsuba", MacF34Op::Vmsuba),
-        );
-        def(
-            Opcode::Vmsubai,
-            c2_34d_da_sfs_i("vmsubai", MacF34Op::Vmsubai),
-        );
-        def(
-            Opcode::Vmsubaq,
-            c2_34d_da_sfs_q("vmsubaq", MacF34Op::Vmsubaq),
-        );
-        def(
-            Opcode::Vmsubabc,
-            c2_2d_da_sfs_bsft("vmsuba.", MacF2Op::Vmsubabc),
-        );
+        def(Opcode::Vmsub, c2_156d_dfd_sfs_sft("vmsub", MacF156Op::Vmsub));
+        def(Opcode::Vmsubi, c2_156d_dfd_sfs_i("vmsubi", MacF156Op::Vmsubi));
+        def(Opcode::Vmsubq, c2_156d_dfd_sfs_q("vmsubq", MacF156Op::Vmsubq));
+        def(Opcode::Vmsubbc, c2_0d_dfd_sfs_bsft("vmsub.", MacF0Op::Vmsubbc));
+        def(Opcode::Vmsuba, c2_34d_dacc_sfs_sft("vmsuba", MacF34Op::Vmsuba));
+        def(Opcode::Vmsubai, c2_34d_da_sfs_i("vmsubai", MacF34Op::Vmsubai));
+        def(Opcode::Vmsubaq, c2_34d_da_sfs_q("vmsubaq", MacF34Op::Vmsubaq));
+        def(Opcode::Vmsubabc, c2_2d_da_sfs_bsft("vmsuba.", MacF2Op::Vmsubabc));
         def(
             Opcode::Vmtir,
             OpcodeInfo {
@@ -3555,14 +3501,8 @@ impl OpcodeTable {
         def(Opcode::Vmula, c2_34d_dacc_sfs_sft("vmula", MacF34Op::Vmula));
         def(Opcode::Vmulai, c2_34d_da_sfs_i("vmulai", MacF34Op::Vmulai));
         def(Opcode::Vmulaq, c2_34d_da_sfs_q("vmulaq", MacF34Op::Vmulaq));
-        def(
-            Opcode::Vmulabc,
-            c2_2d_da_sfs_bsft("vmula.", MacF2Op::Vmulabc),
-        );
-        def(
-            Opcode::Vnop,
-            fixed_op("vnop", 0b01001010000000000000001011111111),
-        );
+        def(Opcode::Vmulabc, c2_2d_da_sfs_bsft("vmula.", MacF2Op::Vmulabc));
+        def(Opcode::Vnop, fixed_op("vnop", 0b01001010000000000000001011111111));
         def(
             Opcode::Vopmula,
             OpcodeInfo {
@@ -3608,10 +3548,7 @@ impl OpcodeTable {
                 operands: vec![dest(), dst_vf(FT_FIELD), fixed(FixedKind::R)],
             },
         );
-        def(
-            Opcode::Vrsqrt,
-            c2_34_dq_fsfs_fsft("vrsqrt", MacF34Op::Vrsqrt),
-        );
+        def(Opcode::Vrsqrt, c2_34_dq_fsfs_fsft("vrsqrt", MacF34Op::Vrsqrt));
         def(
             Opcode::Vrxor,
             OpcodeInfo {
@@ -3655,14 +3592,8 @@ impl OpcodeTable {
         def(Opcode::Vsuba, c2_34d_dacc_sfs_sft("vsuba", MacF34Op::Vsuba));
         def(Opcode::Vsubai, c2_34d_da_sfs_i("vsubai", MacF34Op::Vsubai));
         def(Opcode::Vsubaq, c2_34d_da_sfs_q("vsubaq", MacF34Op::Vsubaq));
-        def(
-            Opcode::Vsubabc,
-            c2_2d_da_sfs_bsft("vsuba.", MacF2Op::Vsubabc),
-        );
-        def(
-            Opcode::Vwaitq,
-            fixed_op("vwaitq", 0b01001010000000000000001110111111),
-        );
+        def(Opcode::Vsubabc, c2_2d_da_sfs_bsft("vsuba.", MacF2Op::Vsubabc));
+        def(Opcode::Vwaitq, fixed_op("vwaitq", 0b01001010000000000000001110111111));
 
         // verify mask/operand no overlaps and fills all bits.
 

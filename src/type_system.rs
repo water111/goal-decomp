@@ -2,10 +2,11 @@
 //! There are both Types and TypeSpecs. A Type is a plain type like integer, string, function, etc.
 //! A TypeSpec contains more detail, like (pointer string) or (array function) or (function string integer).
 
-use crate::intern::SymId;
-use crate::intern::{fnv64, fnv64_continue};
+use crate::intern::{SymId, fnv64, fnv64_continue, sym};
 use std::collections::BTreeMap;
 
+pub const FUNCTION_ALIGNMENT: usize = 16;
+pub const OBJECT_METHOD_COUNT: u8 = 9;
 pub const POINTER_SIZE: u8 = 4;
 pub const BASIC_ALIGNMENT: u8 = 8;
 pub const BASIC_TAG_OFFSET: u8 = 4;
@@ -171,6 +172,86 @@ pub struct Type {
 }
 
 impl Type {
+    /// Try to see if this a root type (none/object) and create it.
+    /// This is a special case to let us define object in GOAL source code,
+    /// and write its methods there instead of baking them into the compiler.
+    pub fn new_root(name: SymId) -> Option<Self> {
+        let kind = match name {
+            sym!("none") => TypeKind::None,
+            sym!("object") => TypeKind::Value(ValueType {
+                size: POINTER_SIZE,
+                integer: false,
+                sign_extend: false,
+                fpr: false,
+            }),
+            _ => return None,
+        };
+        Some(Self {
+            name,
+            parent: None,
+            kind,
+            methods: Vec::new(),
+            heap_base: 0,
+            runtime: name != sym!("none"),
+        })
+    }
+
+    /// Create a new type that is a child of parent.
+    /// This is a bit gross for bootstrapping integer types, but we have to do this
+    /// if we want to bootstrap object's methods.
+    pub fn new_child(name: SymId, parent: &Type, has_field_list: bool) -> Option<Self> {
+        let mut kind = match name {
+            sym!("structure") | sym!("pair") => TypeKind::Structure(StructureType::default()),
+            _ => parent.kind.clone(),
+        };
+        let mut runtime = true;
+        match &mut kind {
+            TypeKind::Structure(s) => match name {
+                sym!("basic") => s.tag_offset = BASIC_TAG_OFFSET,
+                sym!("pair") => s.tag_offset = PAIR_TAG_OFFSET,
+                _ => (),
+            },
+            _ if has_field_list => {
+                if !matches!(kind, TypeKind::BitField(_)) {
+                    let base = kind.value_type().filter(|v| v.integer)?;
+                    kind = TypeKind::BitField(BitFieldType {
+                        base,
+                        fields: Vec::new(),
+                    });
+                }
+                runtime = false;
+            }
+            TypeKind::Value(v) => {
+                v.size = match name {
+                    sym!("int8") | sym!("uint8") => 1,
+                    sym!("int16") | sym!("uint16") => 2,
+                    sym!("int32") | sym!("uint32") | sym!("float") => 4,
+                    sym!("number") | sym!("object64") | sym!("int64") | sym!("uint64") => 8,
+                    sym!("int128") | sym!("uint128") => 16,
+                    _ => v.size,
+                };
+                match name {
+                    sym!("integer") => {
+                        v.integer = true;
+                        v.sign_extend = true;
+                    }
+                    sym!("uinteger") => v.sign_extend = false,
+                    sym!("float") => v.fpr = true,
+                    _ => (),
+                }
+            }
+            _ => (),
+        }
+        Some(Self {
+            name,
+            parent: Some(parent.name),
+            kind,
+            methods: parent.methods.clone(),
+            heap_base: 0,
+            runtime,
+        })
+    }
+
     /// Size recorded in the type flags, before padding.
     pub fn flag_size(&self) -> u32 {
         match &self.kind {

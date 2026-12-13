@@ -21,3 +21,5 @@ pub mod compiler;
 // mod regalloc_debug;
 
 pub mod goos;
+mod val;
+mod codegen;

@@ -219,9 +219,7 @@ impl Goos {
             return self.invoke(closure, rest, env);
         }
 
-        // todo: builtin application.
-
-        todo!();
+        Err(car.err("expected a callable"))
     }
 
     pub fn invoke(
@@ -745,29 +743,37 @@ impl Goos {
         }
     }
 
-    fn eval_lambda_macro(
+    fn make_closure(
         &mut self,
         rest: Object,
         env: EnvId,
         lambda: bool,
-    ) -> Result<Object, Error> {
+    ) -> Result<ClosureId, Error> {
         let mut p = it(rest);
         let params = self.parse_parameters(p.next_e(&self.heap)?)?;
 
-        Ok(Object::closure(self.heap.closures.alloc(Closure {
+        Ok(self.heap.closures.alloc(Closure {
             func: lambda,
             params,
             body: p.p,
             env,
-        })))
+        }))
     }
 
     fn eval_lambda(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
-        self.eval_lambda_macro(rest, env, true)
+        self.make_closure(rest, env, true).map(Object::closure)
+    }
+
+    pub(crate) fn make_macro(&mut self, rest: Object) -> Result<ClosureId, Error> {
+        self.make_closure(rest, self.root_env, false)
+    }
+
+    pub(crate) fn expand_macro(&mut self, id: ClosureId, rest: Object) -> Result<Object, Error> {
+        self.invoke(id, rest, self.root_env)
     }
 
     fn eval_macro(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
-        self.eval_lambda_macro(rest, env, false)
+        self.make_closure(rest, env, false).map(Object::closure)
     }
 
     fn is_symbol(&self, x: &Object, sym: SymId) -> bool {
@@ -805,7 +811,8 @@ impl Goos {
                     let next_val = self.eval(&unquote, env)?;
                     list.push(&mut self.heap, next_val);
                 } else if let Some(unquote) =
-                    self.unwrap_reader_macro(pair, sym!("unquote-splicing"))
+                    self.unwrap_reader_macro(pair, sym!("splice"))
+                        .or_else(|| self.unwrap_reader_macro(pair, sym!("unquote-splicing")))
                 {
                     let next_val = self.eval(&unquote, env)?;
                     if p.ended() {

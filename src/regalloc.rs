@@ -33,31 +33,37 @@ pub enum RaInstructionKind {
 
 /// The metadata about an instruction needed for register allocation
 pub struct RaInstruction {
-    src: ArrayVec<IrReg, 3>,
-    dst: Option<IrReg>,
-    kind: RaInstructionKind,
+    pub src: ArrayVec<IrReg, 3>,
+    pub dst: Option<IrReg>,
+    pub kind: RaInstructionKind,
 }
 
 pub struct RaInstructionOut {
-    src: ArrayVec<Option<ee::Register>, 3>,
-    dst: Option<ee::Register>,
-    eliminated: bool,
+    pub src: ArrayVec<Option<ee::Register>, 3>,
+    pub dst: Option<ee::Register>,
+    pub eliminated: bool,
+}
+
+#[derive(Default)]
+pub struct RegisterAllocation {
+    pub instructions: Vec<RaInstructionOut>,
+    pub saved: u64,
 }
 
 /// Basic block of instructions - a "straight line" of instructions without
 /// any entering/exiting branches, excluding the start/end of the block.
 pub struct BasicBlock {
-    instructions: Range<usize>,
-    successors: ArrayVec<usize, 2>,
+    pub instructions: Range<usize>,
+    pub successors: ArrayVec<usize, 2>,
 }
 
 /// User-provided input for register allocation.
 /// Unreachable blocks should still be in the block list,
 /// but should have no successors.
 pub struct RegisterAllocationInput<'a> {
-    instructions: &'a [RaInstruction],
-    vregs: &'a [VRegDef],
-    blocks: &'a [BasicBlock],
+    pub instructions: &'a [RaInstruction],
+    pub vregs: &'a [VRegDef],
+    pub blocks: &'a [BasicBlock],
 }
 
 /// Precomputed register metadata usable across different functions.
@@ -67,6 +73,7 @@ pub struct RegisterAllocator {
     gpr_pool: u64,
     fpr_pool: u64,
     call_clobbers: u64,
+    saved: u64,
     arg_masks: Vec<u64>,
 }
 
@@ -144,8 +151,8 @@ impl RegisterAllocator {
 
         let mut arg_mask: u64 = 0;
         let mut arg_masks: Vec<u64> = vec![0u64];
-        for i in 0..8 {
-            arg_mask |= hwgpr(ee::Gpr::A0).mask() << i;
+        for reg in ir::ARG_REGS {
+            arg_mask |= hwgpr(reg).mask();
             arg_masks.push(arg_mask);
         }
 
@@ -155,6 +162,7 @@ impl RegisterAllocator {
             gpr_pool,
             fpr_pool,
             call_clobbers: default_call_clobbers(),
+            saved: regs_mask(&gpr_saved) | regs_mask(&fpr_saved),
             arg_masks,
         }
     }
@@ -186,14 +194,14 @@ fn default_call_clobbers() -> u64 {
 
     // TODO: missing at??
     #[rustfmt::skip]
-    const GPR_CLOBBER: [G; 17] = [
+    const GPR_CLOBBER: [G; 9] = [
         G::V0, G::V1,
-        G::A0, G::A1, G::A2, G::A3, G::T0, G::T1, G::T2, G::T3,
         G::T4, G::T5, G::T6, G::T7, G::T8, G::T9, G::RA,
     ];
 
     let gpr_clobber = GPR_CLOBBER
         .into_iter()
+        .chain(ir::ARG_REGS)
         .fold(0u64, |mask, reg| mask | hwgpr(reg).mask());
     let fpr_clobber = ![20, 22, 24, 26, 28, 30]
         .into_iter()
@@ -203,7 +211,7 @@ fn default_call_clobbers() -> u64 {
 }
 
 /// Get the default allocation preferences.
-fn default_regmap() -> RegBank {
+pub fn default_regmap() -> RegBank {
     use ee::Gpr as G;
 
     #[rustfmt::skip]
@@ -1008,12 +1016,12 @@ fn ir_to_final(ir: &IrReg, node: Option<Node>, merges: &mut [Node]) -> Option<ee
     }
 }
 
-fn allocate_registers(
+pub fn allocate_registers(
     input: &RegisterAllocationInput,
     alloc: &RegisterAllocator,
-) -> Result<Vec<RaInstructionOut>, String> {
+) -> Result<RegisterAllocation, String> {
     if input.instructions.is_empty() && input.blocks.is_empty() {
-        return Ok(Vec::new());
+        return Ok(RegisterAllocation::default());
     }
     let block_flow = block_liveness(input, alloc)?;
     let nodes = build_nodes(input, &block_flow);
@@ -1021,6 +1029,7 @@ fn allocate_registers(
     let mut merges = coalesce(input, &nodes, &mut graph, alloc);
     color(&mut graph, &mut merges, &nodes, alloc)?;
 
+    let mut used = 0;
     let mut output = Vec::with_capacity(input.instructions.len());
     for (instr, slots) in input.instructions.iter().zip(&nodes.instructions) {
         let mut src = ArrayVec::new();
@@ -1032,11 +1041,19 @@ fn allocate_registers(
             .as_ref()
             .and_then(|x| ir_to_final(x, slots.dst, &mut merges));
         let eliminated = matches!(instr.kind, RaInstructionKind::Copy) && (src[0] == dst);
+        if !eliminated {
+            for reg in src.iter().chain([&dst]).flatten().filter_map(hw) {
+                used |= reg.mask();
+            }
+        }
         output.push(RaInstructionOut {
             src,
             dst,
             eliminated,
         });
     }
-    Ok(output)
+    Ok(RegisterAllocation {
+        instructions: output,
+        saved: used & alloc.saved,
+    })
 }

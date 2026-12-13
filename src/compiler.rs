@@ -1,6 +1,7 @@
 //! This file has the main compiler struct, owning the full compiler state,
 //! and implements the compiler-specific REPL behavior.
 
+use crate::codegen::Codegen;
 use crate::definition::CompilerDefs;
 use crate::frontend::FileCompiler;
 use crate::goos::Goos;
@@ -22,6 +23,8 @@ pub struct Compiler {
     defs: CompilerDefs,
     specs: TypeSpecTable,
     build_id: u32,
+    obj_dir: PathBuf,
+    codegen: Codegen,
 }
 
 impl Compiler {
@@ -58,6 +61,8 @@ impl Compiler {
             defs,
             specs: TypeSpecTable::default(),
             build_id: 1,
+            obj_dir: dir.join("obj"),
+            codegen: Codegen::new(),
         })
     }
 
@@ -173,7 +178,9 @@ impl Compiler {
 
         let (contents, changed) = self.goos.reader.read_from_disk(file)?;
 
-        if !changed && !self.defs.is_dirty(file) {
+        let name = self.goos.st.lookup(target).to_owned();
+        let path = self.obj_dir.join(format!("{name}.o"));
+        if !changed && !self.defs.is_dirty(file) && path.is_file() {
             self.defs.mark_visited(file, build_id);
             println!("{} is up to date", self.goos.st.lookup(target));
             return Ok(());
@@ -195,12 +202,13 @@ impl Compiler {
             &mut self.goos.st,
         )?;
 
-        let mut fc = FileCompiler {
-            goos: &mut self.goos,
-            specs: &mut self.specs,
-            defs: self.defs.begin_file(file, build_id, self.project.visibility(file)),
-        };
-        fc.compile_file(read_result.code)?;
+        let defs = self.defs.begin_file(file, build_id, self.project.visibility(file));
+        let mut fc = FileCompiler::new(&mut self.goos, &mut self.specs, defs);
+        let bytes = fc.compile_file(read_result.code, &name, &self.codegen)?;
+
+        std::fs::create_dir_all(&self.obj_dir)
+            .and_then(|_| std::fs::write(&path, bytes))
+            .map_err(|e| format!("couldn't write {}: {e}", path.display()))?;
 
         // Commit definitions (can't fail)
         let pending = fc.defs.finish();

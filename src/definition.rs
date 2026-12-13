@@ -92,6 +92,7 @@ impl DefValue {
 
 struct Provider {
     file: FileId,
+    documentation: Option<String>,
     location: SpanRef,
 }
 
@@ -117,6 +118,7 @@ impl Definition {
 
 struct PendingDefinition {
     location: SpanRef,
+    documentation: Option<String>,
     value: DefValue,
 }
 
@@ -227,6 +229,7 @@ impl DefinitionContext<'_> {
             key,
             PendingDefinition {
                 location: at,
+                documentation: None,
                 value,
             },
         );
@@ -405,6 +408,11 @@ impl DefinitionContext<'_> {
         Ok(())
     }
 
+    pub fn document(&mut self, key: DefKey, documentation: String) {
+        let def = self.pending.definitions.get_mut(&key).expect("missing definition");
+        def.documentation = Some(documentation);
+    }
+
     pub fn finish(self) -> PendingFile {
         self.pending
     }
@@ -545,6 +553,7 @@ impl CompilerDefs {
         def.providers.push(Provider {
             file,
             location: pending.location,
+            documentation: pending.documentation,
         });
         def.value = Some(pending.value);
         self.definitions.insert(key, def);
