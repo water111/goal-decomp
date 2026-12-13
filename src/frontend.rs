@@ -2,10 +2,12 @@
 
 use crate::definition::DefinitionContext;
 use crate::goos::Goos;
-use crate::scheme_object::{Error, Object, it};
+use crate::scheme_object::{Error, Object};
+use crate::type_system::TypeSpecTable;
 
 pub(crate) struct FileCompiler<'a> {
     pub goos: &'a mut Goos,
+    pub specs: &'a mut TypeSpecTable,
     pub defs: DefinitionContext<'a>,
 }
 

@@ -8,6 +8,7 @@ use crate::intern::{SymId, sym};
 use crate::project::{self, Project, parse_project_from_file};
 use crate::read::{FileId, FilePath};
 use crate::scheme_object::{Error, Object, Pair, PairId, Symbol, Value, it};
+use crate::type_system::TypeSpecTable;
 use std::path::{Path, PathBuf};
 
 /// Main compiler struct. Runs the compiler REPL, manages incremental compilation logic,
@@ -19,6 +20,7 @@ pub struct Compiler {
     repl_file: FileId,
     last_targets: Option<Vec<project::NodeId>>,
     defs: CompilerDefs,
+    specs: TypeSpecTable,
     build_id: u32,
 }
 
@@ -54,6 +56,7 @@ impl Compiler {
             repl_file,
             last_targets: None,
             defs,
+            specs: TypeSpecTable::default(),
             build_id: 1,
         })
     }
@@ -194,13 +197,14 @@ impl Compiler {
 
         let mut fc = FileCompiler {
             goos: &mut self.goos,
+            specs: &mut self.specs,
             defs: self.defs.begin_file(file, build_id, self.project.visibility(file)),
         };
         fc.compile_file(read_result.code)?;
 
         // Commit definitions (can't fail)
         let pending = fc.defs.finish();
-        self.defs.commit(pending, &self.goos.heap);
+        self.defs.commit(pending, &self.goos.heap, &self.project);
         Ok(())
     }
 }

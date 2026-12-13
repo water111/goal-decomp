@@ -14,11 +14,11 @@ use std::collections::btree_map::Entry;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub struct SymId(u64);
 
+const FNV_OFFSET_BASIS: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+
 /// 64-bit hash with FNV1a
-pub const fn fnv64(bytes: &[u8]) -> u64 {
-    const FNV_OFFSET_BASIS: u64 = 14695981039346656037;
-    const FNV_PRIME: u64 = 1099511628211;
-    let mut hash = FNV_OFFSET_BASIS;
+pub const fn fnv64_continue(mut hash: u64, bytes: &[u8]) -> u64 {
     let mut i = 0;
 
     while i < bytes.len() {
@@ -30,10 +30,18 @@ pub const fn fnv64(bytes: &[u8]) -> u64 {
     hash
 }
 
+pub const fn fnv64(bytes: &[u8]) -> u64 {
+    fnv64_continue(FNV_OFFSET_BASIS, bytes)
+}
+
 impl SymId {
     /// Create a new symbol ID for the given string, without interning it.
     pub const fn new(s: &str) -> Self {
         Self(fnv64(s.as_bytes()))
+    }
+
+    pub const fn hash(&self) -> u64 {
+        self.0
     }
 }
 

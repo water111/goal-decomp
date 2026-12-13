@@ -3,8 +3,10 @@
 
 use crate::containers::{BitSet, Idx};
 use crate::intern::SymId;
+use crate::project::Project;
 use crate::read::{FileId, SpanRef};
 use crate::scheme_object::{ClosureId, Error, Heap, Object, Value};
+use crate::type_system::{Type, TypeSpecId};
 
 use std::collections::BTreeMap;
 
@@ -14,6 +16,7 @@ pub enum DefKey {
     Constant(SymId),
     Macro(SymId),
     Global(SymId),
+    TypeParent(SymId),
     Type(SymId),
     InlineFunction(SymId),
     Function(SymId),
@@ -25,6 +28,7 @@ impl DefKey {
             Self::Constant(_) => "constant",
             Self::Macro(_) => "macro",
             Self::Global(_) => "global",
+            Self::TypeParent(_) => "type parent",
             Self::Type(_) => "type",
             Self::InlineFunction(_) => "inline function",
             Self::Function(_) => "function",
@@ -36,7 +40,11 @@ impl DefKey {
 enum DefValue {
     Constant(Object),
     Macro(ClosureId),
-    // TODO global, type, inline function, function
+    Global(TypeSpecId),
+    TypeParent(Option<SymId>),
+    Type(Box<Type>),
+    Function(TypeSpecId),
+    InlineFunction(TypeSpecId, Object),
 }
 
 impl DefValue {
@@ -44,6 +52,20 @@ impl DefValue {
         match self {
             Self::Constant(_) => DefKey::Constant(name),
             Self::Macro(_) => DefKey::Macro(name),
+            Self::Global(_) => DefKey::Global(name),
+            Self::TypeParent(_) => DefKey::TypeParent(name),
+            Self::Type(_) => DefKey::Type(name),
+            Self::Function(_) => DefKey::Function(name),
+            Self::InlineFunction(..) => DefKey::InlineFunction(name),
+        }
+    }
+
+    /// Can this definition and another co-exist?
+    fn compatible(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Global(a), Self::Global(b)) => a == b,
+            (Self::TypeParent(a), Self::TypeParent(b)) => a == b,
+            _ => false,
         }
     }
 
@@ -58,23 +80,45 @@ impl DefValue {
                     && a.params.scheme_equal(&b.params, heap)
                     && a.body.value.scheme_equal(&b.body.value, heap)
             }
-            _ => unreachable!(),
+            (Self::Type(a), Self::Type(b)) => a == b,
+            (Self::Function(a), Self::Function(b)) => a == b,
+            (Self::InlineFunction(ta, a), Self::InlineFunction(tb, b)) => {
+                ta == tb && a.value.scheme_equal(&b.value, heap)
+            }
+            _ => self.compatible(other),
         }
     }
 }
 
-struct Definition<M> {
+struct Provider {
+    file: FileId,
     location: SpanRef,
-    value: DefValue,
-    meta: M,
 }
 
-struct DefMeta {
-    definer: FileId,
+struct Definition {
+    value: Option<DefValue>,
+    providers: Vec<Provider>,
     users: BitSet<FileId>,
 }
 
-type Definitions<M> = BTreeMap<DefKey, Definition<M>>;
+impl Definition {
+    fn new(num_files: usize) -> Self {
+        Self {
+            value: None,
+            providers: Vec::new(),
+            users: BitSet::new(num_files),
+        }
+    }
+
+    fn visible(&self, visible: &BitSet<FileId>) -> bool {
+        self.providers.iter().any(|p| visible.get(p.file))
+    }
+}
+
+struct PendingDefinition {
+    location: SpanRef,
+    value: DefValue,
+}
 
 struct Usage {
     key: DefKey,
@@ -85,7 +129,7 @@ struct Usage {
 pub struct PendingFile {
     file: FileId,
     build_id: u32,
-    definitions: Definitions<()>,
+    definitions: BTreeMap<DefKey, PendingDefinition>,
     uses: Vec<Usage>,
 }
 
@@ -100,7 +144,7 @@ struct FileDefs {
 
 /// All definitions/uses tracked by the compiler for compiled files.
 pub struct CompilerDefs {
-    definitions: Definitions<DefMeta>,
+    definitions: BTreeMap<DefKey, Definition>,
     files: Vec<FileDefs>,
 }
 
@@ -112,74 +156,82 @@ pub struct DefinitionContext<'a> {
 }
 
 impl DefinitionContext<'_> {
-    /// Look up a definition by key from a currently compiling file and record the use.
-    fn lookup(&mut self, key: DefKey, at: SpanRef) -> Result<&DefValue, Error> {
-        // If it's defined in the currently compiling file, use that
+    fn try_lookup(&mut self, key: DefKey, at: SpanRef) -> Option<&DefValue> {
         if let Some(def) = self.pending.definitions.get(&key) {
-            return Ok(&def.value);
+            return Some(&def.value);
         }
 
-        let kind = key.kind();
-        let def = self
-            .defs
-            .definitions
-            .get(&key)
-            .ok_or_else(|| at.err(format!("undefined {kind}")))?;
-        let owner = def.meta.definer;
-
-        // used in the previous version of this file -- give a generic error.
-        if owner == self.pending.file {
-            return Err(at.err(format!("{kind} used before definition")));
-        }
-
-        // used in another file known to the compiler, give an error.
-        // note that this error names the file even if it's dirty and might be removed, which
-        // might be confusing.
-        if !self.visible.get(owner) {
-            return Err(at.err(format!(
-                "undefined {kind}. It may be defined in {}, which isn't a dependency of this file",
-                self.defs.files[owner.index()].name
-            )));
-        }
-
+        // Even a miss can affect the generated code.
         self.pending.uses.push(Usage { key, loc: at });
-        Ok(&def.value)
+        let def = self.defs.definitions.get(&key)?;
+        if def.visible(self.visible) {
+            def.value.as_ref()
+        } else {
+            None
+        }
     }
 
-    /// Create a new definition from the currently compiling file.
+    fn lookup(&mut self, key: DefKey, at: SpanRef) -> Result<&DefValue, Error> {
+        let defs = self.defs;
+        let file = self.pending.file;
+        self.try_lookup(key, at).ok_or_else(|| {
+            let kind = key.kind();
+            if let Some(def) = defs.definitions.get(&key) {
+                if def.providers.iter().any(|p| p.file == file) {
+                    return at.err(format!("{kind} used before definition"));
+                }
+                if let Some(owner) = def.providers.first() {
+                    return at.err(format!(
+                        "undefined {kind}. It may be defined in {}, which isn't a dependency of this file",
+                        defs.files[owner.file.index()].name
+                    ));
+                }
+            }
+            at.err(format!("undefined {kind}"))
+        })
+    }
+
     fn define(&mut self, name: SymId, value: DefValue, at: SpanRef) -> Result<(), Error> {
         let key = value.key(name);
-
-        // duplicate in this file, easy error.
-        if self.pending.definitions.contains_key(&key) {
-            return Err(at.err(format!("duplicate {} definition", key.kind())));
+        if let Some(old) = self.pending.definitions.get(&key) {
+            if !old.value.compatible(&value) {
+                return Err(at.err(format!("duplicate {} definition", key.kind())));
+            }
         }
 
         if let Some(old) = self.defs.definitions.get(&key) {
-            let owner = old.meta.definer;
-            let info = &self.defs.files[owner.index()];
-            // ignore duplicates from the previous version of this file.
-            // create an error if the definition already exists in our dependency (since it's not dirty)
-            // or, if the definition exists in a file we've built during this round.
-            // (if the duplicate exists in a file we haven't built yet, it will trigger there)
-            // if the duplicate exists in a file that we don't depend on and haven't built yet,
-            // we'll trigger the error there instead.
-            if owner != self.pending.file
-                && (self.visible.get(owner) || info.last_build_id == self.pending.build_id)
-            {
-                return Err(at.err(format!("{} already defined in {}", key.kind(), info.name)));
+            if old.value.as_ref().is_some_and(|v| !v.compatible(&value)) {
+                for provider in &old.providers {
+                    let owner = provider.file;
+                    let info = &self.defs.files[owner.index()];
+                    if owner != self.pending.file
+                        && (self.visible.get(owner) || info.last_build_id == self.pending.build_id)
+                    {
+                        return Err(at.err(format!(
+                            "{} already defined in {}",
+                            key.kind(),
+                            info.name
+                        )));
+                    }
+                }
             }
         }
 
         self.pending.definitions.insert(
             key,
-            Definition {
+            PendingDefinition {
                 location: at,
                 value,
-                meta: (),
             },
         );
         Ok(())
+    }
+
+    pub fn try_lookup_constant(&mut self, name: SymId, at: SpanRef) -> Option<Object> {
+        match self.try_lookup(DefKey::Constant(name), at)? {
+            DefValue::Constant(value) => Some(*value),
+            _ => unreachable!(),
+        }
     }
 
     pub fn lookup_constant(&mut self, name: SymId, at: SpanRef) -> Result<Object, Error> {
@@ -198,6 +250,13 @@ impl DefinitionContext<'_> {
         self.define(name, DefValue::Constant(value), at)
     }
 
+    pub fn try_lookup_macro(&mut self, name: SymId, at: SpanRef) -> Option<ClosureId> {
+        match self.try_lookup(DefKey::Macro(name), at)? {
+            DefValue::Macro(value) => Some(*value),
+            _ => unreachable!(),
+        }
+    }
+
     pub fn lookup_macro(&mut self, name: SymId, at: SpanRef) -> Result<ClosureId, Error> {
         match self.lookup(DefKey::Macro(name), at)? {
             DefValue::Macro(value) => Ok(*value),
@@ -212,6 +271,107 @@ impl DefinitionContext<'_> {
         at: SpanRef,
     ) -> Result<(), Error> {
         self.define(name, DefValue::Macro(value), at)
+    }
+
+    pub fn try_lookup_global(&mut self, name: SymId, at: SpanRef) -> Option<TypeSpecId> {
+        match self.try_lookup(DefKey::Global(name), at)? {
+            DefValue::Global(ty) => Some(*ty),
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn lookup_global(&mut self, name: SymId, at: SpanRef) -> Result<TypeSpecId, Error> {
+        match self.lookup(DefKey::Global(name), at)? {
+            DefValue::Global(ty) => Ok(*ty),
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn define_global(&mut self, name: SymId, ty: TypeSpecId, at: SpanRef) -> Result<(), Error> {
+        self.define(name, DefValue::Global(ty), at)
+    }
+
+    /// Some(None) means the type is known and has no parent.
+    pub fn try_lookup_type_parent(&mut self, name: SymId, at: SpanRef) -> Option<Option<SymId>> {
+        match self.try_lookup(DefKey::TypeParent(name), at)? {
+            DefValue::TypeParent(parent) => Some(*parent),
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn lookup_type_parent(&mut self, name: SymId, at: SpanRef) -> Result<Option<SymId>, Error> {
+        match self.lookup(DefKey::TypeParent(name), at)? {
+            DefValue::TypeParent(parent) => Ok(*parent),
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn declare_type(&mut self, name: SymId, parent: SymId, at: SpanRef) -> Result<(), Error> {
+        self.define(name, DefValue::TypeParent(Some(parent)), at)
+    }
+
+    pub fn try_lookup_type(&mut self, name: SymId, at: SpanRef) -> Option<&Type> {
+        match self.try_lookup(DefKey::Type(name), at)? {
+            DefValue::Type(ty) => Some(ty),
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn lookup_type(&mut self, name: SymId, at: SpanRef) -> Result<&Type, Error> {
+        match self.lookup(DefKey::Type(name), at)? {
+            DefValue::Type(ty) => Ok(ty),
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn define_type(&mut self, ty: Type, at: SpanRef) -> Result<(), Error> {
+        self.define(ty.name, DefValue::TypeParent(ty.parent), at)?;
+        self.define(ty.name, DefValue::Type(Box::new(ty)), at)
+    }
+
+    /// Currently this looks up the implementation of the function which is generally useless,
+    /// but might hold keyword args or inlining preference?
+    pub fn try_lookup_function(&mut self, name: SymId, at: SpanRef) -> Option<TypeSpecId> {
+        match self.try_lookup(DefKey::Function(name), at)? {
+            DefValue::Function(ty) => Some(*ty),
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn lookup_function(&mut self, name: SymId, at: SpanRef) -> Result<TypeSpecId, Error> {
+        match self.lookup(DefKey::Function(name), at)? {
+            DefValue::Function(ty) => Ok(*ty),
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn try_lookup_inline_function(&mut self, name: SymId, at: SpanRef) -> Option<Object> {
+        match self.try_lookup(DefKey::InlineFunction(name), at)? {
+            DefValue::InlineFunction(_, form) => Some(*form),
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn lookup_inline_function(&mut self, name: SymId, at: SpanRef) -> Result<Object, Error> {
+        match self.lookup(DefKey::InlineFunction(name), at)? {
+            DefValue::InlineFunction(_, form) => Ok(*form),
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn define_function(
+        &mut self,
+        name: SymId,
+        ty: TypeSpecId,
+        inline_form: Option<Object>,
+        at: SpanRef,
+    ) -> Result<(), Error> {
+        self.define_global(name, ty, at)?;
+        self.define(name, DefValue::Function(ty), at)?;
+        if let Some(form) = inline_form {
+            self.define(name, DefValue::InlineFunction(ty, form), at)?;
+        }
+        Ok(())
     }
 
     pub fn finish(self) -> PendingFile {
@@ -267,19 +427,101 @@ impl CompilerDefs {
         }
     }
 
-    /// Flag users of this definition as dirty.
-    fn invalidate_users(&mut self, key: DefKey, meta: DefMeta, build_id: u32) {
-        for user in meta.users.iter_ones() {
-            let info = &mut self.files[user.index()];
-            assert_ne!(info.last_build_id, build_id, "invalidated an already-built file");
-            info.dirty = true;
-            info.uses.retain(|usage| usage.key != key);
+    fn invalidate_users(
+        &mut self,
+        def: &mut Definition,
+        key: DefKey,
+        build_id: u32,
+        changed: impl Fn(&Definition, FileId) -> bool,
+    ) {
+        let mut invalidated = Vec::new();
+        for user in def.users.iter_ones() {
+            if changed(def, user) {
+                let info = &mut self.files[user.index()];
+                assert_ne!(info.last_build_id, build_id, "invalidated an already-built file");
+                info.dirty = true;
+                info.uses.retain(|usage| usage.key != key);
+                invalidated.push(user);
+            }
+        }
+        for user in invalidated {
+            def.users.clear(user);
         }
     }
 
-    /// Commit the definitions from a successfuly used compilation.
-    /// Note: this operation is atomic and can't fail or generate errors.
-    pub fn commit(&mut self, pending: PendingFile, heap: &Heap) {
+    fn withdraw(&mut self, file: FileId, key: DefKey, build_id: u32, project: &Project) {
+        let mut def = self.definitions.remove(&key).unwrap();
+        def.providers.retain(|p| p.file != file);
+        self.invalidate_users(&mut def, key, build_id, |def, user| {
+            let visible = project.visibility(user);
+            visible.get(file) && !def.visible(visible)
+        });
+        if def.providers.is_empty() {
+            def.value = None;
+            if def.users.iter_ones().next().is_none() {
+                return;
+            }
+        }
+        self.definitions.insert(key, def);
+    }
+
+    fn install(
+        &mut self,
+        file: FileId,
+        key: DefKey,
+        pending: PendingDefinition,
+        build_id: u32,
+        heap: &Heap,
+        project: &Project,
+    ) {
+        let mut def = self
+            .definitions
+            .remove(&key)
+            .unwrap_or_else(|| Definition::new(self.files.len()));
+        let already_provided = def.providers.iter().any(|p| p.file == file);
+        let unchanged = def.value.as_ref().is_some_and(|old| {
+            old.compatible(&pending.value)
+                || (already_provided
+                    && def.providers.len() == 1
+                    && old.equivalent(&pending.value, heap))
+        });
+
+        if unchanged {
+            if already_provided {
+                def.providers.retain(|p| p.file != file);
+            } else {
+                self.invalidate_users(&mut def, key, build_id, |def, user| {
+                    let visible = project.visibility(user);
+                    visible.get(file) && !def.visible(visible)
+                });
+            }
+        } else {
+            self.invalidate_users(&mut def, key, build_id, |def, user| {
+                let visible = project.visibility(user);
+                visible.get(file) || def.visible(visible)
+            });
+
+            // Only unvisited files can still have a conflicting definition here.
+            for p in def.providers.drain(..) {
+                if p.file != file {
+                    let previous = &mut self.files[p.file.index()];
+                    assert_ne!(previous.last_build_id, build_id);
+                    previous.dirty = true;
+                    previous.defs.retain(|&k| k != key);
+                }
+            }
+        }
+        def.providers.push(Provider {
+            file,
+            location: pending.location,
+        });
+        def.value = Some(pending.value);
+        self.definitions.insert(key, def);
+    }
+
+    /// Commit the definitions from a successfully compiled file. All checks
+    /// that can produce a compiler error have already happened.
+    pub fn commit(&mut self, pending: PendingFile, heap: &Heap, project: &Project) {
         let PendingFile {
             file,
             build_id,
@@ -288,69 +530,28 @@ impl CompilerDefs {
         } = pending;
         let info = &mut self.files[file.index()];
 
-        // Repopulate uses in case they come from somewhere else.
         for usage in info.uses.drain(..) {
-            self.definitions
-                .get_mut(&usage.key)
-                .unwrap()
-                .meta
-                .users
-                .clear(file);
-        }
-
-        // Invalidate users of definitions that disappeared.
-        for key in std::mem::take(&mut info.defs) {
-            if !definitions.contains_key(&key) {
-                let old = self.definitions.remove(&key).unwrap();
-                self.invalidate_users(key, old.meta, build_id);
+            if let Some(def) = self.definitions.get_mut(&usage.key) {
+                def.users.clear(file);
+                if def.value.is_none() && def.users.iter_ones().next().is_none() {
+                    self.definitions.remove(&usage.key);
+                }
             }
         }
 
+        for key in std::mem::take(&mut info.defs) {
+            if !definitions.contains_key(&key) {
+                self.withdraw(file, key, build_id, project);
+            }
+        }
         for (key, def) in definitions {
-            let old = self.definitions.remove(&key);
-            let meta = match old {
-                Some(old) if old.meta.definer == file && old.value.equivalent(&def.value, heap) => {
-                    // Keep the users, but replace the value and source location.
-                    old.meta
-                }
-                other => {
-                    if let Some(old) = other {
-                        // if the previous definition is a different file, invalidate that.
-                        // either the user removed it from there (good!) or not (compiler error!)
-                        // note: the compiler only accepts definitions if this file is not yet
-                        // compiled and may be dirty (eg: moving a definition down the dep graph)
-                        if old.meta.definer != file {
-                            let previous = &mut self.files[old.meta.definer.index()];
-                            previous.dirty = true;
-                            previous.defs.retain(|&k| k != key);
-                        }
-                        self.invalidate_users(key, old.meta, build_id);
-                    }
-                    DefMeta {
-                        definer: file,
-                        users: BitSet::new(self.files.len()),
-                    }
-                }
-            };
-
-            // update definitions
-            self.definitions.insert(
-                key,
-                Definition {
-                    location: def.location,
-                    value: def.value,
-                    meta,
-                },
-            );
+            self.install(file, key, def, build_id, heap, project);
             self.files[file.index()].defs.push(key);
         }
-
-        // update uses
         for usage in &uses {
             self.definitions
-                .get_mut(&usage.key)
-                .unwrap()
-                .meta
+                .entry(usage.key)
+                .or_insert_with(|| Definition::new(self.files.len()))
                 .users
                 .set(file);
         }
@@ -361,9 +562,12 @@ impl CompilerDefs {
     }
 
     pub fn gc_roots(&self) -> impl Iterator<Item = Value> + '_ {
-        self.definitions.values().map(|def| match def.value {
-            DefValue::Constant(obj) => obj.value,
-            DefValue::Macro(id) => Value::Closure(id),
-        })
+        self.definitions
+            .values()
+            .filter_map(|def| match def.value.as_ref()? {
+                DefValue::Constant(obj) | DefValue::InlineFunction(_, obj) => Some(obj.value),
+                DefValue::Macro(id) => Some(Value::Closure(*id)),
+                _ => None,
+            })
     }
 }
