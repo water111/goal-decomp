@@ -22,9 +22,8 @@ pub struct RegBank {
 /// Instruction kinds
 pub enum RaInstructionKind {
     Normal,
-    /// Move between register of the same class, can be omitted if
-    /// the source and destination are the same.
-    Copy,
+    /// Even without coalescing, omit a move if both registers end up the same.
+    Copy { coalesce: bool },
     /// Function call with given argument count.
     Call {
         args: u8,
@@ -898,7 +897,7 @@ fn coalesce(
     let mut scratch = BitSet::<Node>::new(merges.len());
 
     for (instr, node_instr) in input.instructions.iter().zip(nodes.instructions.iter()) {
-        if !matches!(instr.kind, RaInstructionKind::Copy) {
+        if !matches!(instr.kind, RaInstructionKind::Copy { coalesce: true }) {
             continue;
         }
 
@@ -1040,7 +1039,7 @@ pub fn allocate_registers(
             .dst
             .as_ref()
             .and_then(|x| ir_to_final(x, slots.dst, &mut merges));
-        let eliminated = matches!(instr.kind, RaInstructionKind::Copy) && (src[0] == dst);
+        let eliminated = matches!(instr.kind, RaInstructionKind::Copy { .. }) && (src[0] == dst);
         if !eliminated {
             for reg in src.iter().chain([&dst]).flatten().filter_map(hw) {
                 used |= reg.mask();

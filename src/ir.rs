@@ -44,17 +44,61 @@ pub enum IrReg {
     None,
 }
 
+#[derive(Clone, Copy)]
+pub struct LabelId(usize);
+
+pub enum BranchCondition {
+    GeZero(VRegId),
+    LtZero(VRegId),
+}
+
 #[derive(Default)]
 pub struct Function {
     pub name: Option<SymId>,
     pub regs: Vec<VRegDef>,
     pub code: Vec<Ir>,
+    labels: Vec<Option<usize>>,
+}
+
+impl Function {
+    pub fn new_label(&mut self) -> LabelId {
+        let id = LabelId(self.labels.len());
+        self.labels.push(None);
+        id
+    }
+
+    pub fn bind_label(&mut self, label: LabelId) {
+        let pos = &mut self.labels[label.0];
+        assert!(pos.is_none());
+        *pos = Some(self.code.len());
+    }
+
+    pub fn label_pos(&self, label: LabelId) -> usize {
+        self.labels[label.0].expect("unbound label")
+    }
+}
+
+pub enum AsmOperand {
+    VReg(VRegId),
+    Ee(ee::Operand),
+}
+
+pub fn gpr(reg: Gpr) -> AsmOperand {
+    AsmOperand::Ee(ee::Operand::Register(ee::gprr(reg)))
 }
 
 pub enum Ir {
     Copy(IrReg, IrReg),
-    // TODO: consider moving integer generation into the frontend and use asm.
-    Integer(VRegId, i16),
+    CopyNoCoalesce(IrReg, IrReg),
+    Asm(ee::Opcode, Box<[AsmOperand]>),
+    Branch {
+        condition: BranchCondition,
+        target: LabelId,
+        likely: bool,
+    },
+    Call(u8),
+    Integer(VRegId, i64),
+    Float(VRegId, f32),
     Symbol(VRegId, SymId),
     LoadGlobal(VRegId, SymId),
     StoreGlobal(SymId, VRegId),

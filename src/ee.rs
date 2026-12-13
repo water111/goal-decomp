@@ -884,7 +884,7 @@ pub enum ImmediateKind {
 }
 
 /// Vector floating point lane
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Lane {
     X,
     Y,
@@ -893,7 +893,7 @@ pub enum Lane {
 }
 
 /// An actual immediate value contained in an instruction.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Immediate {
     /// 16-bit value treated as a signed 16-bit integer.
     I16(i16),
@@ -990,7 +990,7 @@ pub enum OperandKind {
 }
 
 /// Contents of an operand used in instruction encoding/decoding.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Operand {
     Register(Register),
     Immediate(Immediate),
@@ -2663,8 +2663,13 @@ impl OperandInfo {
             (OperandKind::Register { kind: RegKind::Gpr, .. }, Operand::Register(Register::Gpr(r))) => {
                 u32::from(r.index())
             }
+            (OperandKind::Register { kind: RegKind::Fpr, .. }, Operand::Register(Register::Fpr(r))) => {
+                u32::from(r.index())
+            }
             (Kind(K::I16), Imm(Immediate::I16(n)))
+            | (Kind(K::BranchTarget), Imm(Immediate::BranchTarget(n)))
             | (Kind(K::AddrOffsetI16), Imm(Immediate::AddrOffsetI16(n))) => u32::from(*n as u16),
+            (Kind(K::ShiftAmount), Imm(Immediate::ShiftAmount(n))) if *n < 32 => u32::from(*n),
             (Kind(K::U16), Imm(Immediate::U16(n))) => u32::from(*n),
             _ => return None,
         };

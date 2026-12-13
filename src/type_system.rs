@@ -2,10 +2,9 @@
 //! There are both Types and TypeSpecs. A Type is a plain type like integer, string, function, etc.
 //! A TypeSpec contains more detail, like (pointer string) or (array function) or (function string integer).
 
-use crate::intern::{SymId, fnv64, fnv64_continue, sym};
+use crate::intern::{SymId, SymbolTable, fnv64, fnv64_continue, sym};
 use std::collections::BTreeMap;
 
-pub const FUNCTION_ALIGNMENT: usize = 16;
 pub const OBJECT_METHOD_COUNT: u8 = 9;
 pub const POINTER_SIZE: u8 = 4;
 pub const BASIC_ALIGNMENT: u8 = 8;
@@ -69,8 +68,49 @@ impl TypeSpecTable {
         id
     }
 
+    pub fn substitute_type(&mut self, id: TypeSpecId, receiver: SymId) -> TypeSpecId {
+        let spec = self.get(id);
+        if spec.base == sym!("_type_") {
+            return self.simple(receiver);
+        }
+        if spec.args.is_empty() && spec.behavior.is_none() {
+            return id;
+        }
+        let TypeSpec {
+            base,
+            mut args,
+            mut behavior,
+        } = spec.clone();
+        for arg in &mut args {
+            *arg = self.substitute_type(*arg, receiver);
+        }
+        if behavior == Some(sym!("_type_")) {
+            behavior = Some(receiver);
+        }
+        self.intern(base, &args, behavior)
+    }
+
     pub fn simple(&mut self, base: SymId) -> TypeSpecId {
         self.intern(base, &[], None)
+    }
+
+    pub fn format(&self, id: TypeSpecId, st: &SymbolTable) -> String {
+        let spec = self.get(id);
+        let name = st.lookup(spec.base);
+        if spec.args.is_empty() && spec.behavior.is_none() {
+            return name.to_owned();
+        }
+        let mut result = format!("({name}");
+        for &arg in &spec.args {
+            result.push(' ');
+            result.push_str(&self.format(arg, st));
+        }
+        if let Some(behavior) = spec.behavior {
+            result.push_str(" :behavior ");
+            result.push_str(st.lookup(behavior));
+        }
+        result.push(')');
+        result
     }
 
     pub fn get(&self, id: TypeSpecId) -> &TypeSpec {
@@ -204,7 +244,6 @@ impl Type {
             sym!("structure") | sym!("pair") => TypeKind::Structure(StructureType::default()),
             _ => parent.kind.clone(),
         };
-        let mut runtime = true;
         match &mut kind {
             TypeKind::Structure(s) => match name {
                 sym!("basic") => s.tag_offset = BASIC_TAG_OFFSET,
@@ -219,7 +258,6 @@ impl Type {
                         fields: Vec::new(),
                     });
                 }
-                runtime = false;
             }
             TypeKind::Value(v) => {
                 v.size = match name {
@@ -248,7 +286,7 @@ impl Type {
             kind,
             methods: parent.methods.clone(),
             heap_base: 0,
-            runtime,
+            runtime: true,
         })
     }
 

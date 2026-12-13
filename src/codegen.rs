@@ -1,28 +1,80 @@
-//! Register allocation and EE code generation for straight-line functions.
+//! Register allocation and EE code generation.
+use crate::allegro_hash_table::{AllegroHash, AllegroHashTable};
 use crate::containers::ArrayVec;
-use crate::ee::{Gpr, Immediate, Opcode, OpcodeTable, Operand, Register, gprr};
+use crate::ee::{
+    Gpr, Immediate, Opcode, OpcodeInfo, OpcodeTable, Operand, OperandKind, RegAccess, Register,
+    fprr, gprr,
+};
 use crate::intern::{SymId, SymbolTable};
-use crate::ir::{Function, Ir, IrReg};
+use crate::ir::{AsmOperand, BranchCondition, Function, Ir, IrReg};
 use crate::objectfile::*;
 use crate::regalloc::*;
-use crate::type_system::{FUNCTION_ALIGNMENT, OBJECT_METHOD_COUNT};
+use crate::type_system::{BASIC_ALIGNMENT, OBJECT_METHOD_COUNT};
 use std::collections::BTreeMap;
 
 impl Ir {
-    fn reg_info(&self) -> RaInstruction {
+    fn reg_info(&self, ops: &OpcodeTable) -> Result<RaInstruction, String> {
         use IrReg::VReg;
         let mut src = ArrayVec::new();
         let mut kind = RaInstructionKind::Normal;
         let dst = match self {
-            Ir::Copy(dst, from) => {
-                kind = RaInstructionKind::Copy;
+            Ir::Copy(dst, from) | Ir::CopyNoCoalesce(dst, from) => {
+                kind = RaInstructionKind::Copy {
+                    coalesce: matches!(self, Ir::Copy(..)),
+                };
                 src.push(from.clone());
                 Some(dst.clone())
             }
+            Ir::Asm(op, args) => {
+                let info = ops.info(*op);
+                if args.len() != info.operands.len() {
+                    return Err(format!("wrong operand count for {}", info.mips_name));
+                }
+                let mut dst = None;
+                for (arg, spec) in args.iter().zip(&info.operands) {
+                    let (reg, access) = match (arg, &spec.kind) {
+                        (AsmOperand::VReg(id), OperandKind::Register { access, .. }) => {
+                            (VReg(*id), access)
+                        }
+                        (
+                            AsmOperand::Ee(Operand::Register(r)),
+                            OperandKind::Register { access, .. },
+                        ) => (IrReg::Hreg(r.clone()), access),
+                        (AsmOperand::Ee(Operand::Immediate(_)), OperandKind::Immediate(_))
+                        | (AsmOperand::Ee(Operand::Fixed(_)), OperandKind::Fixed(_)) => continue,
+                        _ => return Err(format!("invalid operand for {}", info.mips_name)),
+                    };
+                    match access {
+                        // A conditional move updates its first source in place.
+                        RegAccess::Read | RegAccess::ReadWrite if src.iter().len() < 3 => src.push(reg),
+                        RegAccess::Write if dst.is_none() => dst = Some(reg),
+                        _ => {
+                            return Err(format!(
+                                "unsupported register access for {}",
+                                info.mips_name
+                            ));
+                        }
+                    }
+                }
+                dst
+            }
+            Ir::Call(args) => {
+                kind = RaInstructionKind::Call { args: *args };
+                src.push(IrReg::Hreg(gprr(Gpr::T9)));
+                Some(IrReg::Hreg(gprr(Gpr::RA)))
+            }
             Ir::Integer(dst, _)
+            | Ir::Float(dst, _)
             | Ir::Symbol(dst, _)
             | Ir::LoadGlobal(dst, _)
             | Ir::FunctionHi(dst, _) => Some(VReg(*dst)),
+            Ir::Branch {
+                condition: BranchCondition::GeZero(test) | BranchCondition::LtZero(test),
+                ..
+            } => {
+                src.push(VReg(*test));
+                None
+            }
             Ir::StoreGlobal(_, value) => {
                 src.push(VReg(*value));
                 None
@@ -32,11 +84,94 @@ impl Ir {
                 Some(VReg(*dst))
             }
         };
-        RaInstruction { src, dst, kind }
+        Ok(RaInstruction { src, dst, kind })
     }
 }
 
+fn find_basic_blocks(function: &Function) -> Vec<BasicBlock> {
+    let code = &function.code;
+    let mut starts = vec![0];
+    for (i, ir) in code.iter().enumerate() {
+        if let Ir::Branch { target, likely, .. } = ir {
+            assert!(i + 1 < code.len() && !matches!(code[i + 1], Ir::Branch { .. }));
+            starts.push(function.label_pos(*target));
+            starts.push(i + 2);
+            if *likely {
+                starts.push(i + 1);
+            }
+        }
+    }
+    starts.sort_unstable();
+    starts.dedup();
+
+    let mut blocks = Vec::new();
+    for (i, &start) in starts.iter().enumerate() {
+        let end = starts.get(i + 1).copied().unwrap_or(code.len());
+        blocks.push(BasicBlock {
+            instructions: start..end,
+            successors: ArrayVec::new(),
+        });
+    }
+
+    // The allocator expects unreachable blocks to have no successors.
+    // This is admittedly a bit awkward and might suggest that basic block
+    // finding was a part of another control flow analysis pass.
+    let mut visited = vec![false; blocks.len()];
+    let mut pending = vec![0];
+    while let Some(i) = pending.pop() {
+        if visited[i] {
+            continue;
+        }
+        visited[i] = true;
+        let block = &mut blocks[i];
+        let end = block.instructions.end;
+        let successors = &mut block.successors;
+        match &code[..end] {
+            // Only the taken path executes the slot of a likely branch.
+            [.., Ir::Branch { likely: true, .. }] => {
+                successors.push(i + 1);
+                successors.push(i + 2);
+            }
+            [.., Ir::Branch { target, likely, .. }, _] if !block.instructions.is_empty() => {
+                successors.push(starts.binary_search(&function.label_pos(*target)).unwrap());
+                if !likely {
+                    successors.push(i + 1);
+                }
+            }
+            _ if i + 1 < starts.len() => successors.push(i + 1),
+            _ => (),
+        }
+        pending.extend(successors.iter().copied());
+    }
+    blocks
+}
+
 impl RaInstructionOut {
+    fn asm_operands(&self, info: &OpcodeInfo, args: &[AsmOperand], out: &mut Vec<Operand>) {
+        out.clear();
+        let mut src = 0;
+        for (arg, spec) in args.iter().zip(&info.operands) {
+            // reg_info validated the operands and collected reads in this same order.
+            let operand = match &spec.kind {
+                OperandKind::Register { access, .. } => match access {
+                    RegAccess::Read | RegAccess::ReadWrite => {
+                        let reg = self.src(src);
+                        src += 1;
+                        reg
+                    }
+                    RegAccess::Write => self.dst(),
+                },
+                _ => {
+                    let AsmOperand::Ee(value) = arg else {
+                        unreachable!()
+                    };
+                    value.clone()
+                }
+            };
+            out.push(operand);
+        }
+    }
+
     fn src(&self, i: usize) -> Operand {
         Operand::Register(self.src[i].clone().expect("missing source register"))
     }
@@ -50,10 +185,43 @@ fn reg(r: Gpr) -> Operand {
     Operand::Register(gprr(r))
 }
 
+struct ConstantLoad {
+    instruction: u32,
+    function: u32,
+}
+
+impl ConstantLoad {
+    fn record<T: AllegroHash + PartialEq + Clone>(
+        self,
+        pool: &mut AllegroHashTable<T, Vec<Self>>,
+        value: &T,
+    ) {
+        if let Some(loads) = pool.lookup(value) {
+            loads.push(self);
+        } else {
+            pool.insert(value, vec![self]);
+        }
+    }
+
+    fn write(data: &mut Vec<u8>, loads: &[Self], bytes: &[u8]) -> Result<(), String> {
+        data.resize(data.len().next_multiple_of(bytes.len()), 0);
+        for load in loads {
+            let offset = i16::try_from(data.len() - load.function as usize)
+                .map_err(|_| "constant out of range of fp-relative load")?;
+            let pos = load.instruction as usize;
+            data[pos..pos + 2].copy_from_slice(&offset.to_le_bytes());
+        }
+        data.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
 struct SegmentBuilder<'a> {
     segment: &'a mut Segment,
     st: &'a SymbolTable,
     function_links: Vec<(u32, usize)>,
+    floats: AllegroHashTable<f32, Vec<ConstantLoad>>,
+    integers: AllegroHashTable<i64, Vec<ConstantLoad>>,
     types: BTreeMap<&'static str, usize>,
     symbols: BTreeMap<SymId, usize>,
 }
@@ -64,6 +232,8 @@ impl<'a> SegmentBuilder<'a> {
             segment: seg,
             st,
             function_links: Vec::new(),
+            floats: AllegroHashTable::new(),
+            integers: AllegroHashTable::new(),
             types: BTreeMap::new(),
             symbols: BTreeMap::new(),
         }
@@ -111,7 +281,7 @@ impl<'a> SegmentBuilder<'a> {
         Ok(())
     }
 
-    fn finish(self, function_offsets: &[u32]) {
+    fn finish(self, function_offsets: &[u32]) -> Result<(), String> {
         for (src_offset, id) in self.function_links {
             self.segment.split_pointers.push(SplitPointerLink {
                 src_offset,
@@ -120,9 +290,66 @@ impl<'a> SegmentBuilder<'a> {
                 lo_hi_word_offset: 1,
             });
         }
-        if !self.segment.data.is_empty() {
-            self.segment.data.extend_from_slice(&[0; 8]);
+        // The pool is stored in reverse Allegro hash table order.
+        let data = &mut self.segment.data;
+        for (value, loads) in self.floats.iter().rev() {
+            ConstantLoad::write(data, loads, &value.to_le_bytes())?;
         }
+        for (value, loads) in self.integers.iter().rev() {
+            ConstantLoad::write(data, loads, &value.to_le_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+struct StackFrame {
+    size: i16,
+    save_ra: bool,
+    save_fp: bool,
+    saved: u64,
+    gpr_base: i16,
+    fpr_base: i16,
+}
+
+impl StackFrame {
+    fn new(function: &Function, saved: u64) -> Self {
+        let save_ra = function.code.iter().any(|ir| matches!(ir, Ir::Call(_)));
+        let save_fp = function
+            .code
+            .iter()
+            .any(|ir| matches!(ir, Ir::Float(..) | Ir::Integer(..)));
+        let gpr_base = if save_ra || save_fp { 16 } else { 0 };
+        let fpr_base = gpr_base + (saved as u32).count_ones() as i16 * 16;
+        let size = fpr_base + (saved >> 32).count_ones() as i16 * 4;
+        Self {
+            size: (size + 15) & !15,
+            save_ra,
+            save_fp,
+            saved,
+            gpr_base,
+            fpr_base,
+        }
+    }
+
+    fn slots(mask: u32, base: i16, stride: i16) -> impl DoubleEndedIterator<Item = (u8, i16)> {
+        (0..32).filter_map(move |i| {
+            let bit = 1u32 << i;
+            if mask & bit == 0 {
+                return None;
+            }
+            // Count lower saved registers so reverse iteration uses the same slots.
+            let slot = (mask & (bit - 1)).count_ones() as i16;
+            Some((i, base + slot * stride))
+        })
+    }
+
+    fn gprs(&self) -> impl DoubleEndedIterator<Item = (Gpr, i16)> {
+        Self::slots(self.saved as u32, self.gpr_base, 16)
+            .map(|(i, offset)| (Gpr::from_index(i as usize).unwrap(), offset))
+    }
+
+    fn fprs(&self) -> impl DoubleEndedIterator<Item = (u8, i16)> {
+        Self::slots((self.saved >> 32) as u32, self.fpr_base, 4)
     }
 }
 
@@ -147,7 +374,7 @@ impl Codegen {
 
     fn start_function(&self, seg: &mut SegmentBuilder) -> u32 {
         let data = &mut seg.segment.data;
-        data.resize(data.len().next_multiple_of(FUNCTION_ALIGNMENT), 0);
+        data.resize(data.len().next_multiple_of(usize::from(BASIC_ALIGNMENT)), 0);
         seg.type_tag("function", OBJECT_METHOD_COUNT);
         seg.offset()
     }
@@ -157,41 +384,151 @@ impl Codegen {
             (Some(Register::Gpr(_)), Some(Register::Gpr(_))) => {
                 self.emit(seg, Opcode::Or, &[inst.dst(), inst.src(0), reg(Gpr::R0)])
             }
+            (Some(Register::Fpr(_)), Some(Register::Gpr(_))) => {
+                self.emit(seg, Opcode::Mtc1, &[inst.dst(), inst.src(0)])
+            }
+            (Some(Register::Gpr(_)), Some(Register::Fpr(_))) => {
+                self.emit(seg, Opcode::Mfc1, &[inst.dst(), inst.src(0)])
+            }
+            (Some(Register::Fpr(_)), Some(Register::Fpr(_))) => {
+                self.emit(seg, Opcode::Movs, &[inst.dst(), inst.src(0)])
+            }
             _ => Err("unsupported register kinds for copy".into()),
         }
+    }
+
+    fn prologue(&self, seg: &mut SegmentBuilder, frame: &StackFrame) -> Result<(), String> {
+        use Operand::Immediate as Imm;
+        if frame.size != 0 {
+            self.emit(seg, Opcode::Daddiu, &[reg(Gpr::SP), reg(Gpr::SP), Imm(Immediate::I16(-frame.size))])?;
+        }
+        if frame.save_ra {
+            self.emit(seg, Opcode::Sd, &[reg(Gpr::RA), Imm(Immediate::AddrOffsetI16(0)), reg(Gpr::SP)])?;
+        }
+        if frame.save_fp {
+            self.emit(seg, Opcode::Sd, &[reg(Gpr::FP), Imm(Immediate::AddrOffsetI16(8)), reg(Gpr::SP)])?;
+            self.emit(seg, Opcode::Or, &[reg(Gpr::FP), reg(Gpr::T9), reg(Gpr::R0)])?;
+        }
+        for (r, offset) in frame.gprs() {
+            self.emit(seg, Opcode::Sq, &[reg(r), reg(Gpr::SP), Imm(Immediate::I16(offset))])?;
+        }
+        for (r, offset) in frame.fprs() {
+            self.emit(seg, Opcode::Swc1, &[Operand::Register(fprr(r)), Imm(Immediate::I16(offset)), reg(Gpr::SP)])?;
+        }
+        Ok(())
+    }
+
+    fn epilogue(&self, seg: &mut SegmentBuilder, frame: &StackFrame) -> Result<(), String> {
+        use Operand::Immediate as Imm;
+        if frame.save_ra {
+            self.emit(seg, Opcode::Ld, &[reg(Gpr::RA), Imm(Immediate::AddrOffsetI16(0)), reg(Gpr::SP)])?;
+        }
+        if frame.save_fp {
+            self.emit(seg, Opcode::Ld, &[reg(Gpr::FP), Imm(Immediate::AddrOffsetI16(8)), reg(Gpr::SP)])?;
+        }
+        for (r, offset) in frame.gprs().rev() {
+            self.emit(seg, Opcode::Lq, &[reg(r), reg(Gpr::SP), Imm(Immediate::I16(offset))])?;
+        }
+        for (r, offset) in frame.fprs().rev() {
+            self.emit(seg, Opcode::Lwc1, &[Operand::Register(fprr(r)), Imm(Immediate::AddrOffsetI16(offset)), reg(Gpr::SP)])?;
+        }
+        self.emit(seg, Opcode::Jr, &[reg(Gpr::RA)])?;
+        if frame.size != 0 {
+            self.emit(seg, Opcode::Daddiu, &[reg(Gpr::SP), reg(Gpr::SP), Imm(Immediate::I16(frame.size))])?;
+        } else {
+            self.emit(seg, Opcode::Daddu, &[reg(Gpr::SP), reg(Gpr::SP), reg(Gpr::R0)])?;
+        }
+        seg.segment.data.extend_from_slice(&[0; 8]);
+        Ok(())
     }
 
     /// Return the byte offset of the function's first instruction in its segment.
     fn function(&self, seg: &mut SegmentBuilder, function: &Function) -> Result<u32, String> {
         use Operand::Immediate as Imm;
-        let instructions: Vec<_> = function.code.iter().map(Ir::reg_info).collect();
-        // TODO: find basic blocks
-        let block = BasicBlock {
-            instructions: 0..instructions.len(),
-            successors: ArrayVec::new(),
-        };
+        let instructions: Vec<_> = function
+            .code
+            .iter()
+            .map(|ir| ir.reg_info(&self.ops))
+            .collect::<Result<_, _>>()?;
+        let blocks = find_basic_blocks(function);
         let input = RegisterAllocationInput {
             instructions: &instructions,
             vregs: &function.regs,
-            blocks: &[block],
+            blocks: &blocks,
         };
-        let allocated = allocate_registers(&input, &self.alloc)?;
-        // TODO: save and restore callee-saved registers in the stack frame.
-        assert_eq!(allocated.saved, 0);
+        let mut allocated = allocate_registers(&input, &self.alloc)?;
+        let frame = StackFrame::new(function, allocated.saved);
 
         let entry = self.start_function(seg);
+        self.prologue(seg, &frame)?;
         assert_eq!(function.code.len(), allocated.instructions.len());
-        for (ir, inst) in function.code.iter().zip(&allocated.instructions) {
+        // Labels refer to IR positions, some of which may be removed.
+        let mut positions = Vec::with_capacity(function.code.len() + 1);
+        let mut word = 0i32;
+        for (i, inst) in allocated.instructions.iter_mut().enumerate() {
+            // Removing a redundant copy here would move the next instruction into the slot.
+            if i > 0 && matches!(function.code[i - 1], Ir::Branch { .. }) {
+                inst.eliminated = false;
+            }
+            positions.push(word);
+            if !inst.eliminated {
+                word += 1;
+            }
+        }
+        positions.push(word);
+
+        let mut operands = Vec::new();
+        for (i, (ir, inst)) in function
+            .code
+            .iter()
+            .zip(&allocated.instructions)
+            .enumerate()
+        {
             if inst.eliminated {
                 continue;
             }
             match ir {
-                Ir::Copy(..) => self.copy(seg, inst)?,
-                Ir::Integer(_, n) => {
+                Ir::Copy(..) | Ir::CopyNoCoalesce(..) => self.copy(seg, inst)?,
+                Ir::Asm(op, args) => {
+                    inst.asm_operands(self.ops.info(*op), args, &mut operands);
+                    self.emit(seg, *op, &operands)?;
+                }
+                Ir::Branch {
+                    condition,
+                    target,
+                    likely,
+                } => {
+                    let opcode = match (condition, likely) {
+                        (BranchCondition::GeZero(_), true) => Opcode::Bgezl,
+                        (BranchCondition::GeZero(_), false) => Opcode::Bgez,
+                        (BranchCondition::LtZero(_), true) => Opcode::Bltzl,
+                        (BranchCondition::LtZero(_), false) => Opcode::Bltz,
+                    };
+                    let delta = positions[function.label_pos(*target)] - (positions[i] + 1);
+                    let offset = i16::try_from(delta).map_err(|_| "branch target out of range")?;
+                    self.emit(seg, opcode, &[inst.src(0), Imm(Immediate::BranchTarget(offset))])?;
+                }
+                Ir::Call(_) => self.emit(seg, Opcode::Jalr, &[inst.dst(), inst.src(0)])?,
+                Ir::Float(..) | Ir::Integer(..) => {
+                    let load = ConstantLoad {
+                        instruction: seg.offset(),
+                        function: entry,
+                    };
+                    let op = match ir {
+                        Ir::Float(_, value) => {
+                            load.record(&mut seg.floats, value);
+                            Opcode::Lwc1
+                        }
+                        Ir::Integer(_, value) => {
+                            load.record(&mut seg.integers, value);
+                            Opcode::Ld
+                        }
+                        _ => unreachable!(),
+                    };
                     self.emit(
                         seg,
-                        Opcode::Daddiu,
-                        &[inst.dst(), reg(Gpr::R0), Imm(Immediate::I16(*n))],
+                        op,
+                        &[inst.dst(), Imm(Immediate::AddrOffsetI16(0)), reg(Gpr::FP)],
                     )?;
                 }
                 Ir::Symbol(_, name) => {
@@ -231,8 +568,7 @@ impl Codegen {
                 }
             }
         }
-        self.emit(seg, Opcode::Jr, &[reg(Gpr::RA)])?;
-        self.emit(seg, Opcode::Daddu, &[reg(Gpr::SP), reg(Gpr::SP), reg(Gpr::R0)])?;
+        self.epilogue(seg, &frame)?;
         Ok(entry)
     }
 
@@ -252,10 +588,10 @@ impl Codegen {
         for (i, function) in functions.iter().enumerate().rev() {
             offsets[i] = self.function(&mut main, function)?;
         }
-        main.finish(&offsets);
+        main.finish(&offsets)?;
         let mut top = SegmentBuilder::new(&mut object.segments[TOP_LEVEL_SEGMENT], st);
         self.function(&mut top, top_level)?;
-        top.finish(&offsets);
+        top.finish(&offsets)?;
         Ok(object.write())
     }
 }

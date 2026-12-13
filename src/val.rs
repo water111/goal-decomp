@@ -1,4 +1,5 @@
 //! Values produced by the GOAL frontend.
+use crate::ee::Gpr;
 use crate::intern::SymId;
 use crate::ir::VRegId;
 use crate::scheme_object::{Object, Symbol};
@@ -13,10 +14,12 @@ pub enum ValKind {
     None,
     Constant(Constant),
     Reg { reg: VRegId, settable: bool },
+    Hreg(Gpr),
     Symbol(SymId),
     Global(SymId),
     Lambda(Box<Lambda>),
-    // Address, Deref, Bitfield, Static
+    Deref { base: VRegId, offset: i16 },
+    // Address, Bitfield, Static
 }
 
 pub enum Constant {
@@ -45,7 +48,7 @@ impl Val {
 
     pub fn is_settable(&self) -> bool {
         match self.kind {
-            ValKind::Global(_) => true,
+            ValKind::Global(_) | ValKind::Deref { .. } => true,
             ValKind::Reg { settable, .. } => settable,
             _ => false,
         }

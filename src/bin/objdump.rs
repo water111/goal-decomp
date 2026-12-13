@@ -85,11 +85,7 @@ fn lui_ori_label_sw(
         [R(G(lui_reg)), _],
         [R(G(ori_dest)), R(G(ori_src)), _],
         [R(G(store_src)), _, R(G(Gpr::S7))],
-    ) = (
-        lui.operands.as_slice(),
-        ori.operands.as_slice(),
-        sw.operands.as_slice(),
-    )
+    ) = (lui.operands.as_slice(), ori.operands.as_slice(), sw.operands.as_slice())
     else {
         return None;
     };
@@ -318,7 +314,7 @@ fn disasm_func_word(
             out,
             "  {}",
             op_table.disasm_with_printer(&instr, |op| match op {
-                Operand::Immediate(Immediate::I16(_)) =>
+                Operand::Immediate(Immediate::I16(_) | Immediate::AddrOffsetI16(_)) =>
                     label_name((seg_idx as u8, byte_offset), &label_ids),
                 _ => op.to_string(),
             })
@@ -493,12 +489,7 @@ fn objdump(obj: &goalc::ObjectFile) {
     for &seg_idx in SEG_ORDER {
         let segment = &obj.segments[seg_idx];
         // segment name
-        writeln!(
-            out,
-            ".segment {}",
-            goalc::segment_nickname(seg_idx).unwrap()
-        )
-        .unwrap();
+        writeln!(out, ".segment {}", goalc::segment_nickname(seg_idx).unwrap()).unwrap();
         // type method counts - metadata associated with type-links
         for x in &segment.types {
             writeln!(out, ".type-methods {}, {}", x.name, x.num_methods).unwrap();
@@ -576,11 +567,7 @@ fn run() -> Result<(), String> {
     if rewrite {
         let bytes_out = file.write();
         if bytes_out != bytes {
-            eprintln!(
-                "verification failed {} / {} bytes",
-                bytes_out.len(),
-                bytes.len()
-            );
+            eprintln!("verification failed {} / {} bytes", bytes_out.len(), bytes.len());
             ret = Err("verification failed".to_owned());
         } else {
             println!("[PASS] {} bytes", bytes_out.len());

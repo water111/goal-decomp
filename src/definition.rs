@@ -319,14 +319,14 @@ impl DefinitionContext<'_> {
         self.define(name, DefValue::TypeParent(Some(parent)), at)
     }
 
-    /// Find the nearest visible, complete definition, starting with the type itself.
-    pub fn try_lookup_type_or_parent(
+    fn find_in_type_chain(
         &mut self,
         mut name: SymId,
         at: SpanRef,
-    ) -> Result<Option<&Type>, Error> {
+        mut matches: impl FnMut(&mut Self, SymId) -> bool,
+    ) -> Result<Option<SymId>, Error> {
         let mut seen = Vec::new();
-        while self.try_lookup_type(name, at).is_none() {
+        while !matches(self, name) {
             let Some(Some(parent)) = self.try_lookup_type_parent(name, at) else {
                 return Ok(None);
             };
@@ -336,6 +336,23 @@ impl DefinitionContext<'_> {
             }
             name = parent;
         }
+        Ok(Some(name))
+    }
+
+    pub fn is_subtype(&mut self, name: SymId, parent: SymId, at: SpanRef) -> Result<bool, Error> {
+        Ok(self.find_in_type_chain(name, at, |_, ty| ty == parent)?.is_some())
+    }
+
+    /// Find the nearest visible, complete definition, starting with the type itself.
+    pub fn try_lookup_type_or_parent(
+        &mut self,
+        name: SymId,
+        at: SpanRef,
+    ) -> Result<Option<&Type>, Error> {
+        let found = self.find_in_type_chain(name, at, |defs, ty| defs.try_lookup_type(ty, at).is_some())?;
+        let Some(name) = found else {
+            return Ok(None);
+        };
         // The loop already recorded this use.
         // TODO: we can probably find a way to avoid the double-lookup.
         match self.find(DefKey::Type(name)) {

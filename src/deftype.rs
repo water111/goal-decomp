@@ -1,4 +1,4 @@
-//! Compile-time handling of type definitions.
+//! Compile type definitions.
 use crate::definition::DefKey;
 use crate::frontend::FileCompiler;
 use crate::intern::{SymId, sym};
@@ -20,6 +20,8 @@ struct FieldOptions {
 
 #[derive(Default)]
 struct TypeOptions {
+    /// don't create runtime type.
+    c_type: bool,
     pad_inline_arrays: bool,
     align_inline: bool,
     heap_base: Option<u32>,
@@ -27,10 +29,10 @@ struct TypeOptions {
     documentation: Option<String>,
 }
 
-struct FieldLayout {
+pub(crate) struct FieldLayout {
     size: u32,
     align: u8,
-    stride: u32,
+    pub stride: u32,
 }
 
 impl FieldLayout {
@@ -232,7 +234,19 @@ impl FileCompiler<'_> {
         let name = args.next_e(&self.goos.heap)?;
         let id = name.symi_e()?;
         let mut parents = it(args.next_e(&self.goos.heap)?);
-        let fields = args.next(&self.goos.heap).transpose()?;
+        let start = args.p;
+        let mut fields = args.next(&self.goos.heap).transpose()?;
+        if let Some(list) = fields {
+            if list.keyword(&self.goos.st).is_some()
+                || it(list)
+                    .next(&self.goos.heap)
+                    .transpose()?
+                    .is_some_and(|x| x.keyword(&self.goos.st).is_some())
+            {
+                args = it(start);
+                fields = None;
+            }
+        }
         let mut ty = if let Some(root) = Type::new_root(id) {
             root
         } else {
@@ -272,7 +286,13 @@ impl FileCompiler<'_> {
         if ty.name == sym!("object") && ty.methods.len() != usize::from(OBJECT_METHOD_COUNT) {
             return Err(name.err(format!("object must have {OBJECT_METHOD_COUNT} methods")));
         }
-        // TODO: emit runtime type creation, inspector and field accessors.
+        if ty.runtime && !opts.c_type {
+            let parent = ty
+                .parent
+                .ok_or_else(|| name.err("runtime type needs a parent"))?;
+            self.create_type(id, parent, ty.flags(), name)?;
+        }
+        // TODO: emit inspector and field accessors.
         let key = DefKey::Type(ty.name);
         self.defs.define_type(ty, name.span_e()?)?;
         if let Some(doc) = opts.documentation {
@@ -373,6 +393,7 @@ impl FileCompiler<'_> {
                     sym!(":align-inline") => {
                         opts.align_inline = rest.next_e(&self.goos.heap)?.bool_e()?
                     }
+                    sym!(":c-type") => opts.c_type = rest.next_e(&self.goos.heap)?.bool_e()?,
                     sym!(":runtime-type") => ty.runtime = rest.next_e(&self.goos.heap)?.bool_e()?,
                     sym!(":dynamic-size") => {
                         let TypeKind::Structure(s) = &mut ty.kind else {
@@ -384,10 +405,7 @@ impl FileCompiler<'_> {
                         let doc = rest.next_e(&self.goos.heap)?.str_e()?;
                         opts.documentation = Some(self.goos.heap.strings.get(doc).to_owned());
                     }
-                    sym!(":inspector")
-                    | sym!(":allow-array-access")
-                    | sym!(":c-type")
-                    | sym!(":inline-new") => {
+                    sym!(":inspector") | sym!(":allow-array-access") | sym!(":inline-new") => {
                         // TODO: use these options during code generation.
                         rest.next_e(&self.goos.heap)?;
                     }
@@ -558,7 +576,7 @@ impl FileCompiler<'_> {
         Ok((name, ty, opts))
     }
 
-    fn field_layout(
+    pub(crate) fn field_layout(
         &mut self,
         ty: TypeSpecId,
         inline: bool,
