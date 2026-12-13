@@ -2,11 +2,70 @@
 
 ## Projects
 
-A GOAL project tells the compiler how to compile a group of files. It is a list of files and their dependencies. This is a coarse graph at the file level.
+The project file specifies the list of files, libraries, and packages in a project and their dependencies. These dependencies are enforced by the compiler. An error is generated if you try to use something in a file you don't depend on.
+
+There are two types of nodes in the project graph:
+- Source file. These are represented by a string, with no extension or folder. For example `"math"` refers to `math.gc`.
+- Library. A collection of files and libraries.
+
+Libraries can be either `package` or `library`. They mostly work the same way, except when generating packages. When building a package, the compiler will recursively include libraries, but not packages.
+
+Consider a project with three packages: `kernel`, `engine`, and `level`. The engine depends on the kernel, and the level depends on both the engine and the kernel. We want to be able to unload one leve and load another while keeping the engine and kernel loaded.  If all three were plain libraries, the engine package would contain kernel files and the level package would contain kernel files too, leading to kernel being loaded multiple times.
+
+To solve this, we can mark kernel and engine as packages, so the compiler excludes their files from the level package, but still knows they are dependencies for compiling.
+
+Generally, you should produce packages from `package` targets. When targets exist as both packages and libraries, the package variant has a `p` suffix.
+
+At first, this seems like it can be restrictive. To get packaging correct, you'll have to make all level code depend on the entire `engine` package. Does this mean that all level code has to be rebuilt on any engine change? No. There's a more detailed dependency graph maintained internally by the compiler for incremental builds which will rebuild the minimal number of level files. The project graph only decides initial compilation order (before the detailed graph is built), packaging, and runtime loading order. Runtime loading order and compilation order are the same.
+
+The syntax of a dependency is either:
+- `"filename"`
+- `("filename" &rest deps)`
+- `library-or-package-name`
+
+Declaring a package is `(package name &rest deps)` and library is `(library name &rest deps)`.
+The first time a file appears, it should have its dependencies listed.
+
+Example
+
+```
+(package kernel
+  "gcommon" ;; depends on nothing
+  ("gkernel-h" "gcommon") ;; gkernel-h depends on gcommon
+  ("gkernel" "gkernel-h") ;; gkernel depends on gkernel-h and therefore gcommon
+  )
+
+;; produces KERNEL.CGO
+```
+Note that you can define things inline:
+```
+(package engine
+  "types-h"
+
+  ;; the math library
+  (library math
+    ("math" "types-h")
+    ("vector-h" "math")
+    ("matrix-h" "vector-h")
+    ("vector" "vector-h")
+    ("matrix" "matrix-h" "vector"))
+    
+  (library foo
+    ("bar" math)))
+```
+
 
 ## The Compiler
 
 The compiler is an interactive, long-running program. It has an interactive prompt to control compilation but can also run from EMACS.
+
+## Compiler Forms
+
+There are some expressions that can be entered at the compiler REPL to control the compiler.
+
+### `(m target...)`
+Make a target. The target can be either a file, specified as a string of the filename with no extension or folder. For example `(m "gcommon")` will make `kernel/gcommon.gc`.
+
 
 ## Language Basics
 

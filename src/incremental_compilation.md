@@ -13,7 +13,7 @@ When compiling any file for any reason, we iterate over its dependencies, find d
 The rough process for each file is:
 - Check if file has changed on disk. If so, try reading it.
 - If reading fails, stop here and present error. Restarting will still see the change and continue. (or, if the user reverts their change, it will continue correctly).
-- If reading succeeds, the reader stores the code and increments the version. Set the dirty flag to indicate we haven't compiled the newly read code yet.
+- If reading succeeds, the reader stores the contents and increments the version. Set the dirty flag to indicate we haven't compiled the newly read code yet. Currently the reader doesn't store the parsed code, but we may reconsider this.
 - Try compiling the file.
   - If it fails, stop here, we'll try again due to the dirty flag.
   - If we use a definition in one of our dependencies -- this is safe and fine, we've already scanned it and confirmed it's not dirty.

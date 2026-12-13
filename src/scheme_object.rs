@@ -87,6 +87,21 @@ pub struct Error {
     pub loc: Option<SpanRef>,
 }
 
+impl From<&str> for Error {
+    fn from(err: &str) -> Self {
+        Self {
+            err: err.to_owned(),
+            loc: None,
+        }
+    }
+}
+
+impl From<String> for Error {
+    fn from(err: String) -> Self {
+        Self { err, loc: None }
+    }
+}
+
 impl Value {
     pub fn truthy(&self) -> bool {
         if let Value::Symbol(Symbol::Interned(s)) = self {
@@ -212,6 +227,22 @@ pub struct Parameters {
     pub plain: Vec<Symbol>,
     pub key: Vec<KeywordParam>,
     pub rest: Option<Symbol>,
+}
+
+impl Parameters {
+    pub fn scheme_equal(&self, other: &Parameters, heap: &Heap) -> bool {
+        self.plain == other.plain
+            && self.rest == other.rest
+            && self.key.len() == other.key.len()
+            && self.key.iter().zip(&other.key).all(|(a, b)| {
+                a.name == b.name
+                    && match (a.default_value, b.default_value) {
+                        (Some(x), Some(y)) => x.value.scheme_equal(&y.value, heap),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            })
+    }
 }
 
 /// Arena-allocated and GC'd closure.
@@ -429,8 +460,12 @@ impl Heap {
 
     /// Collect garbage.
     pub fn gc(&mut self) {
+        self.gc_with_roots(std::iter::empty());
+    }
+
+    pub fn gc_with_roots(&mut self, roots: impl Iterator<Item = Value>) {
         // MARK - flag all known-live objects.
-        let mut work: Vec<Value> = Vec::new();
+        let mut work: Vec<Value> = roots.collect();
         work.extend(self.pairs.roots().map(Value::Pair));
         work.extend(self.strings.roots().map(Value::String));
         work.extend(self.envs.roots().map(Value::Env));
@@ -637,4 +672,68 @@ impl Parameters {
             || self.key.iter().any(|k| k.name == name)
             || self.rest.map_or(false, |r| r == name)
     }
+}
+
+impl SpanRef {
+    pub fn err(&self, err: impl Into<String>) -> Error {
+        Error {
+            err: err.into(),
+            loc: Some(*self),
+        }
+    }
+}
+
+pub struct ListIterator {
+    pub p: Object,
+}
+
+impl ListIterator {
+    pub fn new(p: Object) -> Self {
+        Self { p }
+    }
+
+    pub fn next(&mut self, heap: &Heap) -> Option<Result<Object, Error>> {
+        match &self.p.value {
+            Value::EmptyList => None,
+            Value::Pair(p) => {
+                let p = heap.pairs.get(*p);
+                self.p = p.cdr;
+                Some(Ok(p.car))
+            }
+            _ => Some(Err(self.p.err("Unexpected improper list"))),
+        }
+    }
+
+    pub fn next_e(&mut self, heap: &Heap) -> Result<Object, Error> {
+        if let Some(next) = self.next(heap) {
+            next
+        } else {
+            Err(self.p.err("Unexpected end of list"))
+        }
+    }
+
+    pub fn ended_e(&self) -> Result<(), Error> {
+        if self.ended() {
+            Ok(())
+        } else {
+            Err(self.p.err("expected end of list"))
+        }
+    }
+
+    pub fn ended(&self) -> bool {
+        matches!(self.p.value, Value::EmptyList)
+    }
+
+    pub fn collect_exact<const N: usize>(&mut self, heap: &Heap) -> Result<[Object; N], Error> {
+        let mut items = [Object::empty_list(); N];
+        for slot in &mut items {
+            *slot = self.next_e(heap)?;
+        }
+        self.ended_e()?;
+        Ok(items)
+    }
+}
+
+pub fn it(obj: Object) -> ListIterator {
+    ListIterator::new(obj)
 }

@@ -1,4 +1,4 @@
-// This file implements hash-tables that have the same ordering behavior as ALLEGRO COMMON LISP.
+//! This file implements hash-tables that have the same ordering behavior as ALLEGRO COMMON LISP.
 
 /// Allegro hash for fixnums (29-bit integer).
 /// Bits 23-29 do not influence the output at all, this is a bad hash.

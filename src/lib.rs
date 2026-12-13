@@ -14,6 +14,8 @@ mod containers;
 mod ir;
 mod project;
 mod definition;
+mod frontend;
+pub mod compiler;
 // mod regalloc_debug;
 
 pub mod goos;

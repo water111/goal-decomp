@@ -1,3 +1,5 @@
+//! This file has containers and related traits.
+
 use std::marker::PhantomData;
 
 pub struct ArrayVec<T, const N: usize> {

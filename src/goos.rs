@@ -1,50 +1,22 @@
 use crate::intern::{SymId, SymbolTable, sym};
 use crate::read::{FileId, FilePath, Reader, SpanRef};
 use crate::scheme_object::{
-    Closure, ClosureId, EnvId, Environment, Error, Heap, KeywordParam, Object, PairId, Parameters,
-    Symbol, Value,
+    Closure, ClosureId, EnvId, Environment, Error, Heap, KeywordParam, ListIterator, Object,
+    PairId, Parameters, Symbol, Value, it,
 };
 use std::path::PathBuf;
 
 pub struct Goos {
     pub want_exit: bool,
-    reader: Reader,
+    pub reader: Reader,
     pub heap: Heap,
-    st: SymbolTable,
+    pub st: SymbolTable,
     repl_file: FileId,
     root_env: EnvId,
     next_gensym: u64,
 }
 
-pub struct ListIterator {
-    p: Object,
-}
-
 impl ListIterator {
-    pub fn new(p: Object) -> Self {
-        Self { p }
-    }
-
-    pub fn next(&mut self, heap: &Heap) -> Option<Result<Object, Error>> {
-        match &self.p.value {
-            Value::EmptyList => None,
-            Value::Pair(p) => {
-                let p = heap.pairs.get(*p);
-                self.p = p.cdr;
-                Some(Ok(p.car))
-            }
-            _ => Some(Err(self.p.err("Unexpected improper list"))),
-        }
-    }
-
-    pub fn next_e(&mut self, heap: &Heap) -> Result<Object, Error> {
-        if let Some(next) = self.next(heap) {
-            next
-        } else {
-            Err(self.p.err("Unexpected end of list"))
-        }
-    }
-
     pub fn next_eval(&mut self, goos: &mut Goos, env: EnvId) -> Option<Result<Object, Error>> {
         let next = self.next(&goos.heap)?;
         Some(next.and_then(|obj| goos.eval(&obj, env)))
@@ -56,27 +28,6 @@ impl ListIterator {
         } else {
             Err(self.p.err("Unexpected end of list"))
         }
-    }
-
-    pub fn ended_e(&self) -> Result<(), Error> {
-        if self.ended() {
-            Ok(())
-        } else {
-            Err(self.p.err("expected end of list"))
-        }
-    }
-
-    pub fn ended(&self) -> bool {
-        matches!(self.p.value, Value::EmptyList)
-    }
-
-    pub fn collect_exact<const N: usize>(&mut self, heap: &Heap) -> Result<[Object; N], Error> {
-        let mut items = [Object::empty_list(); N];
-        for slot in &mut items {
-            *slot = self.next_e(heap)?;
-        }
-        self.ended_e()?;
-        Ok(items)
     }
 
     pub fn collect_exact_eval<const N: usize>(
@@ -91,10 +42,6 @@ impl ListIterator {
         self.ended_e()?;
         Ok(items)
     }
-}
-
-fn it(obj: Object) -> ListIterator {
-    ListIterator::new(obj)
 }
 
 struct ListBuilder {
@@ -164,7 +111,7 @@ const STANDARD_LIB: &str = include_str!("scommon.gs");
 impl Goos {
     pub fn new(root_path: PathBuf) -> Result<Self, String> {
         let mut reader = Reader::new(root_path);
-        let repl_file = reader.intern_file(&FilePath::Virtual("repl".to_owned()));
+        let repl_file = reader.intern_file(&FilePath::Virtual("goos-repl".to_owned()));
         let mut heap = Heap::new();
         let mut root_env = Environment::new(None);
         for s in [sym!("#f"), sym!("#t")] {
@@ -190,9 +137,12 @@ impl Goos {
 
         let path = FilePath::Relative(PathBuf::from("scommon.gs"));
         let id = goos.reader.intern_file(&path);
-        let code = goos
-            .reader
-            .update_file_contents(id, STANDARD_LIB.to_owned(), &mut goos.heap, &mut goos.st)?;
+        let code = goos.reader.update_file_contents(
+            id,
+            STANDARD_LIB.to_owned(),
+            &mut goos.heap,
+            &mut goos.st,
+        )?;
         goos.eval_body(code.code, goos.root_env)
             .map_err(|e| format!("{}\n{}", e.err, goos.reader.format_err_span(&e.loc)))?;
         Ok(goos)

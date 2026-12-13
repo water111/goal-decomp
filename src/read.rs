@@ -6,10 +6,10 @@ use crate::scheme_object::{Heap, Symbol, Value};
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Identifier for a file. These are stable for the lifetime of the compiler.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct FileId(u16);
 
 /// Counter for a file's revision. Increments each time a file is reloaded.
@@ -325,9 +325,7 @@ fn atom_to_int_as_hex(bytes: &[u8]) -> Option<Result<u64, &'static str>> {
                 return Some(Err("hex constant overflow"));
             };
             let Some(y) = hex_char_to_integer(bytes[i]) else {
-                return Some(Err(
-                    "invalid character in hex constant. Expected 0-9, a-f, or A-F",
-                ));
+                return Some(Err("invalid character in hex constant. Expected 0-9, a-f, or A-F"));
             };
             ret = x + y;
         }
@@ -349,9 +347,7 @@ fn atom_to_int_as_binary(bytes: &[u8]) -> Option<Result<u64, &'static str>> {
                 return Some(Err("binary constant overflow"));
             };
             let Some(y) = binary_char_to_integer(bytes[i]) else {
-                return Some(Err(
-                    "invalid character in binary constant. Expected only 0 or 1.",
-                ));
+                return Some(Err("invalid character in binary constant. Expected only 0 or 1."));
             };
             ret = x + y;
         }
@@ -864,6 +860,10 @@ impl Reader {
         }
     }
 
+    pub fn num_files(&self) -> usize {
+        self.files.len()
+    }
+
     /// Get a &File from its FileId.
     pub fn file(&self, id: FileId) -> &File {
         &self.files[id.0 as usize]
@@ -913,6 +913,20 @@ impl Reader {
         }
     }
 
+    /// Read file from disk, return (contents, changed)
+    pub fn read_from_disk(&mut self, id: FileId) -> Result<(String, bool), String> {
+        let file = self.file(id);
+        if let FilePath::Relative(p) = &file.path {
+            let full_path = self.root_path.join(p);
+            let file_contents = std::fs::read_to_string(&full_path)
+                .map_err(|x| format!("failed to read {}: {x}", full_path.display()))?;
+            let changed = file_contents != file.contents;
+            Ok((file_contents, changed))
+        } else {
+            Err("Not a real file.".to_owned())
+        }
+    }
+
     /// Re-read a file from disk and parse it, incrementing revision.
     /// This currently updates the revision even if the file hasn't changed.
     /// If parsing fails, returns the error and doesn't modify the file.
@@ -922,15 +936,8 @@ impl Reader {
         heap: &mut Heap,
         st: &mut SymbolTable,
     ) -> Result<ReadResult, String> {
-        let file = self.file(id);
-        if let FilePath::Relative(p) = &file.path {
-            let full_path = self.root_path.join(p);
-            let file_contents = std::fs::read_to_string(&full_path)
-                .map_err(|x| format!("failed to read {}: {x}", full_path.display()))?;
-            self.update_file_contents(id, file_contents, heap, st)
-        } else {
-            Err("Not a real file.".to_owned())
-        }
+        let contents = self.read_from_disk(id)?;
+        self.update_file_contents(id, contents.0, heap, st)
     }
 
     fn parse(
@@ -958,7 +965,9 @@ impl Reader {
             let tok = next_token(source, pos)?;
             match tok.kind {
                 TokenKind::OpenParen => stack.push_list(tok.span.0),
-                TokenKind::CloseParen => stack.pop_list(heap, tok.span.clone(), file_id, revision)?,
+                TokenKind::CloseParen => {
+                    stack.pop_list(heap, tok.span.clone(), file_id, revision)?
+                }
                 TokenKind::Dot => stack.push_dot(tok.span.clone())?,
                 TokenKind::Quote => stack.push_quote(intern(&tok, "quote", st), tok.span.0),
                 TokenKind::QuasiQuote => {
@@ -988,6 +997,64 @@ impl Reader {
             pos = tok.span.1 as usize;
         }
     }
+
+    /// Find all files with the given extensionu.
+    pub fn find_files(
+        &self,
+        extension: &str,
+    ) -> Result<BTreeMap<String, Vec<PathBuf>>, String> {
+        fn visit(
+            root: &Path,
+            dir: &Path,
+            extension: &str,
+            result: &mut BTreeMap<String, Vec<PathBuf>>,
+        ) -> Result<(), String> {
+            let entries = std::fs::read_dir(dir)
+                .map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+
+            for entry in entries {
+                let entry =
+                    entry.map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?;
+
+                let path = entry.path();
+                let ty = entry
+                    .file_type()
+                    .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+
+                if ty.is_dir() {
+                    visit(root, &path, extension, result)?;
+                } else if ty.is_file() && path.extension().is_some_and(|x| x == extension) {
+                    let stem = path
+                        .file_stem()
+                        .and_then(|x| x.to_str())
+                        .ok_or_else(|| format!("invalid filename: {}", path.display()))?;
+
+                    let relative = path.strip_prefix(root).unwrap().to_owned();
+
+                    result.entry(stem.to_owned()).or_default().push(relative);
+                }
+            }
+
+            Ok(())
+        }
+
+        let mut result = BTreeMap::new();
+        visit(&self.root_path, &self.root_path, extension, &mut result)?;
+        for paths in result.values_mut() {
+            paths.sort();
+        }
+
+        Ok(result)
+    }
+}
+
+impl crate::containers::Idx for FileId {
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+    fn new(index: usize) -> Self {
+        FileId(index as u16)
+    }
 }
 
 #[cfg(test)]
@@ -1016,19 +1083,10 @@ mod tests {
         assert_eq!(atom_to_int("0".as_bytes()), si(0));
         assert_eq!(atom_to_int("1".as_bytes()), si(1));
         assert_eq!(atom_to_int("-3".as_bytes()), si(-3));
-        assert_eq!(
-            atom_to_int("9223372036854775807".as_bytes()),
-            si(9223372036854775807)
-        );
+        assert_eq!(atom_to_int("9223372036854775807".as_bytes()), si(9223372036854775807));
         assert!(atom_to_int("9223372036854775808".as_bytes()).is_some_and(|x| x.is_err()));
-        assert_eq!(
-            atom_to_int("-9223372036854775807".as_bytes()),
-            si(-9223372036854775807)
-        );
-        assert_eq!(
-            atom_to_int("-9223372036854775808".as_bytes()),
-            si(-9223372036854775808)
-        );
+        assert_eq!(atom_to_int("-9223372036854775807".as_bytes()), si(-9223372036854775807));
+        assert_eq!(atom_to_int("-9223372036854775808".as_bytes()), si(-9223372036854775808));
         assert!(atom_to_int("-9223372036854775809".as_bytes()).is_some_and(|x| x.is_err()));
         assert_eq!(atom_to_int("1a".as_bytes()), None);
 
@@ -1037,10 +1095,7 @@ mod tests {
         assert_eq!(atom_to_int("#x0001C".as_bytes()), ui(28));
         assert_eq!(atom_to_int("#x0".as_bytes()), ui(0));
         assert_eq!(atom_to_int("#xffffffffffffffff".as_bytes()), ui(u64::MAX));
-        assert_eq!(
-            atom_to_int("#xfffffffffffffffE".as_bytes()),
-            ui(u64::MAX - 1)
-        );
+        assert_eq!(atom_to_int("#xfffffffffffffffE".as_bytes()), ui(u64::MAX - 1));
         assert_eq!(atom_to_int("#x".as_bytes()), None);
         assert!(atom_to_int("#xg".as_bytes()).is_some_and(|x| x.is_err()));
         assert!(atom_to_int("#x10000000000000000".as_bytes()).is_some_and(|x| x.is_err()));

@@ -1,3 +1,4 @@
+//! This file defines the EE register, instructions, encoders, and decoders.
 use core::fmt;
 use std::{collections::BTreeMap, fmt::Write};
 
