@@ -62,7 +62,7 @@ impl FileCompiler<'_> {
     fn check_type_name(&mut self, name: SymId, at: Object) -> Result<(), Error> {
         let type_name = self.goos.st.intern("type");
         if self.defs.try_lookup_global(name, at.span_e()?) != Some(self.specs.simple(type_name)) {
-            return Err(at.err(format!("unknown type {}", self.goos.st.lookup(name))));
+            return Err(at.err(format!("type {} is undefined.", self.goos.st.lookup(name))));
         }
         Ok(())
     }
@@ -127,26 +127,26 @@ impl FileCompiler<'_> {
     pub fn defenum(&mut self, mut args: ListIterator) -> Result<(), Error> {
         let name = args.next_e(&self.goos.heap)?;
         let members = args.next_e(&self.goos.heap)?;
-        let mut parent = self.goos.st.intern("integer");
+        let mut parent = Object::make_symbol(self.goos.st.intern("integer"), name.span_e()?);
         let mut bit_list = false;
         let mut min = None;
         let mut max = None;
         while let Some(key) = args.next(&self.goos.heap) {
             let key = key?;
             match key.symi_e()? {
-                sym!(":type") => parent = args.next_e(&self.goos.heap)?.symi_e()?,
+                sym!(":type") => parent = args.next_e(&self.goos.heap)?,
                 sym!(":bit-list") => bit_list = args.next_e(&self.goos.heap)?.bool_e()?,
                 sym!(":min") => min = Some(args.next_e(&self.goos.heap)?),
                 sym!(":max") => max = Some(args.next_e(&self.goos.heap)?),
                 _ => return Err(key.err("unsupported defenum option")),
             }
         }
-        let ty = self.defs.lookup_type(parent, name.span_e()?)?;
+        let ty = self.defs.lookup_type(&self.goos.st, parent.symi_e()?, parent.span_e()?)?;
         let base = ty
             .kind
             .value_type()
             .filter(|v| v.integer)
-            .ok_or_else(|| name.err("expected an integer enum parent"))?;
+            .ok_or_else(|| parent.err("expected an integer enum parent"))?;
         let methods = ty.methods.clone();
         let bits = base.size * 8;
         if bits > 64 {
@@ -217,7 +217,7 @@ impl FileCompiler<'_> {
         self.defs.define_type(
             Type {
                 name: name.symi_e()?,
-                parent: Some(parent),
+                parent: Some(parent.symi_e()?),
                 kind: TypeKind::Enum(EnumType {
                     base,
                     bit_list,
@@ -253,7 +253,7 @@ impl FileCompiler<'_> {
             root
         } else {
             let parent = parents.next_e(&self.goos.heap)?;
-            let parent = self.defs.lookup_type(parent.symi_e()?, parent.span_e()?)?;
+            let parent = self.defs.lookup_type(&self.goos.st, parent.symi_e()?, parent.span_e()?)?;
             Type::new_child(id, parent, fields.is_some())
                 .ok_or_else(|| name.err("invalid bit-field parent"))?
         };
@@ -685,7 +685,7 @@ impl FileCompiler<'_> {
         let name = self.specs.get(ty).base;
         let at = form.span_e()?;
         if inline {
-            let t = self.defs.lookup_type(name, at)?;
+            let t = self.defs.lookup_type(&self.goos.st, name, at)?;
             let TypeKind::Structure(s) = &t.kind else {
                 return Err(form.err("only structures may be inline"));
             };
@@ -810,7 +810,7 @@ impl FileCompiler<'_> {
                 let name = step.symi_e()?;
                 let t = self
                     .defs
-                    .lookup_type(self.specs.get(field.ty).base, step.span_e()?)?;
+                    .lookup_type(&self.goos.st, self.specs.get(field.ty).base, step.span_e()?)?;
                 let TypeKind::Structure(sub) = &t.kind else {
                     return Err(step.err("expected inline structure"));
                 };

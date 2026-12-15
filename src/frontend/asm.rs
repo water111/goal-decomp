@@ -3,6 +3,7 @@ use super::*;
 pub(super) enum Asm {
     Move,
     Binary(Opcode),
+    RegisterBinary(Opcode),
     Memory(Opcode),
     BranchZero,
     BranchSign(fn(VRegId) -> BranchCondition),
@@ -15,6 +16,8 @@ impl Asm {
             sym!("m") => Self::Move,
             sym!("add") => Self::Binary(Opcode::Daddu),
             sym!("sub") => Self::Binary(Opcode::Dsubu),
+            sym!("sub.w") => Self::RegisterBinary(Opcode::Subu),
+            sym!("sl.w") => Self::RegisterBinary(Opcode::Sllv),
             sym!("l.b") => Self::Memory(Opcode::Lb),
             sym!("l.bu") => Self::Memory(Opcode::Lbu),
             sym!("l.h") => Self::Memory(Opcode::Lh),
@@ -101,6 +104,21 @@ impl FileCompiler<'_> {
         Ok((reg, ty))
     }
 
+    fn asm_src(&self, arg: Object) -> Result<AsmOperand, Error> {
+        let name = arg.sym_e()?;
+        if let Some(local) = self.lookup_local(name)
+            && let ValKind::Reg { reg, .. } = local.kind
+        {
+            return Ok(VReg(reg));
+        }
+        if let Symbol::Interned(id) = name
+            && let Some(reg) = Gpr::from_name(self.goos.st.lookup(id))
+        {
+            return Ok(gpr(reg));
+        }
+        Err(arg.err("expected a register variable or GPR name"))
+    }
+
     pub(super) fn compile_asm(
         &mut self,
         op: Asm,
@@ -115,6 +133,11 @@ impl FileCompiler<'_> {
                 let value = self.compile_form(src, false)?;
                 self.move_to(IrReg::VReg(dst), value, true, form)?;
                 return Ok(self.none());
+            }
+            Asm::RegisterBinary(op) => {
+                let [a, b] = args.collect_exact(&self.goos.heap)?;
+                let dst = VReg(self.asm_reg(first)?.0);
+                Ir::Asm(op, [dst, self.asm_src(a)?, self.asm_src(b)?].into())
             }
             Asm::Binary(op) => {
                 let [a, b] = args.collect_exact(&self.goos.heap)?;

@@ -307,14 +307,21 @@
 
 (defmacro handle->process (value)
   "Convert a handle to a process. If the process no longer exists, returns #f."
-  ;; TODO try cleaning this up??
-  `(let ((the-handle (the handle ,value)))
-     (and (-> the-handle process) 
-          (let ((proc (-> (-> the-handle process))))
-            (let ((resolved (if (= (-> the-handle pid) (-> proc pid)) 
-                                proc)))
-              (let ((unused resolved)))
-              resolved)))))
+  (with-gensyms (the-handle diff)
+    `(rlet ((,the-handle :type handle)
+            (,diff))
+       (m ,the-handle ,value)
+       (sub.w ,diff ,the-handle s7)
+       (and (nonzero? ,diff)
+            (rlet ((pptr :type (pointer process)))
+              (sl.w pptr ,the-handle r0)
+              (let* ((proc (-> pptr))
+                     (resolved (if (= (-> ,the-handle pid) (-> proc pid)) proc))
+                     ;; MATCH: reproduce the unused copy from a2 to v1.
+                     ;; TODO: revisit once we have more rlet use examples.
+                     ;; there is really an unused move here, so this isn't crazy.
+                     (unused resolved))
+                resolved))))))
 
 (defmacro ppointer->process (ppointer)
   "convert a (pointer process) to a process."

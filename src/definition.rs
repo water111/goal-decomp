@@ -2,7 +2,7 @@
 //! go-to-definition, go-to-use.
 
 use crate::containers::{BitSet, Idx};
-use crate::intern::SymId;
+use crate::intern::{SymId, SymbolTable};
 use crate::project::Project;
 use crate::read::{FileId, SpanRef};
 use crate::scheme_object::{ClosureId, Error, Heap, Object, Value};
@@ -23,6 +23,18 @@ pub enum DefKey {
 }
 
 impl DefKey {
+    fn name(self) -> SymId {
+        match self {
+            Self::Constant(name)
+            | Self::Macro(name)
+            | Self::Global(name)
+            | Self::TypeParent(name)
+            | Self::Type(name)
+            | Self::InlineFunction(name)
+            | Self::Function(name) => name,
+        }
+    }
+
     fn kind(self) -> &'static str {
         match self {
             Self::Constant(_) => "constant",
@@ -179,23 +191,24 @@ impl DefinitionContext<'_> {
         }
     }
 
-    fn lookup(&mut self, key: DefKey, at: SpanRef) -> Result<&DefValue, Error> {
+    fn lookup(&mut self, st: &SymbolTable, key: DefKey, at: SpanRef) -> Result<&DefValue, Error> {
         let defs = self.defs;
         let file = self.pending.file;
         self.try_lookup(key, at).ok_or_else(|| {
             let kind = key.kind();
+            let name = st.lookup(key.name());
             if let Some(def) = defs.definitions.get(&key) {
                 if def.providers.iter().any(|p| p.file == file) {
-                    return at.err(format!("{kind} used before definition"));
+                    return at.err(format!("{kind} {name} used before definition"));
                 }
                 if let Some(owner) = def.providers.first() {
                     return at.err(format!(
-                        "undefined {kind}. It may be defined in {}, which isn't a dependency of this file",
+                        "{kind} {name} is undefined. It may be defined in {}, which isn't a dependency of this file.",
                         defs.files[owner.file.index()].name
                     ));
                 }
             }
-            at.err(format!("undefined {kind}"))
+            at.err(format!("{kind} {name} is undefined."))
         })
     }
 
@@ -243,8 +256,8 @@ impl DefinitionContext<'_> {
         }
     }
 
-    pub fn lookup_constant(&mut self, name: SymId, at: SpanRef) -> Result<Object, Error> {
-        match self.lookup(DefKey::Constant(name), at)? {
+    pub fn lookup_constant(&mut self, st: &SymbolTable, name: SymId, at: SpanRef) -> Result<Object, Error> {
+        match self.lookup(st, DefKey::Constant(name), at)? {
             DefValue::Constant(value) => Ok(*value),
             _ => unreachable!(),
         }
@@ -266,8 +279,8 @@ impl DefinitionContext<'_> {
         }
     }
 
-    pub fn lookup_macro(&mut self, name: SymId, at: SpanRef) -> Result<ClosureId, Error> {
-        match self.lookup(DefKey::Macro(name), at)? {
+    pub fn lookup_macro(&mut self, st: &SymbolTable, name: SymId, at: SpanRef) -> Result<ClosureId, Error> {
+        match self.lookup(st, DefKey::Macro(name), at)? {
             DefValue::Macro(value) => Ok(*value),
             _ => unreachable!(),
         }
@@ -289,8 +302,8 @@ impl DefinitionContext<'_> {
         }
     }
 
-    pub fn lookup_global(&mut self, name: SymId, at: SpanRef) -> Result<TypeSpecId, Error> {
-        match self.lookup(DefKey::Global(name), at)? {
+    pub fn lookup_global(&mut self, st: &SymbolTable, name: SymId, at: SpanRef) -> Result<TypeSpecId, Error> {
+        match self.lookup(st, DefKey::Global(name), at)? {
             DefValue::Global(ty) => Ok(*ty),
             _ => unreachable!(),
         }
@@ -308,8 +321,8 @@ impl DefinitionContext<'_> {
         }
     }
 
-    pub fn lookup_type_parent(&mut self, name: SymId, at: SpanRef) -> Result<Option<SymId>, Error> {
-        match self.lookup(DefKey::TypeParent(name), at)? {
+    pub fn lookup_type_parent(&mut self, st: &SymbolTable, name: SymId, at: SpanRef) -> Result<Option<SymId>, Error> {
+        match self.lookup(st, DefKey::TypeParent(name), at)? {
             DefValue::TypeParent(parent) => Ok(*parent),
             _ => unreachable!(),
         }
@@ -385,8 +398,8 @@ impl DefinitionContext<'_> {
         }
     }
 
-    pub fn lookup_type(&mut self, name: SymId, at: SpanRef) -> Result<&Type, Error> {
-        match self.lookup(DefKey::Type(name), at)? {
+    pub fn lookup_type(&mut self, st: &SymbolTable, name: SymId, at: SpanRef) -> Result<&Type, Error> {
+        match self.lookup(st, DefKey::Type(name), at)? {
             DefValue::Type(ty) => Ok(ty),
             _ => unreachable!(),
         }
@@ -406,8 +419,8 @@ impl DefinitionContext<'_> {
         }
     }
 
-    pub fn lookup_function(&mut self, name: SymId, at: SpanRef) -> Result<TypeSpecId, Error> {
-        match self.lookup(DefKey::Function(name), at)? {
+    pub fn lookup_function(&mut self, st: &SymbolTable, name: SymId, at: SpanRef) -> Result<TypeSpecId, Error> {
+        match self.lookup(st, DefKey::Function(name), at)? {
             DefValue::Function(ty) => Ok(*ty),
             _ => unreachable!(),
         }
@@ -420,8 +433,8 @@ impl DefinitionContext<'_> {
         }
     }
 
-    pub fn lookup_inline_function(&mut self, name: SymId, at: SpanRef) -> Result<Object, Error> {
-        match self.lookup(DefKey::InlineFunction(name), at)? {
+    pub fn lookup_inline_function(&mut self, st: &SymbolTable, name: SymId, at: SpanRef) -> Result<Object, Error> {
+        match self.lookup(st, DefKey::InlineFunction(name), at)? {
             DefValue::InlineFunction(_, form) => Ok(*form),
             _ => unreachable!(),
         }

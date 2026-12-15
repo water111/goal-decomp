@@ -23,7 +23,7 @@ pub struct RevisionId(u32);
 type Span = (u32, u32);
 
 /// Reference to bytes in a specific revision of a source file.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct SpanRef {
     file: FileId,
     revision: RevisionId,
