@@ -46,7 +46,7 @@ impl FieldLayout {
         }
     }
 
-    fn storage_size(&self, array: Option<Array>, form: Object) -> Result<u32, Error> {
+    pub(crate) fn storage_size(&self, array: Option<Array>, form: Object) -> Result<u32, Error> {
         match array {
             Some(Array::Dynamic) => Ok(0),
             Some(Array::Constant(n)) => self
@@ -533,6 +533,7 @@ impl FileCompiler<'_> {
         form: Object,
     ) -> Result<(), Error> {
         let mut args = Vec::new();
+        let mut keywords = Vec::new();
         let mut state = matches!(group, sym!(":state-methods") | sym!(":states"));
         let mut replace = false;
         let mut overlay = None;
@@ -556,11 +557,10 @@ impl FileCompiler<'_> {
                 return Err(form.err("expected defmethod"));
             }
             name = rest.next_e(&self.goos.heap)?.symi_e()?;
-            let mut params = it(rest.next_e(&self.goos.heap)?);
-            while let Some(arg) = params.next(&self.goos.heap) {
-                let [param, spec] = it(arg?).collect_exact(&self.goos.heap)?;
-                param.symi_e()?;
-                args.push(self.parse_typespec(spec)?);
+            let params = self.parse_parameters(rest.next_e(&self.goos.heap)?)?;
+            keywords = params.keywords;
+            for (_, ty) in params.all {
+                args.push(ty.ok_or_else(|| form.err("expected a typed method parameter"))?);
             }
             args.push(self.parse_typespec(rest.next_e(&self.goos.heap)?)?);
             while let Some(opt) = rest.next(&self.goos.heap) {
@@ -609,6 +609,7 @@ impl FileCompiler<'_> {
         }
         let method = Method {
             name,
+            keywords,
             ty: spec,
             private: group == sym!(":private-methods"),
         };

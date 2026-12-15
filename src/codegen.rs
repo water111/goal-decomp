@@ -6,7 +6,7 @@ use crate::ee::{
     fprr, gprr,
 };
 use crate::intern::{SymId, SymbolTable};
-use crate::ir::{AsmOperand, BranchCondition, Function, Ir, IrReg};
+use crate::ir::{Address, AsmOperand, BranchCondition, DataLink, Function, Ir, IrReg, StaticData};
 use crate::objectfile::*;
 use crate::regalloc::*;
 use crate::type_system::{BASIC_ALIGNMENT, OBJECT_METHOD_COUNT};
@@ -69,10 +69,10 @@ impl Ir {
             }
             Ir::Integer(dst, _)
             | Ir::Float(dst, _)
-            | Ir::String(dst, _)
+            | Ir::Static(dst, _)
             | Ir::Symbol(dst, _)
             | Ir::LoadGlobal(dst, _)
-            | Ir::FunctionHi(dst, _) => Some(VReg(*dst)),
+            | Ir::AddressHi(dst, _) => Some(VReg(*dst)),
             Ir::Branch { condition, .. } => {
                 match condition {
                     BranchCondition::Always => (),
@@ -100,7 +100,7 @@ impl Ir {
                 src.push(value.clone());
                 None
             }
-            Ir::FunctionLo(dst, hi) => {
+            Ir::AddressLo(dst, hi) => {
                 src.push(VReg(*hi));
                 Some(VReg(*dst))
             }
@@ -234,18 +234,19 @@ impl ConstantLoad {
 
     fn write(data: &mut Vec<u8>, loads: &[Self], bytes: &[u8]) -> Result<(), String> {
         data.resize(data.len().next_multiple_of(bytes.len()), 0);
-        Self::patch(data, loads)?;
+        let target = data.len() as u32;
+        for load in loads {
+            load.patch(data, target)?;
+        }
         data.extend_from_slice(bytes);
         Ok(())
     }
 
-    fn patch(data: &mut [u8], loads: &[Self]) -> Result<(), String> {
-        for load in loads {
-            let offset = i16::try_from(data.len() - load.function as usize)
-                .map_err(|_| "constant out of range of fp-relative load")?;
-            let pos = load.instruction as usize;
-            data[pos..pos + 2].copy_from_slice(&offset.to_le_bytes());
-        }
+    fn patch(&self, data: &mut [u8], target: u32) -> Result<(), String> {
+        let offset = i16::try_from(i64::from(target) - i64::from(self.function))
+            .map_err(|_| "constant out of range of fp-relative load")?;
+        let pos = self.instruction as usize;
+        data[pos..pos + 2].copy_from_slice(&offset.to_le_bytes());
         Ok(())
     }
 }
@@ -253,11 +254,12 @@ impl ConstantLoad {
 struct SegmentBuilder<'a> {
     segment: &'a mut Segment,
     st: &'a SymbolTable,
-    function_links: Vec<(u32, usize)>,
-    strings: BTreeMap<String, Vec<ConstantLoad>>,
+    address_links: Vec<(u32, Address)>,
+    static_loads: Vec<(usize, ConstantLoad)>,
+    pointers: Vec<(u32, Address)>,
     floats: AllegroHashTable<f32, Vec<ConstantLoad>>,
     integers: AllegroHashTable<i64, Vec<ConstantLoad>>,
-    types: BTreeMap<&'static str, usize>,
+    types: BTreeMap<&'a str, usize>,
     symbols: AllegroHashTable<&'a str, Vec<SymbolLink>>,
 }
 
@@ -266,8 +268,9 @@ impl<'a> SegmentBuilder<'a> {
         Self {
             segment: seg,
             st,
-            function_links: Vec::new(),
-            strings: BTreeMap::new(),
+            address_links: Vec::new(),
+            static_loads: Vec::new(),
+            pointers: Vec::new(),
             floats: AllegroHashTable::new(),
             integers: AllegroHashTable::new(),
             types: BTreeMap::new(),
@@ -279,8 +282,7 @@ impl<'a> SegmentBuilder<'a> {
         self.segment.data.len() as u32
     }
 
-    fn type_tag(&mut self, name: &'static str, methods: u8) {
-        let offset = self.offset();
+    fn type_link(&mut self, offset: u32, name: &'a str, methods: u8) {
         let groups = &mut self.segment.types;
         let index = self.types.entry(name).or_insert_with(|| {
             groups.push(TypeLinks {
@@ -293,11 +295,13 @@ impl<'a> SegmentBuilder<'a> {
         let group = &mut groups[*index];
         assert_eq!(group.num_methods, methods);
         group.offsets.push(offset);
-        self.segment.data.extend_from_slice(&0u32.to_le_bytes());
     }
 
     fn symbol_link(&mut self, id: SymId, offset_from_st: bool) -> Result<(), String> {
-        let offset = self.offset();
+        self.symbol_at(self.offset(), id, offset_from_st)
+    }
+
+    fn symbol_at(&mut self, offset: u32, id: SymId, offset_from_st: bool) -> Result<(), String> {
         let name = self.st.lookup(id);
         if name.is_empty() || !name.is_ascii() || name.contains('\0') {
             return Err(format!("invalid link symbol: {name}"));
@@ -314,41 +318,69 @@ impl<'a> SegmentBuilder<'a> {
         Ok(())
     }
 
-    fn finish(
-        mut self,
-        segment: usize,
-        function_offsets: &[u32],
-        functions: &[Function],
-    ) -> Result<(), String> {
-        // Emit shared strings in reverse order of first use in the source.
-        let mut strings = Vec::new();
-        for ir in functions
-            .iter()
-            .filter(|f| f.segment == segment)
-            .flat_map(|f| &f.code)
-        {
-            if let Ir::String(_, text) = ir
-                && let Some(loads) = self.strings.remove(text)
-            {
-                strings.push((text, loads));
+    fn static_data(&mut self, obj: &StaticData) -> Result<u32, String> {
+        let data = &mut self.segment.data;
+        let start = data.len().next_multiple_of(16);
+        let size = obj.bytes.len().max(usize::from(obj.tag) + 1);
+        if start + size > 1 << 24 {
+            return Err("static data exceeds the 24-bit segment offset limit".into());
+        }
+        data.resize(start, 0);
+        data.extend_from_slice(&obj.bytes);
+        data.resize((start + size).next_multiple_of(4), 0);
+
+        for &(offset, ref link) in &obj.links {
+            let pos = start as u32 + offset;
+            if pos % 4 != 0 {
+                return Err("unaligned static object link".into());
+            }
+            match *link {
+                DataLink::Type(name, methods) => self.type_link(pos, self.st.lookup(name), methods),
+                DataLink::Symbol(name) => self.symbol_at(pos, name, false)?,
+                DataLink::Pointer(target) => self.pointers.push((pos, target)),
             }
         }
-        for (text, loads) in strings.into_iter().rev() {
-            let data = &mut self.segment.data;
-            data.resize(data.len().next_multiple_of(16), 0);
-            self.type_tag("string", OBJECT_METHOD_COUNT);
-            let data = &mut self.segment.data;
-            ConstantLoad::patch(data, &loads)?;
-            data.extend_from_slice(&(text.len() as u32).to_le_bytes());
-            data.extend_from_slice(text.as_bytes());
-            data.push(0);
-            data.resize(data.len().next_multiple_of(4), 0);
+        Ok(start as u32 + u32::from(obj.tag))
+    }
+
+    fn finish(
+        self,
+        segment: usize,
+        functions: &[(usize, u32)],
+        objects: &[(usize, u32)],
+    ) -> Result<(), String> {
+        let address = |target| match target {
+            Address::Function(id) => functions[id],
+            Address::Data(id) => objects[id],
+        };
+        for (id, load) in self.static_loads {
+            load.patch(&mut self.segment.data, objects[id].1)?;
         }
-        for (src_offset, id) in self.function_links {
+        for (src_offset, target) in self.pointers {
+            let (dst_seg, dst_offset) = address(target);
+            if dst_seg != segment {
+                return Err("static data pointer cannot cross segments".into());
+            }
+            self.segment.pointers.push(PointerLink {
+                src_offset,
+                dst_offset,
+            });
+        }
+        // The object writer requires the last run of pointer links to fit in one byte.
+        let links = &mut self.segment.pointers;
+        if links.len() >= 255 {
+            links.sort_unstable_by_key(|p| p.src_offset);
+            let last = &links[links.len() - 255..];
+            if last[254].src_offset - last[0].src_offset == 254 * 4 {
+                return Err("too many consecutive static pointers at end of segment".into());
+            }
+        }
+        for (src_offset, target) in self.address_links {
+            let (dst_seg, dst_offset) = address(target);
             self.segment.split_pointers.push(SplitPointerLink {
                 src_offset,
-                dst_offset: function_offsets[id],
-                dst_seg: functions[id].segment as u8,
+                dst_offset,
+                dst_seg: dst_seg as u8,
                 lo_hi_word_offset: 1,
             });
         }
@@ -385,7 +417,7 @@ impl StackFrame {
         let save_fp = function
             .code
             .iter()
-            .any(|ir| matches!(ir, Ir::Float(..) | Ir::Integer(..) | Ir::String(..)));
+            .any(|ir| matches!(ir, Ir::Float(..) | Ir::Integer(..) | Ir::Static(..)));
         let gpr_base = if save_ra || save_fp { 16 } else { 0 };
         let fpr_base = gpr_base + (saved as u32).count_ones() as i16 * 16;
         let size = fpr_base + (saved >> 32).count_ones() as i16 * 4;
@@ -443,7 +475,8 @@ impl Codegen {
     fn start_function(&self, seg: &mut SegmentBuilder) -> u32 {
         let data = &mut seg.segment.data;
         data.resize(data.len().next_multiple_of(usize::from(BASIC_ALIGNMENT)), 0);
-        seg.type_tag("function", OBJECT_METHOD_COUNT);
+        seg.type_link(seg.offset(), "function", OBJECT_METHOD_COUNT);
+        seg.segment.data.extend_from_slice(&0u32.to_le_bytes());
         seg.offset()
     }
 
@@ -628,12 +661,12 @@ impl Codegen {
                         &[inst.dst(), Imm(Immediate::AddrOffsetI16(0)), reg(Gpr::FP)],
                     )?;
                 }
-                Ir::String(_, text) => {
+                Ir::Static(_, id) => {
                     let load = ConstantLoad {
                         instruction: seg.offset(),
                         function: entry,
                     };
-                    seg.strings.entry(text.clone()).or_default().push(load);
+                    seg.static_loads.push((*id, load));
                     self.emit(
                         seg,
                         Opcode::Daddiu,
@@ -664,11 +697,11 @@ impl Codegen {
                         &[inst.src(0), Imm(Immediate::AddrOffsetI16(0)), reg(Gpr::S7)],
                     )?;
                 }
-                Ir::FunctionHi(_, id) => {
-                    seg.function_links.push((seg.offset(), *id));
+                Ir::AddressHi(_, id) => {
+                    seg.address_links.push((seg.offset(), *id));
                     self.emit(seg, Opcode::Lui, &[inst.dst(), Imm(Immediate::I16(0))])?;
                 }
-                Ir::FunctionLo(..) => {
+                Ir::AddressLo(..) => {
                     self.emit(
                         seg,
                         Opcode::Ori,
@@ -686,23 +719,29 @@ impl Codegen {
         name: &str,
         st: &SymbolTable,
         functions: &[Function],
+        objects: &[StaticData],
     ) -> Result<Vec<u8>, String> {
         if name.len() >= 64 {
             return Err("object name too long".into());
         }
         let mut object = ObjectFile::new(name);
-        let mut offsets = vec![0; functions.len()];
+        let mut entries = vec![(0, 0); functions.len()];
         let mut segments: Vec<_> = object
             .segments
             .iter_mut()
             .map(|s| SegmentBuilder::new(s, st))
             .collect();
         for (i, function) in functions.iter().enumerate().rev() {
-            offsets[i] = self.function(&mut segments[function.segment], function)?;
+            let segment = function.segment;
+            entries[i] = (segment, self.function(&mut segments[segment], function)?);
         }
-        // A function can link to a function in another segment.
+        // Lay out all segments before resolving references between them.
+        let mut addresses = vec![(0, 0); objects.len()];
+        for (id, obj) in objects.iter().enumerate().rev() {
+            addresses[id] = (obj.segment, segments[obj.segment].static_data(obj)?);
+        }
         for (id, segment) in segments.into_iter().enumerate() {
-            segment.finish(id, &offsets, functions)?;
+            segment.finish(id, &entries, &addresses)?;
         }
         Ok(object.write())
     }

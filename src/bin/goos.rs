@@ -14,9 +14,7 @@ fn run() -> Result<(), String> {
                 Ok(x) => println!("{}", x),
                 Err(x) => println!("{}", x),
             }
-            println!(" heap {} allocs", goos.heap.allocated_count());
-            goos.heap.gc();
-            println!(" heap {} allocs", goos.heap.allocated_count());
+            goos.heap.gc_and_report(std::iter::empty());
         } else {
             break;
         }

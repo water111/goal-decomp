@@ -1,8 +1,8 @@
 //! Values produced by the GOAL frontend.
 use crate::ee::Gpr;
 use crate::intern::SymId;
-use crate::ir::VRegId;
-use crate::scheme_object::{Object, StringId, Symbol};
+use crate::ir::{StaticData, VRegId};
+use crate::scheme_object::{KeywordParam, Object, StringId, Symbol};
 use crate::type_system::TypeSpecId;
 
 pub struct Val {
@@ -20,6 +20,7 @@ pub enum ValKind {
     String(StringId),
     Global(SymId),
     Lambda(Box<Lambda>),
+    Method(Box<Val>, Vec<KeywordParam>),
     Offset {
         base: Option<Box<Val>>,
         index: Option<Box<Val>>,
@@ -27,7 +28,8 @@ pub enum ValKind {
         offset: i32,
     },
     Deref { addr: Box<Val> },
-    // Bitfield, Static
+    Static(Box<StaticData>),
+    Quadword(u128),
 }
 
 pub enum Constant {
@@ -36,11 +38,18 @@ pub enum Constant {
     Float(f32),
 }
 
+#[derive(Default)]
+pub struct LambdaParameters {
+    /// All parameters in register order, including the trailing keyword parameters.
+    pub all: Vec<(Symbol, Option<TypeSpecId>)>,
+    pub keywords: Vec<KeywordParam>,
+}
+
 pub struct Lambda {
     pub segment: usize,
     pub name: Option<SymId>,
     pub method_type: Option<SymId>,
-    pub params: Vec<(Symbol, Option<TypeSpecId>)>,
+    pub params: LambdaParameters,
     pub body: Object,
 }
 

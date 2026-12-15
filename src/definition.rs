@@ -5,7 +5,7 @@ use crate::containers::{BitSet, Idx};
 use crate::intern::{SymId, SymbolTable};
 use crate::project::Project;
 use crate::read::{FileId, SpanRef};
-use crate::scheme_object::{ClosureId, Error, Heap, Object, Value};
+use crate::scheme_object::{ClosureId, Error, Heap, KeywordParam, Object, Value};
 use crate::type_system::{Type, TypeSpecId};
 
 use std::collections::BTreeMap;
@@ -48,6 +48,11 @@ impl DefKey {
     }
 }
 
+pub struct FunctionDef {
+    pub ty: TypeSpecId,
+    pub keywords: Vec<KeywordParam>,
+}
+
 /// The value contained in a definition.
 enum DefValue {
     Constant(Object),
@@ -55,7 +60,7 @@ enum DefValue {
     Global(TypeSpecId),
     TypeParent(Option<SymId>),
     Type(Box<Type>),
-    Function(TypeSpecId),
+    Function(FunctionDef),
     InlineFunction(TypeSpecId, Object),
 }
 
@@ -92,8 +97,10 @@ impl DefValue {
                     && a.params.scheme_equal(&b.params, heap)
                     && a.body.value.scheme_equal(&b.body.value, heap)
             }
-            (Self::Type(a), Self::Type(b)) => a == b,
-            (Self::Function(a), Self::Function(b)) => a == b,
+            (Self::Type(a), Self::Type(b)) => a.scheme_equal(b, heap),
+            (Self::Function(a), Self::Function(b)) => {
+                a.ty == b.ty && KeywordParam::equal(&a.keywords, &b.keywords, heap)
+            }
             (Self::InlineFunction(ta, a), Self::InlineFunction(tb, b)) => {
                 ta == tb && a.value.scheme_equal(&b.value, heap)
             }
@@ -410,18 +417,21 @@ impl DefinitionContext<'_> {
         self.define(ty.name, DefValue::Type(Box::new(ty)), at)
     }
 
-    /// Currently this looks up the implementation of the function which is generally useless,
-    /// but might hold keyword args or inlining preference?
-    pub fn try_lookup_function(&mut self, name: SymId, at: SpanRef) -> Option<TypeSpecId> {
+    pub fn try_lookup_function(&mut self, name: SymId, at: SpanRef) -> Option<&FunctionDef> {
         match self.try_lookup(DefKey::Function(name), at)? {
-            DefValue::Function(ty) => Some(*ty),
+            DefValue::Function(f) => Some(f),
             _ => unreachable!(),
         }
     }
 
-    pub fn lookup_function(&mut self, st: &SymbolTable, name: SymId, at: SpanRef) -> Result<TypeSpecId, Error> {
+    pub fn lookup_function(
+        &mut self,
+        st: &SymbolTable,
+        name: SymId,
+        at: SpanRef,
+    ) -> Result<&FunctionDef, Error> {
         match self.lookup(st, DefKey::Function(name), at)? {
-            DefValue::Function(ty) => Ok(*ty),
+            DefValue::Function(f) => Ok(f),
             _ => unreachable!(),
         }
     }
@@ -444,11 +454,12 @@ impl DefinitionContext<'_> {
         &mut self,
         name: SymId,
         ty: TypeSpecId,
+        keywords: Vec<KeywordParam>,
         inline_form: Option<Object>,
         at: SpanRef,
     ) -> Result<(), Error> {
         self.define_global(name, ty, at)?;
-        self.define(name, DefValue::Function(ty), at)?;
+        self.define(name, DefValue::Function(FunctionDef { ty, keywords }), at)?;
         if let Some(form) = inline_form {
             self.define(name, DefValue::InlineFunction(ty, form), at)?;
         }
@@ -648,13 +659,27 @@ impl CompilerDefs {
         info.last_build_id = build_id;
     }
 
-    pub fn gc_roots(&self) -> impl Iterator<Item = Value> + '_ {
-        self.definitions
-            .values()
-            .filter_map(|def| match def.value.as_ref()? {
-                DefValue::Constant(obj) | DefValue::InlineFunction(_, obj) => Some(obj.value),
-                DefValue::Macro(id) => Some(Value::Closure(*id)),
-                _ => None,
-            })
+    pub fn gc_roots(&self) -> Vec<Value> {
+        let mut roots = Vec::new();
+        let defaults = |keys: &[KeywordParam], roots: &mut Vec<Value>| {
+            roots.extend(
+                keys.iter()
+                    .filter_map(|k| k.default_value.map(|obj| obj.value)),
+            );
+        };
+        for def in self.definitions.values().filter_map(|d| d.value.as_ref()) {
+            match def {
+                DefValue::Constant(obj) | DefValue::InlineFunction(_, obj) => roots.push(obj.value),
+                DefValue::Macro(id) => roots.push(Value::Closure(*id)),
+                DefValue::Function(f) => defaults(&f.keywords, &mut roots),
+                DefValue::Type(ty) => {
+                    for method in &ty.methods {
+                        defaults(&method.keywords, &mut roots);
+                    }
+                }
+                DefValue::Global(_) | DefValue::TypeParent(_) => (),
+            }
+        }
+        roots
     }
 }

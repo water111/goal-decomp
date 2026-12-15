@@ -217,6 +217,7 @@ pub struct Environment {
     pub bindings: BTreeMap<Symbol, Object>,
 }
 
+#[derive(Clone, Copy)]
 pub struct KeywordParam {
     pub name: Symbol,
     pub default_value: Option<Object>,
@@ -229,12 +230,10 @@ pub struct Parameters {
     pub rest: Option<Symbol>,
 }
 
-impl Parameters {
-    pub fn scheme_equal(&self, other: &Parameters, heap: &Heap) -> bool {
-        self.plain == other.plain
-            && self.rest == other.rest
-            && self.key.len() == other.key.len()
-            && self.key.iter().zip(&other.key).all(|(a, b)| {
+impl KeywordParam {
+    pub fn equal(a: &[Self], b: &[Self], heap: &Heap) -> bool {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(a, b)| {
                 a.name == b.name
                     && match (a.default_value, b.default_value) {
                         (Some(x), Some(y)) => x.value.scheme_equal(&y.value, heap),
@@ -242,6 +241,14 @@ impl Parameters {
                         _ => false,
                     }
             })
+    }
+}
+
+impl Parameters {
+    pub fn scheme_equal(&self, other: &Parameters, heap: &Heap) -> bool {
+        self.plain == other.plain
+            && self.rest == other.rest
+            && KeywordParam::equal(&self.key, &other.key, heap)
     }
 }
 
@@ -476,6 +483,14 @@ impl Heap {
     /// Collect garbage.
     pub fn gc(&mut self) {
         self.gc_with_roots(std::iter::empty());
+    }
+
+    pub fn gc_and_report(&mut self, roots: impl Iterator<Item = Value>) {
+        let before = self.allocated_count();
+        let start = std::time::Instant::now();
+        self.gc_with_roots(roots);
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!("(GC {before} -> {} allocations, {ms:.2} ms)", self.allocated_count());
     }
 
     pub fn gc_with_roots(&mut self, roots: impl Iterator<Item = Value>) {

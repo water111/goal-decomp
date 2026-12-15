@@ -3,6 +3,7 @@
 //! A TypeSpec contains more detail, like (pointer string) or (array function) or (function string integer).
 
 use crate::intern::{SymId, SymbolTable, fnv64, fnv64_continue, sym};
+use crate::scheme_object::{Heap, KeywordParam};
 use std::collections::BTreeMap;
 
 pub const OBJECT_METHOD_COUNT: u8 = 9;
@@ -196,14 +197,15 @@ impl TypeKind {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Method {
+    pub keywords: Vec<KeywordParam>,
     pub name: SymId,
     pub ty: TypeSpecId,
     pub private: bool,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Type {
     pub name: SymId,
     pub parent: Option<SymId>,
@@ -214,6 +216,22 @@ pub struct Type {
 }
 
 impl Type {
+    // needed for checking the pairs in keyword params... TODO clean this up??
+    pub fn scheme_equal(&self, other: &Self, heap: &Heap) -> bool {
+        self.name == other.name
+            && self.parent == other.parent
+            && self.kind == other.kind
+            && self.heap_base == other.heap_base
+            && self.runtime == other.runtime
+            && self.methods.len() == other.methods.len()
+            && self.methods.iter().zip(&other.methods).all(|(a, b)| {
+                a.name == b.name
+                    && a.ty == b.ty
+                    && a.private == b.private
+                    && KeywordParam::equal(&a.keywords, &b.keywords, heap)
+            })
+    }
+
     /// Try to see if this a root type (none/object) and create it.
     /// This is a special case to let us define object in GOAL source code,
     /// and write its methods there instead of baking them into the compiler.

@@ -1,0 +1,1440 @@
+;; Process scheduling, threads, and heaps.
+
+
+(define-extern dgo-load (function string kheap link-flag uint none))
+(define-extern malloc (function symbol int pointer))
+
+(define *kernel-version*
+    (the binteger (logior (ash *kernel-major-version* 16) *kernel-minor-version*)))
+(define *irx-version*
+    (the binteger (logior (ash *irx-major-version* 16) *irx-minor-version*)))
+(define *kernel-boot-mode* 'listener)
+(define *kernel-boot-level* (the symbol #f))
+(define *deci-count* 0)
+(define *last-loado-length* 0)
+(define *last-loado-global-usage* 0)
+(define *last-loado-debug-usage* 0)
+
+;; set when the game uses levels with visibility data.
+;; when this isn't set, we expect excessive actor spawning and
+;; supress process heap warnings.
+(define-extern *vis-boot* boolean)
+
+;; set up default relocate method for objects,
+;; objects not requiring fixup after relocate inherit this.
+
+(defmethod relocate ((this object) (offset int))
+  "do fixups after relocating this in memory by offset."
+  this)
+
+;;;;; packages
+
+(define *kernel-packages* '())
+
+(defun load-package ((package string) &key (allocation kheap global))
+  "Load a package unless it has already been loaded."
+  (unless (nmember package *kernel-packages*)
+    (dgo-load package allocation
+              (link-flag output-load-msg output-load-true-msg execute-login print-login)
+              #x200000)
+    (set! *kernel-packages* (cons package *kernel-packages*))))
+
+(defun unload-package ((package string))
+  "Remove a package from the list of loaded packages."
+  (let ((pack (nmember package *kernel-packages*)))
+    (when pack
+      (set! *kernel-packages* (delete! (car pack) *kernel-packages*)))
+    *kernel-packages*))
+
+;;;;; context
+
+(define *kernel-context*
+    (new 'static 'kernel-context
+         :prevent-from-run (process-mask execute sleep)
+         :require-for-run (process-mask)
+         :allow-to-run (process-mask)
+         :next-pid 2 ;; listener process will get PID 1
+         :current-process #f
+         :relocating-process #f
+         :low-memory-message #t))
+
+;; allocate stack for running processes.
+(define *dram-stack* (new 'global 'inline-array 'uint8 DPROCESS_STACK_SIZE))
+;; using the scratchpad as the stack gives a small performance improvement.
+;; used selectively when we know the code won't use the scratchpad for something else,
+(set! (-> *kernel-context* fast-stack-top) *scratch-memory-top*)
+
+;; dummy context which doesn't want to execute anything.
+(define *null-kernel-context* (new 'static 'kernel-context))
+
+(defmethod delete ((this thread))
+  "Remove a temporary thread and restore the process's previous top thread."
+  (when (= this (-> this process main-thread))
+    (break))
+  (set! (-> this process top-thread) (-> this previous)))
+
+(defmethod print ((this thread))
+  "Print a thread's name, owner, and saved program counter."
+  (format #t "#<~A ~S of ~S pc: #x~X @ #x~X>"
+          (-> this type) (-> this name) (-> this process name) (-> this pc) this)
+  this)
+
+(defmacro thread-stack-end (this stack-size)
+  "Find the byte after a thread's backup stack."
+  `(the pointer (+ (+ ,stack-size (- *gtype-basic-offset*) (-> ,this type size))
+                   (the int ,this))))
+
+(defmethod stack-size-set! ((this thread) (stack-size int))
+  "Resize a main thread's backup stack before any later heap allocation."
+  (let ((proc (-> this process)))
+    (cond
+      ((!= this (-> proc main-thread))
+       (format 0 "ERROR: illegal attempt change stack size of ~A when the main-thread is not the top-thread.~%" proc))
+      ((= (-> this stack-size) stack-size))
+      ((= (-> proc heap-cur) (thread-stack-end this (-> this stack-size)))
+       (set! (-> proc heap-cur) (thread-stack-end this stack-size))
+       (set! (-> this stack-size) stack-size))
+      (else
+       (format 0 "ERROR: illegal attempt change stack size of ~A after more heap allocation has occured.~%" proc)))
+    (none)))
+
+(defmethod new cpu-thread ((allocation symbol) (type-to-make type)
+                           (parent-process process) (name symbol)
+                           (stack-size int) (stack-top pointer))
+  "Create a main thread on its process heap, or a temporary thread on the stack."
+  (let ((this (cond
+                ((-> parent-process top-thread)
+                 ;; temporary thread, place at the bottom of the stack.
+                 ;; BUG: uses the wrong stack size and places it in the middle of the stack,
+                 ;; limiting the amount of stack space usable for the temporary thread.
+                 (the cpu-thread (&+ stack-top (- PROCESS_STACK_SIZE)
+                                     *gtype-basic-offset*)))
+                (else
+                 ;; main thread. Allocate the thread on this process heap.
+                 (let ((alloc (align& (-> parent-process heap-cur) 16)))
+                   (set! (-> parent-process heap-cur)
+                         (&+ alloc (-> type-to-make size) stack-size))
+                   (the cpu-thread (&+ alloc *gtype-basic-offset*)))))))
+    (set! (-> this type) type-to-make)
+    (set! (-> this name) name)
+    (set! (-> this process) parent-process)
+    (set! (-> this sp) stack-top)
+    (set! (-> this stack-top) stack-top)
+    (set! (-> this previous) (-> parent-process top-thread))
+    (set! (-> parent-process top-thread) this)
+    (set! (-> this suspend-hook) (method this thread-suspend))
+    (set! (-> this resume-hook) (method this thread-resume))
+    (set! (-> this stack-size) stack-size)
+    this))
+
+(defmethod asize-of ((this cpu-thread))
+  "Get the size in memory."
+  (the int (+ (-> this type size) (-> this stack-size))))
+
+(defbehavior remove-exit process ()
+             "Pop the current exit frame without running its handler."
+             (when (-> self stack-frame-top)
+               (set! (-> self stack-frame-top) (-> self stack-frame-top next))))
+
+(defun-debug stream<-process-mask ((stream object) (mask process-mask))
+  "Append the symbolic names of the enabled process flags to a stream."
+  (bit-list-enum->string process-mask mask stream)
+  mask)
+
+(define *master-mode* 'game)
+(define *pause-lock* #f)
+
+(defmethod new process-tree ((allocation symbol) (type-to-make type) (name basic))
+  "Allocate a process-tree node with empty parent, brother, and child links."
+  (let ((this (object-new)))
+    (set! (-> this name) name)
+    (set! (-> this mask) (process-mask process-tree))
+    (set! (-> this parent) #f)
+    (set! (-> this brother) #f)
+    (set! (-> this child) #f)
+    (set! (-> this self) this)
+    (set! (-> this ppointer) (the (pointer process) (&-> this self)))
+    this))
+
+(defmethod inspect ((this process-tree))
+  "Print a process-tree node's name, mask, and family links."
+  (format #t "[~8x] ~A~%" this (-> this type))
+  (format #t "~Tname: ~S~%" (-> this name))
+  (format #t "~Tmask: #x~X~%" (-> this mask))
+  (format #t "~Tparent: ~A~%" (as-process (-> this parent)))
+  (format #t "~Tbrother: ~A~%" (as-process (-> this brother)))
+  (format #t "~Tchild: ~A~%" (as-process (-> this child)))
+  this)
+
+(defmethod new process ((allocation symbol) (type-to-make type)
+                        (name basic) (stack-size int))
+  "Allocate a process. Accepts either a "
+  (let ((this (if (symbol? allocation)
+                  (object-new (+ (-> process size) stack-size))
+                  (the process (&+ (the pointer allocation) *gtype-basic-offset*)))))
+    (set! (-> this name) name)
+    (set! (-> this status) 'dead)
+    (set! (-> this pid) 0)
+    (set! (-> this pool) #f)
+    (set! (-> this allocated-length) stack-size)
+    (set! (-> this top-thread) #f)
+    (set! (-> this main-thread) #f)
+    (let ((heap-start (-> this stack)))
+      (set! (-> this heap-cur) heap-start)
+      (set! (-> this heap-base) heap-start))
+    (set! (-> this heap-top) (&-> this stack (-> this allocated-length)))
+    ;; The original constructor writes this overlapping heap field before
+    ;; clearing the stack-frame pointer stored at the same address.
+    (set! (-> this heap top-base) (-> this heap-top))
+    (set! (-> this stack-frame-top) #f)
+    (set! (-> this state) #f)
+    (set! (-> this next-state) #f)
+    (set! (-> this entity) #f)
+    (set! (-> this trans-hook) #f)
+    (set! (-> this post-hook) #f)
+    (set! (-> this event-hook) #f)
+    (set! (-> this parent) #f)
+    (set! (-> this brother) #f)
+    (set! (-> this child) #f)
+    (set! (-> this self) this)
+    (set! (-> this ppointer) (the (pointer process) (&-> this self)))
+    this))
+
+(defun inspect-process-heap ((this process))
+  "Inspect every basic object allocated on a process's private heap."
+  (let ((ptr (&+ (-> this heap-base) *gtype-basic-offset*)))
+    (while (< (the int ptr) (the int (-> this heap-cur)))
+      (inspect (the basic ptr))
+      (set! ptr (&+ ptr (align16 (asize-of (the basic ptr))))))))
+
+(defmethod inspect ((this process))
+  "Inspect a process, its family links, and every object in its private heap."
+  (format #t "[~8x] ~A~%" this (-> this type))
+  (format #t "~Tname: ~S~%" (-> this name))
+  (format #t "~Tmask: #x~X~%" (-> this mask))
+  (format #t "~Tstatus: ~A~%" (-> this status))
+  (format #t "~Tmain-thread: ~A~%" (-> this main-thread))
+  (format #t "~Ttop-thread: ~A~%" (-> this top-thread))
+  (format #t "~Tentity: ~A~%" (-> this entity))
+  (format #t "~Tstate: ~A~%" (-> this state))
+  (format #t "~Tnext-state: ~A~%" (-> this next-state))
+  (format #t "~Ttrans-hook: ~A~%" (-> this trans-hook))
+  (format #t "~Tpost-hook: ~A~%" (-> this post-hook))
+  (format #t "~Tevent-hook: ~A~%" (-> this event-hook))
+  (format #t "~Tparent: ~A~%" (as-process (-> this parent)))
+  (format #t "~Tbrother: ~A~%" (as-process (-> this brother)))
+  (format #t "~Tchild: ~A~%" (as-process (-> this child)))
+  (format #t "~Tconnection-list: ~`connectable`P~%" (-> this connection-list))
+  (format #t "~Tstack-frame-top: ~A~%" (-> this stack-frame-top))
+  (format #t "~Theap-base: #x~X~%" (-> this heap-base))
+  (format #t "~Theap-top: #x~X~%" (-> this heap-top))
+  (format #t "~Theap-cur: #x~X~%" (-> this heap-cur))
+  (protect (*print-column*)
+           (+! *print-column* (the binteger 8))
+           (format #t "----~%")
+           (inspect-process-heap this)
+           (format #t "----~%"))
+  (format #t "~Tallocated-length: ~D~%" (-> this allocated-length))
+  (format #t "~Tstack[~D] @ #x~X~%" (-> this allocated-length) (-> this stack))
+  this)
+
+(defmethod asize-of ((this process))
+  "Return the size of a process header and its private stack allocation."
+  (the int (+ (-> process size) (-> this allocated-length))))
+
+(defmethod print ((this process))
+  "Print a process's state and its stack and heap usage."
+  (format #t "#<~A ~S ~A :state ~S "
+          (-> this type) (-> this name) (-> this status)
+          (when (-> this state) (-> this state name)))
+  (format #t ":stack ~D/~D :heap ~D/~D @ #x~X>"
+          (process-stack-used this) (process-stack-size this)
+          (process-heap-used this) (process-heap-size this) this)
+  this)
+
+(define-extern *kernel-sp* pointer)
+(defconstant KERNEL_STACK_FRAME_SIZE 128)
+
+(defmacro save-kernel-context ()
+  "Save the kernel stack and EE registers before entering a thread."
+  `(rlet ((sp :reg sp :type pointer)
+          (fp :reg fp)
+          (ra :reg ra)
+          (s5 :reg s5)
+          (s4 :reg s4)
+          (s3 :reg s3)
+          (s2 :reg s2)
+          (s1 :reg s1)
+          (s0 :reg s0)
+          (gp :reg gp)
+          (t9 :reg t9))
+     (add sp sp (- KERNEL_STACK_FRAME_SIZE))
+     (set! *kernel-sp* sp)
+     (s.l fp sp 8)
+     (s.l ra sp 16)
+     (s.l fp sp 24)
+     (s.l s5 sp 40)
+     (s.l s4 sp 48)
+     (s.l s3 sp 56)
+     (s.l s2 sp 64)
+     (s.l s1 sp 72)
+     (s.l s0 sp 80)
+     (s.l gp sp 88)
+     (s.l t9 sp 96)))
+
+(defmacro restore-kernel-context ()
+  "Restore the kernel stack and the EE registers saved by a thread call."
+  `(rlet ((sp :reg sp :type pointer)
+          (fp :reg fp :type uint)
+          (ra :reg ra :type uint)
+          (s5 :reg s5 :type uint)
+          (s4 :reg s4 :type uint)
+          (s3 :reg s3 :type uint)
+          (s2 :reg s2 :type uint)
+          (s1 :reg s1 :type uint)
+          (s0 :reg s0 :type uint)
+          (gp :reg gp :type uint)
+          (t9 :reg t9 :type uint))
+     (set! sp *kernel-sp*)
+     (l.l fp sp 8)
+     (l.l ra sp 16)
+     (l.l fp sp 24)
+     (l.l s5 sp 40)
+     (l.l s4 sp 48)
+     (l.l s3 sp 56)
+     (l.l s2 sp 64)
+     (l.l s1 sp 72)
+     (l.l s0 sp 80)
+     (l.l gp sp 88)
+     (l.l t9 sp 96)
+     (add sp sp KERNEL_STACK_FRAME_SIZE)))
+
+(defun return-from-thread ()
+  "Return to the saved kernel context, preserving the thread's return value."
+  (declare (asm-func none))
+  (restore-kernel-context))
+
+(defun return-from-thread-dead ()
+  "Deactivate the current process and return to the saved kernel context."
+  (declare (asm-func none))
+  (rlet ((pp :reg s6 :type process)
+         (receiver :reg a0 :type process))
+    ;; This assembly wrapper places the receiver before its method lookup.
+    (m receiver pp)
+    (deactivate receiver))
+  (restore-kernel-context))
+
+(defun reset-and-call ((this thread) (func function))
+  "Reset a thread's stack and call a function that returns to the kernel."
+  (declare (asm-func object))
+  (rlet ((pp :reg s6 :type process)
+         (sp :reg sp :type pointer)
+         (t9 :reg t9 :type function)
+         (ra :reg ra :type function))
+    (set! pp (-> this process))
+    (set! (-> pp status) 'running)
+    (set! (-> pp top-thread) this)
+    (save-kernel-context)
+    (set! sp (-> this stack-top))
+    (m t9 func)
+    (j t9 :delay (m ra return-from-thread))))
+
+(defmethod thread-suspend ((unused cpu-thread))
+  "Save the thread registers and live stack, then restore the kernel context."
+  (declare (asm-func none))
+  (rlet ((this :reg s6 :type cpu-thread)
+         (sp :reg sp :type pointer)
+         (ra :reg ra :type uint)
+         (s0 :reg s0 :type uint)
+         (s1 :reg s1 :type uint)
+         (s2 :reg s2 :type uint)
+         (s3 :reg s3 :type uint)
+         (s4 :reg s4 :type uint)
+         (s5 :reg s5 :type uint)
+         (gp :reg gp :type uint)
+         (fp :reg fp :type uint)
+         (fs0 :reg f20 :type float)
+         (fs1 :reg f22 :type float)
+         (fs2 :reg f24 :type float)
+         (fs3 :reg f26 :type float)
+         (fs4 :reg f28 :type float)
+         (fs5 :reg f30 :type float))
+    (set! (-> this pc) (the pointer ra))
+    (set! (-> this sp) sp)
+    (set! (-> this rreg 0) s0)
+    (set! (-> this rreg 1) s1)
+    (set! (-> this rreg 2) s2)
+    (set! (-> this rreg 3) s3)
+    (set! (-> this rreg 4) s4)
+    (set! (-> this rreg 5) s5)
+    (set! (-> this rreg 6) gp)
+    (set! (-> this rreg 7) fp)
+    (set! (-> this freg 0) fs0)
+    (set! (-> this freg 1) fs1)
+    (set! (-> this freg 2) fs2)
+    (set! (-> this freg 3) fs3)
+    (set! (-> this freg 4) fs4)
+    (set! (-> this freg 5) fs5)
+    (let ((proc (-> this process)))
+      (when (< (-> this stack-size) (process-stack-used proc))
+        (break))
+      (set! (-> proc status) 'suspended)
+      (let ((cur (the (pointer uint128) (-> this stack-top)))
+            (save (&+ (the (pointer uint128) (-> this stack)) (-> this stack-size))))
+        (while (> (the int cur) (the int sp))
+          (set! cur (&+ cur -16))
+          (set! save (&+ save -16))
+          (set! (-> save) (-> cur)))))
+    (m this 0)
+    (restore-kernel-context)))
+
+(defmethod thread-resume ((thread-to-resume cpu-thread))
+  "Restore a suspended thread's stack and registers and continue at its saved PC."
+  (declare (asm-func none))
+  (save-kernel-context)
+  (rlet ((this :reg s6 :type cpu-thread)
+         (sp :reg sp :type pointer)
+         (s0 :reg s0 :type uint)
+         (s1 :reg s1 :type uint)
+         (s2 :reg s2 :type uint)
+         (s3 :reg s3 :type uint)
+         (s4 :reg s4 :type uint)
+         (s5 :reg s5 :type uint)
+         (gp :reg gp :type uint)
+         (fp :reg fp :type uint)
+         (fs0 :reg f20 :type float)
+         (fs1 :reg f22 :type float)
+         (fs2 :reg f24 :type float)
+         (fs3 :reg f26 :type float)
+         (fs4 :reg f28 :type float)
+         (fs5 :reg f30 :type float)
+         (at :reg at :type pointer))
+    (set! this thread-to-resume)
+    (set! sp (-> this sp))
+    (let ((cur (the (pointer uint128) (-> this stack-top)))
+          (restore (&+ (the (pointer uint128) (-> this stack)) (-> this stack-size))))
+      (while (> (the int cur) (the int sp))
+        (set! cur (&+ cur -16))
+        (set! restore (&+ restore -16))
+        (set! (-> cur) (-> restore))))
+    (set! (-> this process top-thread) this)
+    (set! (-> this process status) 'running)
+    (set! fs0 (-> this freg 0))
+    (set! fs1 (-> this freg 1))
+    (set! fs2 (-> this freg 2))
+    (set! fs3 (-> this freg 3))
+    (set! fs4 (-> this freg 4))
+    (set! fs5 (-> this freg 5))
+    (set! s0 (-> this rreg 0))
+    (set! s1 (-> this rreg 1))
+    (set! s2 (-> this rreg 2))
+    (set! s3 (-> this rreg 3))
+    (set! s4 (-> this rreg 4))
+    (set! s5 (-> this rreg 5))
+    (set! gp (-> this rreg 6))
+    (set! fp (-> this rreg 7))
+    (m at (-> this pc))
+    (j at :delay (m this (-> this process)))))
+
+(define-extern *debug-dead-pool* dead-pool-heap)
+(define-extern *debug-segment* object)
+(define-extern change-parent (function process-tree process-tree process-tree))
+
+(defmethod new dead-pool ((allocation symbol) (type-to-make type)
+                          (count int) (stack-size int) (name basic))
+  "Create a pool of inactive processes with fixed-size stacks."
+  (let ((this (object-new allocation type-to-make (the int (-> type-to-make size)))))
+    (set! (-> this name) name)
+    (set! (-> this mask) (process-mask process-tree))
+    (set! (-> this parent) #f)
+    (set! (-> this brother) #f)
+    (set! (-> this child) #f)
+    (set! (-> this self) this)
+    (set! (-> this ppointer) (the (pointer process) (&-> this self)))
+    (dotimes (i count)
+      (let ((old-bro (-> this child))
+            (next ((method-of-type process new) allocation process 'dead stack-size)))
+        (set! (-> this child) (process->ppointer next))
+        (set! (-> next parent) (process->ppointer this))
+        (set! (-> next pool) this)
+        (set! (-> next brother) old-bro)))
+    this))
+
+(defmethod get-process ((this dead-pool) (type-to-make type) (stack-size int))
+  "Get an inactive process of the requested type, trying the debug pool if empty."
+  (let ((proc (-> this child)))
+    (when (and (not proc) *debug-segment* (!= this *debug-dead-pool*))
+      (set! proc (the (pointer process-tree)
+                      (get-process *debug-dead-pool* type-to-make stack-size)))
+      (when proc
+        (format 0
+                "WARNING: ~A ~A had to be allocated from the debug pool, because ~A was empty.~%"
+                type-to-make (ppointer->process proc) (-> this name))))
+    (cond
+      (proc
+       (set! (-> (-> proc) type) type-to-make)
+       (the process (-> proc)))
+      (else
+       (format 0
+               "WARNING: ~A ~A could not be allocated, because ~A was empty.~%"
+               type-to-make (ppointer->process proc) (-> this name))
+       (the process #f)))))
+
+(defmethod return-process ((this dead-pool) (proc process))
+  "Return a process to its pool once it is no longer active."
+  (change-parent proc this))
+
+(define-extern *null-process* process)
+
+(defmethod new dead-pool-heap ((allocation symbol) (type-to-make type)
+                               (name basic) (allocated-length int) (heap-size int))
+  "Create a pool with process records followed by a shared variable-size heap."
+  (let ((this (object-new allocation type-to-make
+                          (+ (the int (-> type-to-make size))
+                             (align (* (element-psize-of dead-pool-heap-rec)
+                                       allocated-length)
+                                    16)
+                             heap-size))))
+    (set! (-> this name) name)
+    (set! (-> this mask) (process-mask process-tree))
+    (set! (-> this allocated-length) allocated-length)
+    (set! (-> this parent) #f)
+    (set! (-> this brother) #f)
+    (set! (-> this child) #f)
+    (set! (-> this self) this)
+    (set! (-> this ppointer) (the (pointer process) (&-> this self)))
+    (countdown (i allocated-length)
+               (let ((rec (-> this process-list i)))
+                 (set! (-> rec process) *null-process*)
+                 (set! (-> rec next) (-> this process-list (+ i 1)))))
+    (set! (-> this dead-list next) (-> this process-list 0))
+    (set! (-> this alive-list process) #f)
+    ;; The original forms the final record from the object base and byte
+    ;; offset, rather than reusing the inline-array accessor expression.
+    (set! (-> (the dead-pool-heap-rec
+                   (&+ this
+                       (* (element-psize-of dead-pool-heap-rec)
+                          (- allocated-length 1))
+                       (offset-of dead-pool-heap process-list)))
+              next)
+          #f)
+    (set! (-> this last) (-> this alive-list))
+    (set! (-> this alive-list next) #f)
+    (set! (-> this alive-list process) #f)
+    (set! (-> this first-gap) (-> this alive-list))
+    (set! (-> this first-shrink) #f)
+    (set! (-> this heap base)
+          (align& (-> this process-list allocated-length) 16))
+    (set! (-> this heap current) (-> this heap base))
+    (set! (-> this heap top) (&+ (-> this heap base) heap-size))
+    (set! (-> this heap top-base) (-> this heap top))
+    this))
+
+(defmethod gap-location ((this dead-pool-heap) (rec dead-pool-heap-rec))
+  "Return the address just after the record's process, or the start of the heap."
+  (cond
+    ((-> rec process)
+     (the pointer (+ (-> rec process allocated-length) (- *gtype-basic-offset*)
+                     (the int (-> process size)) (the int (-> rec process)))))
+    (else
+     (-> this heap base))))
+
+(defmethod gap-size ((this dead-pool-heap) (rec dead-pool-heap-rec))
+  "Measure the gap after a record, ending at the next process or the heap top."
+  (cond
+    ((-> rec process)
+     (let ((my-end (&+ (-> rec process) (-> process size)
+                       (-> rec process allocated-length))))
+       (if (-> rec next)
+           (&- (-> rec next process) my-end)
+           (&- (-> this heap top) (&+ my-end *gtype-basic-offset*)))))
+    (else
+     (if (-> rec next)
+         (&- (-> rec next process) (&+ (-> this heap base) *gtype-basic-offset*))
+         (&- (-> this heap top) (-> this heap base))))))
+
+(defmethod find-gap ((this dead-pool-heap) (rec dead-pool-heap-rec))
+  "Find the first gap after a record, returning the final record if none exists."
+  (while (and (-> rec next) (zero? (gap-size this rec)))
+    (set! rec (-> rec next)))
+  rec)
+
+(defmethod inspect ((this dead-pool-heap))
+  "Inspect the pool, its process records, and the free gaps between them."
+  (format #t "[~8x] ~A~%" this (-> this type))
+  (format #t "~Tname: ~A~%" (-> this name))
+  (format #t "~Tmask: ~D~%" (-> this mask))
+  (format #t "~Tparent: #x~X~%" (-> this parent))
+  (format #t "~Tbrother: #x~X~%" (-> this brother))
+  (format #t "~Tchild: #x~X~%" (-> this child))
+  (format #t "~Tppointer: #x~X~%" (-> this ppointer))
+  (format #t "~Tself: ~A~%" (-> this self))
+  (format #t "~Tallocated-length: ~D~%" (-> this allocated-length))
+  (format #t "~Theap: #<kheap @ #x~X>~%" (-> this heap))
+  (format #t "~Tfirst-gap: #<dead-pool-heap-rec @ #x~X>~%" (-> this first-gap))
+  (format #t "~Tfirst-shrink: #<dead-pool-heap-rec @ #x~X>~%" (-> this first-shrink))
+  (format #t "~Talive-list: #<dead-pool-heap-rec @ #x~X>~%" (-> this alive-list))
+  (format #t "~Tlast: #<dead-pool-heap-rec @ #x~X>~%" (-> this last))
+  (format #t "~Tdead-list: #<dead-pool-heap-rec @ #x~X>~%" (-> this dead-list))
+  ;; Free memory is the contiguous space after the final process.
+  (let* ((total (the int (&- (-> this heap top) (-> this heap base))))
+         (free (if (-> this last)
+                   (gap-size this (-> this last))
+                   total)))
+    (format #t "~Tprocess-list[0] @ #x~X     ~D/~D bytes used~%" (-> this process-list) (- total free) total))
+  (let ((rec (-> this alive-list))
+        (i 0))
+    (while rec
+      (when (-> rec process)
+        (format #t "~T  [~3D] #<dead-pool-heap-rec @ #x~X>  ~A~%" i rec (-> rec process)))
+      (let ((gap (gap-size this rec)))
+        (unless (zero? gap)
+          (format #t "~T   gap: ~D bytes @ #x~X~%" gap (gap-location this rec))))
+      (set! rec (-> rec next))
+      (+! i 1)))
+  this)
+
+(defmethod asize-of ((this dead-pool-heap))
+  "Return the pool's allocation size, including its process heap."
+  (+ (- (- *gtype-basic-offset*) (the int this)) (the int (-> this heap top))))
+
+(defmethod memory-used ((this dead-pool-heap))
+  "Count heap bytes through the final process, including gaps between processes."
+  (if (-> this last)
+      (- (memory-total this) (gap-size this (-> this last)))
+      0))
+
+(defmethod memory-total ((this dead-pool-heap))
+  "Return the number of bytes available for processes and their heaps."
+  (&- (-> this heap top) (-> this heap base)))
+
+(defmethod memory-free ((this dead-pool-heap))
+  "Return the contiguous free space after the final process."
+  (let ((top (-> this heap top)))
+    (if (-> this last)
+        (gap-size this (-> this last))
+        (&- top (-> this heap base)))))
+
+(defmethod compact-time ((this dead-pool-heap))
+  "Return the time spent on the most recent heap compaction."
+  (-> this compact-time))
+
+(defmethod find-gap-by-size ((this dead-pool-heap) (size int))
+  "Find the first gap large enough for size bytes, or return false."
+  (let ((rec (-> this first-gap)))
+    (while (and rec (< (gap-size this rec) size))
+      (set! rec (-> rec next)))
+    rec))
+
+(define-extern *vis-boot* basic)
+
+(defmethod get-process ((this dead-pool-heap) (type-to-make type) (stack-size int))
+  "Allocate a process in the first suitable gap, falling back to the debug pool."
+  (let ((rec (-> this dead-list next))
+        (proc (the process #f))
+        (insert (find-gap-by-size this (+ (the int (-> process size)) stack-size))))
+    (cond
+      ((and rec insert)
+       (set! (-> this dead-list next) (-> rec next))
+       (let ((next (-> insert next)))
+         (set! (-> insert next) rec)
+         (set! (-> rec next) next)
+         (when next
+           (set! (-> next prev) rec))
+         (set! (-> rec prev) insert)
+         (when (= insert (-> this last))
+           (set! (-> this last) rec))
+         (set! proc
+               (let ((allocation (gap-location this insert)))
+                 ((method-of-type process new) (the symbol allocation)
+                  process 'process stack-size)))
+         (set! (-> rec process) proc)
+         (set! (-> proc ppointer) (&-> rec process))
+         (when (= (-> this first-gap) insert)
+           (set! (-> this first-gap) (find-gap this rec)))
+         (when (or (not (-> this first-shrink))
+                   (< (the int proc) (the int (-> this first-shrink process))))
+           (set! (-> this first-shrink) rec))
+         (set! (-> proc parent) (-> this ppointer))
+         (set! (-> proc pool) this)
+         (set! (-> this child) (&-> rec process))))
+      (else
+       (when (and *debug-segment* (not (= this *debug-dead-pool*)))
+         (set! proc (get-process *debug-dead-pool* type-to-make stack-size))
+         (when (and proc *vis-boot*)
+           (format 0
+                   "WARNING: ~A ~A had to be allocated from the debug pool, because ~A was empty.~%"
+                   type-to-make
+                   proc
+                   (-> this name))))))
+    (if proc
+        (set! (-> proc type) type-to-make)
+        (format 0 "WARNING: ~A ~A could not be allocated, because ~A was empty.~%"
+                type-to-make proc (-> this name)))
+    proc))
+
+(defmethod return-process ((this dead-pool-heap) (proc process))
+  "Unlink a process and return its record to the pool, updating gap and shrink cursors."
+  (unless (= this (-> proc pool))
+    (format 0 "ERROR: process ~A does not belong to dead-pool-heap ~A.~%" proc this))
+  (change-parent proc this)
+  (set! (-> this child) #f)
+  (let ((rec (the dead-pool-heap-rec (-> proc ppointer))))
+    (when (or (= (-> this first-gap) rec)
+              (< (the int (gap-location this rec))
+                 (the int (gap-location this (-> this first-gap)))))
+      (set! (-> this first-gap) (-> rec prev)))
+    (when (= (-> this first-shrink) rec)
+      (set! (-> this first-shrink) (-> rec prev))
+      (when (not (-> this first-shrink process))
+        (set! (-> this first-shrink) #f)))
+    (set! (-> rec prev next) (-> rec next))
+    (cond
+      ((-> rec next)
+       (set! (-> rec next prev) (-> rec prev)))
+      (else
+       (set! (-> this last) (-> rec prev))))
+    (set! (-> rec next) (-> this dead-list next))
+    (set! (-> this dead-list next) rec)
+    (set! (-> rec process) *null-process*)
+    (none)))
+
+(defmethod shrink-heap ((this dead-pool-heap) (proc process))
+  "Release unused process heap space and advance the first-shrink cursor."
+  (when proc
+    (let ((rec (the dead-pool-heap-rec (-> proc ppointer))))
+      (unless (or (process-mask? (-> proc mask) heap-shrunk)
+                  (and (not (-> proc next-state))
+                       (not (-> proc state))))
+        (set! (-> proc allocated-length) (the int (&- (-> proc heap-cur) (-> proc stack))))
+        (set! (-> proc heap-top) (&-> proc stack (-> proc allocated-length)))
+        (when (< (the int proc) (the int (gap-location this (-> this first-gap))))
+          (set! (-> this first-gap) (find-gap this rec)))
+        (process-mask-set! (-> proc mask) heap-shrunk))
+      (when (= (-> this first-shrink) rec)
+        (set! (-> this first-shrink) (-> rec next)))))
+  this)
+
+(define-extern *kernel-context* kernel-context)
+(define-extern *stdcon* string)
+
+(defmethod compact ((this dead-pool-heap) (count int))
+  "Shrink and relocate processes to close gaps, increasing effort when space is low."
+  (let ((free (memory-free this))
+        (total (memory-total this)))
+    (let ((perc (/ (the float free) (the float total))))
+      (cond
+        ((< perc 0.1)
+         (set! count 1000)
+         (when (and *debug-segment* (-> *kernel-context* low-memory-message))
+           (format *stdcon* "~3LLow Actor Memory~%~0L")))
+        ((< perc 0.2)
+         (set! count (* count 4)))
+        ((< perc 0.3)
+         (set! count (* count 2))))))
+  (set! (-> this compact-count-targ) (the uint count))
+  (set! (-> this compact-count) (the uint 0))
+  (countdown (ii count)
+             (let ((shrink (-> this first-shrink)))
+               (when (not shrink)
+                 (set! shrink (set! (-> this first-shrink) (-> this alive-list next))))
+               (when shrink
+                 (shrink-heap this (-> shrink process))))
+             (let ((gap (-> this first-gap)))
+               (when (-> gap next)
+                 (let ((proc (-> gap next process))
+                       (size (gap-size this gap)))
+                   (unless (zero? size)
+                     (when (< size 0)
+                       (break))
+                     (shrink-heap this proc)
+                     (relocate proc (- size))
+                     (set! (-> this first-gap) (find-gap this gap))
+                     (+! (-> this compact-count) 1))))))
+  (none))
+
+(defmethod churn ((this dead-pool-heap) (count int))
+  "Move active records to the heap end to exercise process relocation."
+  (countdown (ii count)
+             (let ((rec (-> this alive-list next)))
+               (when rec
+                 (when (or (= (-> this first-gap) rec)
+                           (< (the int (gap-location this rec)) (the int (gap-location this (-> this first-gap)))))
+                   (set! (-> this first-gap) (-> rec prev)))
+                 (when (= (-> this first-shrink) rec)
+                   (set! (-> this first-shrink) (-> rec prev))
+                   (when (not (-> this first-shrink process))
+                     (set! (-> this first-shrink) #f)))
+                 (set! (-> rec prev next) (-> rec next))
+                 (cond
+                   ((-> rec next)
+                    (set! (-> rec next prev) (-> rec prev)))
+                   (else
+                    (set! (-> this last) (-> rec prev))))
+                 (let* ((insert (-> this last))
+                        (next (-> insert next)))
+                   (set! (-> insert next) rec)
+                   (set! (-> rec next) next)
+                   (when next
+                     (set! (-> next prev) rec))
+                   (set! (-> rec prev) insert)
+                   (set! (-> this last) rec)
+                   (set! (-> rec process)
+                         (relocate (-> rec process)
+                                   (the int (&- (gap-location this insert) (the int (&- (-> rec process) *gtype-basic-offset*))))))))))
+  (none))
+
+;; Process searching and traversal.
+
+(define-extern *null-kernel-context* kernel-context)
+
+(define *global-search-name* (the basic #f))
+(define *global-search-count* 0)
+
+(define-extern search-process-tree (function process-tree (function process-tree object) process))
+(define-extern iterate-process-tree (function process-tree (function object object) kernel-context object))
+(define-extern execute-process-tree (function process-tree (function object object) kernel-context object))
+
+(defun process-by-name ((name basic) (pool process-tree))
+  "Look up a process in the given pool by name."
+  (set! *global-search-name* (the basic name))
+  (search-process-tree pool
+                       (lambda ((var process))
+                         "Compare a process name with the current search name."
+                         (name= (-> var name) *global-search-name*))))
+
+(defun process-not-name ((name basic) (pool process-tree))
+  "Find a process whose name differs from the given name."
+  (set! *global-search-name* (the basic name))
+  (search-process-tree pool
+                       (lambda ((var process))
+                         "Reject the current search name."
+                         (not (name= (-> var name) *global-search-name*)))))
+
+(defun process-count ((this process-tree))
+  "Count the processes in a tree."
+  (set! *global-search-count* 0)
+  (iterate-process-tree this
+                        (lambda ((this process))
+                          "Count one visited process."
+                          (+! *global-search-count* 1)
+                          #t)
+                        *null-kernel-context*)
+  *global-search-count*)
+
+(defun kill-by-name ((name basic) (pool process-tree))
+  "Deactivate every process with the given name."
+  (let ((proc (the process-tree #f)))
+    (while (set! proc (process-by-name name pool))
+      (deactivate proc))))
+
+(defun kill-by-type ((type type) (pool process-tree))
+  "Deactivate every process with the given type."
+  (set! *global-search-name* (the basic type))
+  (let ((proc (the process #f)))
+    (while (set! proc
+                 (search-process-tree pool
+                                      (lambda ((var process))
+                                        "Compare a process type with the current search type."
+                                        (= (-> var type) (the type *global-search-name*)))))
+      (deactivate proc))))
+
+(defun kill-not-name ((name basic) (pool process-tree))
+  "Deactivate processes whose names differ from the given name."
+  (let ((proc (the process-tree #f)))
+    (while (set! proc (process-not-name name pool))
+      (deactivate proc))))
+
+(defun kill-not-type ((type type) (pool process-tree))
+  "Deactivate processes whose types differ from the given type."
+  (set! *global-search-name* (the basic type))
+  (let ((proc (the process-tree #f)))
+    (while (set! proc
+                 (search-process-tree pool
+                                      (lambda ((var process))
+                                        "Reject the current search type."
+                                        (!= (-> var type) (the type *global-search-name*)))))
+      (deactivate proc))))
+
+(defmethod run-logic? ((this process))
+  "Allow execution unless a derived process overrides this method."
+  #t)
+
+(defun iterate-process-tree ((this process-tree) (func (function object object)) (context kernel-context))
+  "Visit processes recursively, skipping children when func returns 'dead."
+  (let ((ret (or (process-mask? (-> this mask) process-tree)
+                 (func this))))
+    (cond
+      ((eq? ret 'dead))
+      (else
+       (let ((brother (-> this child)))
+         (while brother
+           ;; The callback may unlink the current child. Save its sibling first.
+           (let ((old-brother (-> (-> brother) brother)))
+             (iterate-process-tree (-> brother) func context)
+             (set! brother old-brother))))))
+    ret))
+
+(defun execute-process-tree ((this process-tree) (func (function object object)) (context kernel-context))
+  "Visit runnable processes, skipping children when func returns 'dead."
+  (let ((ret (or (process-mask? (-> this mask) process-tree)
+                 (not (and (zero? (logand (-> context prevent-from-run) (-> this mask)))
+                           (run-logic? this)))
+                 (func this))))
+    (cond
+      ((eq? ret 'dead))
+      (else
+       (let ((brother (-> this child)))
+         (while brother
+           (let ((temp (-> (-> brother) brother)))
+             (execute-process-tree (-> brother) func context)
+             (set! brother temp))))))
+    ret))
+
+(defun search-process-tree ((obj process-tree) (func (function process-tree object)))
+  (unless (process-mask? (-> obj mask) process-tree)
+    (when (func obj)
+      (return-from search-process-tree obj)))
+  (let ((brother (-> obj child)))
+    (while brother
+      (let ((temp (-> brother brother)))
+        (let ((ret (search-process-tree (-> brother) func)))
+          (when ret
+            (return-from search-process-tree ret)))
+        (set! brother temp)))))
+
+;; The dispatcher runs trans, code, and post in temporary or suspended threads.
+
+(define-extern *listener-function* (function object))
+(define-extern *listener-process* process)
+(define-extern *enable-method-set* int)
+(define-extern *active-pool* process-tree)
+(define-extern *stdcon0* string)
+(define-extern *stdcon1* string)
+(define-extern *debug-draw-pauseable* symbol)
+(define-extern *dram-stack* (pointer uint8))
+
+(defmacro with-method-set (setting &rest body)
+  "Temporarily adjust method replacement permission while evaluating body."
+  ;; The original macro uses the compiler-specific `code-node-ref`; the
+  ;; setting is an ordinary one-element form here, so Scheme `car` is enough.
+  (let ((level (car setting)))
+    `(begin
+      (+! *enable-method-set* ,level)
+      ,@body
+      ;; Fold the inverse level while expanding, matching the original
+      ;; immediate update instead of constructing a runtime negation.
+      (+! *enable-method-set* ,(- 0 level))
+      (none))))
+
+(defun kernel-dispatcher ()
+  "Run the pending listener function and each runnable process."
+  (when *listener-function*
+    (with-method-set (1)
+      (let ((result (reset-and-call (-> *listener-process* main-thread) *listener-function*)))
+        (format #t "~D        #x~X        ~F        ~A~%" result result result result))
+      (set! *listener-function* (the (function object) #f))))
+  (execute-process-tree *active-pool*
+                        (lambda ((this process))
+                          "Run one process's hooks and resume its main thread."
+                          (let ((context *kernel-context*))
+                            (case (-> this status)
+                              (('waiting-to-run 'suspended)
+                               (set! (-> context current-process) this)
+                               (cond
+                                 ((process-mask? (-> this mask) pause)
+                                  (set! *stdcon* *stdcon1*)
+                                  (set! *debug-draw-pauseable* #t))
+                                 (else
+                                  (set! *stdcon* *stdcon0*)
+                                  (set! *debug-draw-pauseable* #f)))
+                               (when (-> this trans-hook)
+                                 ;; Trans can reuse the suspended main thread's stack.
+                                 (let ((trans (new 'process 'cpu-thread this 'trans
+                                                   PROCESS_STACK_SAVE_SIZE (-> this main-thread stack-top))))
+                                   (reset-and-call trans (-> this trans-hook))
+                                   (delete trans)
+                                   (when (eq? (-> this status) 'dead)
+                                     (set! (-> context current-process) #f)
+                                     (return 'dead))))
+                               (if (process-mask? (-> this mask) sleep-code)
+                                   (set! (-> this status) 'suspended)
+                                   ((-> this main-thread resume-hook) (-> this main-thread)))
+                               (cond
+                                 ((eq? (-> this status) 'dead)
+                                  (set! (-> context current-process) #f)
+                                  'dead)
+                                 (else
+                                  (when (-> this post-hook)
+                                    ;; Post uses DRAM so animation can use the scratchpad.
+                                    (let ((post (new 'process 'cpu-thread this 'post PROCESS_STACK_SAVE_SIZE
+                                                     (&+ *dram-stack* DPROCESS_STACK_SIZE))))
+                                      (reset-and-call post (-> this post-hook))
+                                      (delete post)
+                                      (when (eq? (-> this status) 'dead)
+                                        (set! (-> context current-process) #f)
+                                        (return 'dead))
+                                      (set! (-> this status) 'suspended)))
+                                  (set! (-> context current-process) #f)
+                                  #f)))
+                              (('dead) 'dead))))
+                        *kernel-context*))
+
+(define-extern inspect-process-tree (function process-tree int int symbol process-tree))
+
+(defun inspect-process-tree ((this process-tree) (level int) (mask int) (detail symbol))
+  "Print a process tree, optionally inspecting each node in detail."
+  (print-tree-bitmask mask level)
+  (cond
+    (detail
+     (format #t "__________________~%")
+     (format #t "~S~A~%" (if (zero? level)
+                             ""
+                             "+---") this)
+     (protect (*print-column*)
+              (set! *print-column* (the binteger (* level 4)))
+              (inspect this)))
+    (else
+     (format #t "~S~A~%" (if (zero? level)
+                             ""
+                             "+---") this)))
+  (let ((child (-> this child)))
+    (while child
+      (inspect-process-tree (-> child)
+                            (+ level 1)
+                            (if (not (-> (-> child) brother))
+                                mask
+                                (logior mask (ash 1 (+ 1 level))))
+                            detail)
+      (set! child (-> (-> child) brother))))
+  this)
+
+;; Dynamic catch and cleanup frames belong to the current process.
+
+(defmethod new catch-frame ((allocation symbol) (type-to-make type) (name symbol)
+                            (func function) (param-block (pointer uint64)))
+  "Save the caller's context and run func with the supplied eight arguments."
+  (declare (no-gp))
+  (rlet ((pp :reg s6 :type process)
+         (ra :reg ra :type int)
+         (sp :reg sp :type int)
+         (s0 :reg s0 :type uint128)
+         (s1 :reg s1 :type uint128)
+         (s2 :reg s2 :type uint128)
+         (s3 :reg s3 :type uint128)
+         (s4 :reg s4 :type uint128)
+         (s5 :reg s5 :type uint128)
+         (gp :reg gp :type uint128)
+         (fp :reg fp :type uint128)
+         (fs0 :reg f20 :type float)
+         (fs1 :reg f22 :type float)
+         (fs2 :reg f24 :type float)
+         (fs3 :reg f26 :type float)
+         (fs4 :reg f28 :type float)
+         (fs5 :reg f30 :type float))
+    (let ((this (the catch-frame (&+ (the pointer allocation) *gtype-basic-offset*))))
+      (set! (-> this type) type-to-make)
+      (set! (-> this name) name)
+      (set! (-> this ra) ra)
+      ;; Catch resumes at the caller, above the constructor's own call frame.
+      (set! (-> this sp) (+ sp 16))
+      (set! (-> this rreg 0) s0)
+      (set! (-> this rreg 1) s1)
+      (set! (-> this rreg 2) s2)
+      (set! (-> this rreg 3) s3)
+      (set! (-> this rreg 4) s4)
+      (set! (-> this rreg 5) s5)
+      (set! (-> this rreg 6) gp)
+      (set! (-> this rreg 7) fp)
+      (set! (-> this freg 0) fs0)
+      (set! (-> this freg 1) fs1)
+      (set! (-> this freg 2) fs2)
+      (set! (-> this freg 3) fs3)
+      (set! (-> this freg 4) fs4)
+      (set! (-> this freg 5) fs5)
+      (set! (-> this next) (-> pp stack-frame-top))
+      (set! (-> pp stack-frame-top) this)
+      (let ((ret ((the (function uint uint uint uint uint uint uint uint object) func)
+                  (-> param-block 0) (-> param-block 1)
+                  (-> param-block 2) (-> param-block 3)
+                  (-> param-block 4) (-> param-block 5)
+                  (-> param-block 6) (-> param-block 7))))
+        (set! (-> pp stack-frame-top) (-> pp stack-frame-top next))
+        ret))))
+
+(defun throw-dispatch ((this catch-frame) (value object))
+  "Restore the catch frame's saved context and return the supplied value."
+  (declare (asm-func none))
+  (rlet ((pp :reg s6 :type process)
+         (sp :reg sp :type int)
+         (s0 :reg s0 :type uint128)
+         (s1 :reg s1 :type uint128)
+         (s2 :reg s2 :type uint128)
+         (s3 :reg s3 :type uint128)
+         (s4 :reg s4 :type uint128)
+         (s5 :reg s5 :type uint128)
+         (gp :reg gp :type uint128)
+         (fp :reg fp :type uint128)
+         (fs0 :reg f20 :type float)
+         (fs1 :reg f22 :type float)
+         (fs2 :reg f24 :type float)
+         (fs3 :reg f26 :type float)
+         (fs4 :reg f28 :type float)
+         (fs5 :reg f30 :type float)
+         (ret :reg v0 :type uint128))
+    (set! (-> pp stack-frame-top) (-> this next))
+    (set! fs0 (-> this freg 0))
+    (set! fs1 (-> this freg 1))
+    (set! fs2 (-> this freg 2))
+    (set! fs3 (-> this freg 3))
+    (set! fs4 (-> this freg 4))
+    (set! fs5 (-> this freg 5))
+    (set! s0 (-> this rreg 0))
+    (set! s1 (-> this rreg 1))
+    (set! s2 (-> this rreg 2))
+    (set! s3 (-> this rreg 3))
+    (set! s4 (-> this rreg 4))
+    (set! s5 (-> this rreg 5))
+    (set! gp (-> this rreg 6))
+    (set! fp (-> this rreg 7))
+    (set! sp (-> this sp))
+    (j (-> this ra) :delay (m.q ret value))))
+
+(defun throw ((name symbol) (value object))
+  "Unwind cleanup frames and return value from the catch named by name."
+  (declare (asm-func none))
+  (rlet ((pp :reg s6 :type process)
+         (fp :reg fp :type function)
+         (t9 :reg t9 :type function))
+    (m fp t9)
+    (do ((cur (-> pp stack-frame-top) (-> cur next)))
+        ((not cur))
+      (when (and (eq? (-> cur name) name) (eq? (-> cur type) catch-frame))
+        (throw-dispatch (the catch-frame cur) value))
+      (let ((type (-> cur type)))
+        (when (eq? type protect-frame)
+          ((-> (the protect-frame cur) exit)))))
+    (format 0 "ERROR: throw could not find tag ~A~%" name)
+    (break)))
+
+(defmethod new protect-frame ((allocation symbol) (type-to-make type) (func (function object)))
+  "Push a cleanup function onto the current process's frame chain."
+  (let ((this (the protect-frame (&+ (the pointer allocation) *gtype-basic-offset*))))
+    (set! (-> this type) type-to-make)
+    (set! (-> this name) 'protect-frame)
+    (set! (-> this exit) func)
+    (rlet ((pp :reg s6 :type process))
+      (set! (-> this next) (-> pp stack-frame-top))
+      (set! (-> pp stack-frame-top) this))
+    this))
+
+(defun previous-brother ((proc process-tree))
+  "Find the preceding sibling link; return false for the first child."
+  (let ((parent (-> proc parent)))
+    (the process-tree
+         (when parent
+           (let ((child (-> parent 0 child)))
+             ;; This unused helper compares a link directly with the node.
+             (when (= (the process-tree child) proc)
+               (return (the process-tree #f)))
+             (while child
+               (when (= (the process-tree (-> child 0 brother)) proc)
+                 (return (the process-tree child)))
+               (set! child (-> child 0 brother))))))))
+
+(defun change-parent ((this process-tree) (new-parent process-tree))
+  "Unlink this from its parent and prepend it to new-parent's children."
+  (let ((parent (-> this parent)))
+    (when parent
+      (let ((proc (-> parent 0 child)))
+        (if (eq? (ppointer->process proc) this)
+            (set! (-> parent 0 child) (-> this brother))
+            (begin
+             (while (not (eq? (ppointer->process (-> proc 0 brother)) this))
+               (nop!)
+               (nop!)
+               (nop!)
+               (set! proc (-> proc 0 brother)))
+             (set! (-> proc 0 brother) (-> this brother))))))
+    (set! (-> this parent) (-> new-parent ppointer))
+    (set! (-> this brother) (-> new-parent child))
+    (set! (-> new-parent child) (-> this ppointer))
+    this))
+
+(defun change-brother ((this process-tree) (dest process-tree))
+  "Move this before dest in its sibling list; this unused helper retains its link-layout bug."
+  (when (and this (!= (the process-tree (-> this brother)) dest) (!= this dest))
+    (let ((parent (-> this parent)))
+      (when parent
+        (let ((proc (-> parent 0 child))
+              (before-this (the (pointer process-tree) #f))
+              (before-dest (the (pointer process-tree) #f)))
+          (when (= (ppointer->process proc) this)
+            (set! before-this parent))
+          (when (= (ppointer->process proc) dest)
+            (set! before-dest parent))
+          (while (and (-> proc 0 brother) (or (not before-this) (not before-dest)))
+            (when (= (the process-tree (-> (ppointer->process proc) brother)) dest)
+              (set! before-dest proc))
+            (when (= (the process-tree (-> (ppointer->process proc) brother)) this)
+              (set! before-this proc))
+            (set! proc (-> proc 0 brother)))
+          ;; The original writes directly through the links as though they
+          ;; were process-tree objects, instead of dereferencing them first.
+          (cond
+            ((or (not before-this) (not before-dest))
+             (return (none)))
+            ((= before-this parent)
+             (set! (-> (the process-tree before-this) child) (-> this brother)))
+            (else
+             (set! (-> (the process-tree before-this) brother) (-> this brother))))
+          (cond
+            ((= before-dest parent)
+             (set! (-> this brother) (-> (the process-tree before-dest) child))
+             (set! (-> (the process-tree before-dest) child) (-> this ppointer)))
+            (else
+             (set! (-> this brother) (-> (the process-tree before-dest) brother))
+             (set! (-> (the process-tree before-dest) brother) (-> this ppointer))))))))
+  this)
+
+(defun change-to-last-brother ((this process-tree))
+  "Move this to the end of its parent's child list."
+  (when (and (-> this brother) (-> this parent))
+    (let* ((parent (-> this parent))
+           (proc (-> parent 0 child)))
+      (cond
+        ((= (-> proc 0) this)
+         (set! (-> parent 0 child) (-> this brother)))
+        (else
+         (while (!= (-> proc 0 brother 0) this)
+           (nop!)
+           (nop!)
+           (nop!)
+           (nop!)
+           (set! proc (-> proc 0 brother)))
+         (set! (-> proc 0 brother) (-> this brother))))
+      (while (-> proc 0 brother)
+        (nop!)
+        (nop!)
+        (nop!)
+        (nop!)
+        (set! proc (-> proc 0 brother)))
+      (set! (-> proc 0 brother) (-> this ppointer))
+      (set! (-> this brother) #f)))
+  this)
+
+(defmethod activate ((this process) (dest process-tree) (name basic) (stack-top pointer))
+  "Prepare a process's heap and main thread, then attach it to dest."
+  (set! (-> this mask) (the process-mask (logand PROCESS_CLEAR_MASK (-> dest mask))))
+  (set! (-> this status) 'ready)
+  (let ((pid (-> *kernel-context* next-pid)))
+    (set! (-> this pid) pid)
+    (set! (-> *kernel-context* next-pid) (+ 1 pid)))
+  (set! (-> this top-thread) #f)
+  (set! (-> this main-thread) #f)
+  (set! (-> this name) name)
+  (set! (-> this heap-base)
+        (set! (-> this heap-cur) (&+ (-> this stack) (-> this type heap-base))))
+  (set! (-> this stack-frame-top) #f)
+  (mem-set32! (-> this stack) (the int (/ (-> this type heap-base) 4)) 0)
+  (set! (-> this trans-hook) #f)
+  (set! (-> this post-hook) #f)
+  (set! (-> this event-hook) #f)
+  (set! (-> this state) #f)
+  (set! (-> this next-state) #f)
+  (if (process-mask? (-> dest mask) process-tree)
+      (set! (-> this entity) #f)
+      (set! (-> this entity) (-> (the process dest) entity)))
+  (set! (-> this connection-list next1) #f)
+  (set! (-> this connection-list prev1) #f)
+  (let ((thread (new 'process 'cpu-thread this 'code PROCESS_STACK_SAVE_SIZE stack-top)))
+    (set! (-> this main-thread) thread))
+  (change-parent this dest))
+
+(defun run-function-in-process ((this process) (func function)
+                                (a0 object) (a1 object) (a2 object)
+                                (a3 object) (a4 object) (a5 object))
+  "Initialize a process on the caller's stack, returning on completion or a state change."
+  (rlet ((pp :reg s6 :type process))
+    (let ((param-array (new 'stack-no-clear 'array 'uint64 6)))
+      (set! (-> param-array 0) (the uint64 a0))
+      (set! (-> param-array 1) (the uint64 a1))
+      (set! (-> param-array 2) (the uint64 a2))
+      (set! (-> param-array 3) (the uint64 a3))
+      (set! (-> param-array 4) (the uint64 a4))
+      (set! (-> param-array 5) (the uint64 a5))
+      (let* ((old-pp pp)
+             (func-val (begin
+                        (set! pp this)
+                        (set! (-> pp status) 'initialize)
+                        (new 'stack 'catch-frame 'initialize func param-array))))
+        (case (-> pp status)
+          (('initialize)
+           (set! (-> pp status) 'initialize-dead)
+           (deactivate pp))
+          (('initialize-go)
+           (set! (-> pp status) 'waiting-to-run)
+           (when (eq? (-> pp pool type) dead-pool-heap)
+             (shrink-heap (the dead-pool-heap (-> pp pool)) pp))))
+        (set! pp old-pp)
+        func-val))))
+
+(defun set-to-run-bootstrap ()
+  "Pass the saved arguments to a new main-thread function and arrange cleanup."
+  (declare (asm-func none))
+  (rlet ((s0 :reg s0 :type uint)
+         (s1 :reg s1 :type uint)
+         (s2 :reg s2 :type uint)
+         (s3 :reg s3 :type uint)
+         (s4 :reg s4 :type uint)
+         (s5 :reg s5 :type uint)
+         (gp :reg gp :type function)
+         (t9 :reg t9 :type function)
+         (ra :reg ra :type function)
+         (a0 :reg a0 :type uint)
+         (a1 :reg a1 :type uint)
+         (a2 :reg a2 :type uint)
+         (a3 :reg a3 :type uint)
+         (a4 :reg t0 :type uint)
+         (a5 :reg t1 :type uint))
+    (m t9 gp)
+    (m a0 s0)
+    (m a1 s1)
+    (m a2 s2)
+    (m a3 s3)
+    (m a4 s4)
+    (m ra return-from-thread-dead)
+    (j t9 :delay (m a5 s5))))
+
+(defun set-to-run ((thread cpu-thread) (func function)
+                   (a0 object) (a1 object) (a2 object) (a3 object) (a4 object) (a5 object))
+  "Start the main thread with six arguments on its next resume."
+  (let ((proc (-> thread process)))
+    (set! (-> proc status) 'waiting-to-run)
+    (set! (-> thread rreg 0) (the uint a0))
+    (set! (-> thread rreg 1) (the uint a1))
+    (set! (-> thread rreg 2) (the uint a2))
+    (set! (-> thread rreg 3) (the uint a3))
+    (set! (-> thread rreg 4) (the uint a4))
+    (set! (-> thread rreg 5) (the uint a5))
+    (set! (-> thread rreg 6) (the uint func))
+    (set! (-> thread pc) (the pointer set-to-run-bootstrap))
+    (set! (-> thread sp) (-> thread stack-top))))
+
+(defmethod deactivate ((this process-tree))
+  "Process-tree grouping nodes have no execution context to deactivate."
+  #f)
+
+(field-set!
+ (define dead-state
+     (new 'static 'state
+          :name 'dead-state :next #f :exit #f :code #f
+          :trans #f :post #f :enter #f :event #f))
+ :code (the (function object :behavior process) nothing))
+
+(define entity-deactivate-handler (the (function process entity-actor none) nothing))
+(define-extern process-disconnect (function process int))
+
+(defmacro with-process (process &rest body)
+  "Evaluate body with pp set to process, then restore the previous process."
+  ;; GOOS syntax objects are already retained objects; unlike the original
+  ;; compiler's code nodes, a generated symbol needs no `freeze` wrapper.
+  `(rlet ((pp :reg s6 :type process))
+     (let ((saved-pp pp))
+       (set! pp ,process)
+       ;; Preserve the discarded block-result web from the original macro,
+       ;; then restore pp as a statement so the restore has no result copy.
+       (block ,(gensym) ,@body)
+       ;; The original expansion retains a false-valued statement sentinel
+       ;; before restoring pp.
+       (let ((body-result #f))
+         (none))
+       (set! pp saved-pp)
+       (none))))
+
+(defmethod deactivate ((this process))
+  "Run cleanup handlers, deactivate children, and return this process to its pool."
+  (unless (eq? (-> this status) 'dead)
+    (set! (-> this next-state) dead-state)
+    (when (-> this entity)
+      (entity-deactivate-handler this (-> this entity)))
+    (with-process this
+      (do ((cur (-> pp stack-frame-top) (-> cur next)))
+          ((not cur))
+        (case (-> cur type)
+          ((protect-frame state)
+           ((-> (the protect-frame cur) exit))))))
+    (process-disconnect this)
+    (let ((bro (-> this child)))
+      (while bro
+        (let ((temp (-> (-> bro) brother)))
+          (deactivate (-> bro))
+          (set! bro temp))))
+    (return-process (-> this pool) this)
+    (set! (-> this state) #f)
+    (set! (-> this next-state) #f)
+    (set! (-> this entity) #f)
+    (set! (-> this pid) 0)
+    (cond
+      ((eq? (-> *kernel-context* current-process) this)
+       (set! (-> this status) 'dead)
+       (abandon))
+      ((eq? (-> this status) 'initialize)
+       (set! (-> this status) 'dead)
+       (throw 'initialize #f)))
+    (set! (-> this status) 'dead)
+    (none)))
+
+(let ((this (define *listener-process* (new 'global 'process 'listener 2048))))
+  (set! (-> this status) 'ready)
+  (set! (-> this pid) 1)
+  (set! (-> this main-thread)
+        (new 'process 'cpu-thread this 'main PROCESS_STACK_SAVE_SIZE
+             (&+ *dram-stack* DPROCESS_STACK_SIZE))))
+
+(define *null-process* (new 'global 'process 'listener 16))
+(define *vis-boot* #f)
+
+(define *16k-dead-pool* (new 'global 'dead-pool 1 (* 16 1024) '*16k-dead-pool*))
+(define *8k-dead-pool* (new 'global 'dead-pool 1 (* 8 1024) '*8k-dead-pool*))
+(define *4k-dead-pool* (new 'global 'dead-pool 4 (* 4 1024) '*4k-dead-pool*))
+(define *target-dead-pool* (new 'global 'dead-pool 1 (* 48 1024) '*target-dead-pool*))
+(define *camera-dead-pool* (new 'global 'dead-pool 7 (* 4 1024) '*camera-dead-pool*))
+(define *camera-master-dead-pool*
+    (new 'global 'dead-pool 1 (* 8 1024) '*camera-master-dead-pool*))
+
+(if *debug-segment*
+    (define *debug-dead-pool*
+        (new 'debug 'dead-pool-heap '*debug-dead-pool* 768 (* 1024 1024))))
+
+(define *nk-dead-pool*
+    (new 'global 'dead-pool-heap '*nk-dead-pool* 768 PROCESS_HEAP_SIZE))
+(define *default-dead-pool* (the dead-pool *nk-dead-pool*))
+(define *pickup-dead-pool* (the dead-pool *nk-dead-pool*))
+
+(define *dead-pool-list*
+    '(*4k-dead-pool* *8k-dead-pool* *16k-dead-pool* *nk-dead-pool*
+      *target-dead-pool* *camera-dead-pool* *camera-master-dead-pool*))
+
+(define *active-pool* (new 'global 'process-tree 'active-pool))
+(change-parent (define *display-pool* (new 'global 'process-tree 'display-pool)) *active-pool*)
+(change-parent
+ (define *camera-pool*
+     (field-set! (new 'global 'process-tree 'camera-pool)
+                 :mask (process-mask pause menu progress camera process-tree)))
+ *active-pool*)
+(change-parent
+ (define *target-pool*
+     (field-set! (new 'global 'process-tree 'target-pool)
+                 :mask (process-mask pause menu progress process-tree)))
+ *active-pool*)
+(change-parent
+ (define *entity-pool*
+     (field-set! (new 'global 'process-tree 'entity-pool)
+                 :mask (process-mask pause menu progress entity process-tree)))
+ *active-pool*)
+(change-parent
+ (define *default-pool*
+     (field-set! (new 'global 'process-tree 'default-pool)
+                 :mask (process-mask pause menu progress process-tree)))
+ *active-pool*)

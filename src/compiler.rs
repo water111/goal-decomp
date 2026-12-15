@@ -77,11 +77,13 @@ impl Compiler {
 
         let eval_result = self
             .repl_body(read_result.code)
-            .map_err(|e| format!("{}\n{}", e.err, self.goos.reader.format_err_span(&e.loc)))?;
+            .map_err(|e| format!("{}\n{}", e.err, self.goos.reader.format_err_span(&e.loc)));
 
-        self.goos.heap.gc_with_roots(self.defs.gc_roots());
-
-        Ok(eval_result)
+        // No temporary values or pending definitions survive REPL evaluation.
+        self.goos
+            .heap
+            .gc_and_report(self.defs.gc_roots().into_iter());
+        eval_result
     }
 
     /// Evaluate a list of forms in the REPL.

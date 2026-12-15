@@ -386,3 +386,14 @@
   (:documentation
    "Data sent between processes when sending an event.
     There's a symbol to identify the message, then 7 64-bit parameters."))
+
+;; GOAL linker options
+(defenum link-flag
+  (output-load-msg       ;; inform listener of objects loaded
+   output-load-true-msg  ;; Add true flag to the output message above.
+   execute-login         ;; run initializers of objects
+   print-login           ;; unused debug print of object login
+   force-debug           ;; force loading the debug segment
+   fast-link)            ;; faster link when methods are defined in order
+  :bit-list #t
+  :type int32)

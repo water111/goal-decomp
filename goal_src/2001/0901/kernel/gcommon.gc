@@ -395,6 +395,9 @@
 (defmacro when (condition &rest body)
   `(if ,condition (begin ,@body)))
 
+(defmacro unless (condition &rest body)
+  `(if (not ,condition) (begin ,@body)))
+
 (defmacro if (condition true-case &rest false-case)
   (if (> (length false-case) 1)
       (error "if accepts at most one false case")

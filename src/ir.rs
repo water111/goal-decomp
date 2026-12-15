@@ -110,6 +110,25 @@ pub fn gpr(reg: Gpr) -> AsmOperand {
     AsmOperand::Ee(ee::Operand::Register(ee::gprr(reg)))
 }
 
+#[derive(Clone, Copy)]
+pub enum Address {
+    Function(usize),
+    Data(usize),
+}
+
+pub enum DataLink {
+    Type(SymId, u8),
+    Symbol(SymId),
+    Pointer(Address),
+}
+
+pub struct StaticData {
+    pub segment: usize,
+    pub tag: u8,
+    pub bytes: Vec<u8>,
+    pub links: Vec<(u32, DataLink)>,
+}
+
 pub enum Ir {
     Align(u32),
     Copy(IrReg, IrReg),
@@ -124,11 +143,11 @@ pub enum Ir {
     Integer(VRegId, i64),
     Float(VRegId, f32),
     Symbol(VRegId, SymId),
-    String(VRegId, String),
+    Static(VRegId, usize),
     LoadGlobal(VRegId, SymId),
     StoreGlobal(SymId, IrReg),
-    FunctionHi(VRegId, usize),
-    FunctionLo(VRegId, VRegId),
+    AddressHi(VRegId, Address),
+    AddressLo(VRegId, VRegId),
     // TODO: consider if this can be consolidated with other loads?
 }
 
