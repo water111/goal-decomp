@@ -67,6 +67,12 @@ impl AllegroHash for f32 {
 }
 
 impl AllegroHash for String {
+    fn allegro_hash(&self) -> u16 {
+        self.as_str().allegro_hash()
+    }
+}
+
+impl AllegroHash for &str {
     /// Allegro case-insensitive string hash.
     fn allegro_hash(&self) -> u16 {
         assert!(self.is_ascii());
@@ -173,6 +179,13 @@ impl<K: AllegroHash + PartialEq + Clone, V> AllegroHashTable<K, V> {
     /// that Allegro Common Lisp would have iterated through.
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&K, &V)> {
         self.entries.iter().filter_map(|entry| match entry {
+            Entry::Empty => None,
+            Entry::Filled { key, value, .. } => Some((key, value)),
+        })
+    }
+
+    pub fn into_entries(self) -> impl DoubleEndedIterator<Item = (K, V)> {
+        self.entries.into_iter().filter_map(|entry| match entry {
             Entry::Empty => None,
             Entry::Filled { key, value, .. } => Some((key, value)),
         })

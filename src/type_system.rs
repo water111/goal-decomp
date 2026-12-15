@@ -135,6 +135,7 @@ pub enum Array {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Field {
     pub name: SymId,
+    pub print_as: Option<SymId>,
     pub ty: TypeSpecId,
     pub offset: u32,
     pub align_override: Option<u8>,
@@ -156,6 +157,7 @@ pub struct StructureType {
 #[derive(Clone, PartialEq, Eq)]
 pub struct BitField {
     pub name: SymId,
+    pub print_as: Option<SymId>,
     pub ty: TypeSpecId,
     pub offset: u32,
     pub size: u32,
@@ -221,7 +223,7 @@ impl Type {
             sym!("object") => TypeKind::Value(ValueType {
                 size: POINTER_SIZE,
                 integer: false,
-                sign_extend: false,
+                sign_extend: true,
                 fpr: false,
             }),
             _ => return None,
@@ -273,7 +275,7 @@ impl Type {
                         v.integer = true;
                         v.sign_extend = true;
                     }
-                    sym!("uinteger") => v.sign_extend = false,
+                    sym!("pointer") | sym!("inline-array") | sym!("uinteger") => v.sign_extend = false,
                     sym!("float") => v.fpr = true,
                     _ => (),
                 }

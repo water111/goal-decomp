@@ -447,6 +447,21 @@ impl Heap {
         self.allocated_count() > self.next_gc
     }
 
+    pub fn alloc_string(&mut self, text: String, at: SpanRef) -> Object {
+        Object {
+            value: Value::String(self.strings.alloc(text)),
+            span: Some(at),
+        }
+    }
+
+    pub fn alloc_list(&mut self, items: &[Object], at: SpanRef) -> Object {
+        let mut list = Object::make_empty_list(Some(at));
+        for &item in items.iter().rev() {
+            list = self.alloc_pair_obj(item, list, Some(at));
+        }
+        list
+    }
+
     pub fn alloc_pair(&mut self, car: Object, cdr: Object) -> PairId {
         self.pairs.alloc(Pair { car, cdr })
     }

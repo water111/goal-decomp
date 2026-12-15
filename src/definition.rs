@@ -339,6 +339,23 @@ impl DefinitionContext<'_> {
         Ok(Some(name))
     }
 
+    pub fn common_ancestor(
+        &mut self,
+        a: SymId,
+        b: SymId,
+        at: SpanRef,
+    ) -> Result<Option<SymId>, Error> {
+        if a == b {
+            return Ok(Some(a));
+        }
+        let mut ancestors = Vec::new();
+        self.find_in_type_chain(a, at, |_, ty| {
+            ancestors.push(ty);
+            ty == b
+        })?;
+        self.find_in_type_chain(b, at, |_, ty| ancestors.contains(&ty))
+    }
+
     pub fn is_subtype(&mut self, name: SymId, parent: SymId, at: SpanRef) -> Result<bool, Error> {
         Ok(self.find_in_type_chain(name, at, |_, ty| ty == parent)?.is_some())
     }

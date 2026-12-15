@@ -1,0 +1,400 @@
+;; GOAL common library
+
+;; The type system is bootstrapped in combination with the compiler,
+;; which knows about sizes and tagging behavior, but doesn't
+;; know the exact inheritance hierarchy and methods.
+
+(deftype-extern symbol)
+(deftype-extern type)
+(deftype-extern int)
+(deftype-extern none)
+(deftype-extern function)
+(deftype-extern memory-usage-block)
+(deftype-extern mem-usage-flags)
+
+(deftype object ()
+  ()
+  (:documentation "The root type. 32-bit in memory, 64-bits in registers.")
+  (:methods
+    (defmethod new ((heap symbol) (type type) (size int))
+      _type_)
+    (defmethod delete ((this _type_))
+      none)
+    (defmethod print ((this _type_))
+      _type_)
+    (defmethod inspect ((this _type_))
+      _type_)
+    (defmethod length ((this _type_))
+      int)
+    (defmethod asize-of ((this _type_))
+      int)
+    (defmethod copy ((this _type_) (heap symbol))
+      _type_)
+    (defmethod relocate ((this _type_) (offset int))
+      _type_)
+    (defmethod mem-usage ((this _type_) (block memory-usage-block) (flags mem-usage-flags))
+      _type_))
+  (:c-type #t))
+
+;; Similar to C's void, used when there is no value.
+(deftype none ())
+
+(deftype object64 (object) (:c-type #t))
+(deftype pointer (object) (:c-type #t))
+(deftype inline-array (pointer) (:c-type #t))
+(deftype number (object) (:c-type #t))
+(deftype float (number) (:c-type #t))
+(deftype integer (number) (:c-type #t))
+(deftype binteger (integer) (:c-type #t))
+(deftype sinteger (integer) (:c-type #t))
+(deftype uinteger (integer) (:c-type #t))
+(deftype int (sinteger) (:c-type #t))
+(deftype uint (uinteger) (:c-type #t))
+(deftype int8 (sinteger) (:c-type #t))
+(deftype int16 (sinteger) (:c-type #t))
+(deftype int32 (sinteger) (:c-type #t))
+(deftype int64 (sinteger) (:c-type #t))
+(deftype int128 (sinteger) (:c-type #t))
+(deftype uint8 (uinteger) (:c-type #t))
+(deftype uint16 (uinteger) (:c-type #t))
+(deftype uint32 (uinteger) (:c-type #t))
+(deftype uint64 (uinteger) (:c-type #t))
+(deftype uint128 (uinteger) (:c-type #t))
+(deftype char (uint8) (:c-type #t))
+
+(deftype structure (object)
+  ()
+  (:methods
+    (defmethod new ((heap symbol) (type type)) _type_))
+  (:c-type #t))
+
+(deftype basic (structure)
+  ((type type))
+  (:c-type #t))
+
+(deftype symbol (basic)
+  ((value object))
+  (:methods
+    (defmethod new () none))
+  (:c-type #t))
+
+(deftype boolean (symbol)
+  ()
+  (:c-type #t))
+
+(deftype function (basic)
+  ()
+  (:c-type #t))
+
+(deftype type (basic)
+  ((symbol           symbol)
+   (parent           type)
+   (size             uint16)
+   (psize            uint16)
+   (heap-base        uint16)
+   (allocated-length uint16)
+   (method-table     function 0))
+  (:dynamic-size #t)
+  (:methods
+    (defmethod new ((heap symbol) (type type) (size int)) _type_))
+  (:c-type #t))
+
+(deftype string (basic)
+  ((allocated-length int32)
+   (data             uint8 0))
+  (:dynamic-size #t)
+  (:methods
+    (defmethod new ((heap symbol) (type type) (size int) (str string)) _type_))
+  (:c-type #t))
+
+(deftype array (basic)
+  ((length           int32)
+   (allocated-length int32)
+   (content-type     type)
+   (data             char 0))
+  (:dynamic-size #t)
+  (:methods
+    (defmethod new ((heap symbol) (type type) (content type) (n int)) _type_))
+  (:c-type #t))
+
+(deftype pair (object)
+  ((car object)
+   (cdr object))
+  (:methods
+    (defmethod new ((heap symbol) (type type) (car object) (cdr object)) _type_))
+  (:c-type #t))
+
+(deftype kheap (structure)
+  ((base     pointer)
+   (top      pointer)
+   (current  pointer)
+   (top-base pointer))
+  (:c-type #t))
+
+(deftype link-block (basic)
+  ((allocated-length int32)
+   (version          int32))
+  (:c-type #t))
+
+(deftype vu-function (structure)
+  ((length  int32)
+   (origin  int32)
+   (qlength int32)
+   (data    uint8 0))
+  (:c-type #t))
+
+(defenum mem-usage-flags
+  (prototype-data
+   instance-colors
+   tie-geometry-1
+   tie-geometry-2
+   tie-geometry-3
+   include-dead-pools
+   resource-entity
+   resource-ambient
+   resource-camera
+   resource-joint-geo)
+  :bit-list #t :type uint32)
+
+(defmacro defun (name args &rest body)
+  (cond
+    ((and (type? 'pair body) (type? 'pair (cdr body)) (type? 'string (car body)))
+     `(define ,name (lambda (:name ,name) ,args ,@(cdr body))
+        :documentation ,(car body)))
+    (else
+     `(define ,name (lambda (:name ,name) ,args ,@body)))))
+
+;;;;;;;;;;;;;;
+;; Macros
+;;;;;;;;;;;;;;
+
+(defmacro let (bindings &rest body)
+  `((lambda ,(map first bindings) ,@body)
+    ,@(map second bindings)))
+
+(defmacro return (x)
+  `(return-from #f ,x))
+
+;; conditional
+
+(defmacro if (condition true-case &rest false-case)
+  (if (> (length false-case) 1)
+      (error "if accepts at most one false case")
+      #f)
+  (if (null? false-case)
+      `(cond (,condition ,true-case))
+      `(cond (,condition ,true-case)
+             (else ,(car false-case)))))
+
+(defmacro +! (place inc)
+  `(set! ,place (+ ,place ,inc)))
+
+;; loops
+
+(defmacro while (test &rest body)
+  (with-gensyms (reloop check)
+    `(begin
+       (goto ,check)
+       (label ,reloop)
+       ,@body
+       (label ,check)
+       (branch ,test ,reloop))))
+
+(defmacro until (test &rest body)
+  "Until loop. The body is evaluated before the test."
+  (with-gensyms (reloop)
+    `(begin
+      (label ,reloop)
+      ,@body
+      (branch (not ,test) ,reloop))))
+
+(defmacro dotimes (binding &rest body)
+  "Evaluate body with a counter going from 0 to end-1.
+   For example:
+   (dotimes (i 3)
+     ;; runs three times with i = 0, 1, 2
+     )"
+  `(let ((,(car binding) 0))
+     (while (< ,(car binding) ,(car (cdr binding)))
+       ,@body
+       (+! ,(car binding) 1))
+     ,@(if (null? (cdr (cdr binding)))
+           (list #f)
+           (cdr (cdr binding)))))
+
+;; bits
+
+(defmacro align16 (x)
+  "Round up to the nearest multiple of 16."
+  `(logand #xfffffff0 (+ ,x 15)))
+
+;; Actual code starts here.
+
+(defun-extern nothing () none)
+
+(defun identity ((x object))
+  "Return x."
+  x)
+
+(defun 1/ ((x float))
+  "Floating point reciprocal."
+  (/ 1.0 x))
+
+;; Wrappers around builtin operations so you can
+;; use them like functions.
+
+(defun + ((a int) (b int))
+  "Add integers"
+  (+ a b))
+
+(defun - ((a int) (b int))
+  "Subtract integers"
+  (- a b))
+
+(defun * ((a int) (b int))
+  "Multiply integers"
+  (* a b))
+
+(defun / ((a int) (b int))
+  "Divide integers"
+  (/ a b))
+
+(defun ash ((a int) (b int))
+  "Arithmetic shift. Positive for left shift, negative for right."
+  (ash a b))
+
+(defun mod ((a int) (b int))
+  "EE's div remainder."
+  (mod a b))
+
+(defun rem ((a int) (b int))
+  "EE's div remainder."
+  (rem a b))
+
+(defun abs ((a int))
+  "Take the absolute value of an integer."
+  (abs a))
+
+(defun min ((a int) (b int))
+  "Get the minimum of two integers."
+  (min a b))
+
+(defun max ((a int) (b int))
+  "Get the max of two integers."
+  (max a b))
+
+(defun logior ((a int) (b int))
+  "Bitwise inclusive OR of two integers."
+  (logior a b))
+
+(defun logand ((a int) (b int))
+  "Bitwise AND of two integers."
+  (logand a b))
+
+(defun lognor ((a int) (b int))
+  "Bitwise NOR of two integers."
+  (lognor a b))
+
+(defun logxor ((a int) (b int))
+  "Bitwise exclusive OR of two integers."
+  (logxor a b))
+
+(defun lognot ((a int))
+  "Flip all 64 bits of an integer."
+  (lognot a))
+
+(defun false-func ()
+  "Return false."
+  #f)
+
+(defun true-func ()
+  "Return true."
+  #t)
+
+;; Set up format from C, which exports it as _format.
+;; Calls to format can take extra arguments after the format string.
+(defun-extern _format ((stream object) (fmt string)) string)
+(define format _format)
+(defun-extern method-set! ((owner type) (id integer) (method function)) object)
+
+;;;;;;;;;;;;;;;;;;;;;
+;; standard types
+;;;;;;;;;;;;;;;;;;;;;
+
+(deftype vec4s (uint128)
+  ((x float)
+   (y float)
+   (z float)
+   (w float))
+  (:inspector #t)
+  (:documentation
+   "Four floats packed into a 128-bit integer"))
+
+(defmethod print ((this vec4s))
+  (format #t "#<vector ~F ~F ~F ~F @ #x~X>" (-> this x) (-> this y) (-> this z) (-> this w) this)
+  this)
+
+(deftype bfloat (basic)
+  ((data float))
+  (:documentation "boxed float"))
+
+(defmethod print ((this bfloat))
+  (format #t "~f" (-> this data))
+  this)
+
+(defmethod asize-of ((this type))
+  "Get the size in memory of a type"
+  ;; BUG: size calculation here is wrong, should use
+  ;; (size-of type) == 20, not 28 here.
+  ;; MATCH: constant folding on logand is tricky here.
+  (align16 (+ (* 4 (-> this allocated-length)) 28)))
+
+;;;;;;;;;;;;;;;;;
+;; type system
+;;;;;;;;;;;;;;;;;
+
+(defun basic-type? ((value basic) (parent-type type))
+  "Does value's type inherit from parent?"
+  (let ((current-type (-> value type))
+        (root-type object))
+    (until (= current-type root-type)
+      (if (= current-type parent-type)
+          (return #t))
+      (set! current-type (-> current-type parent)))))
+
+(defun type-type? ((child-type type) (parent-type type))
+  "Is child-type a parent-type?"
+  (let ((root-type object))
+    (until (or (= child-type root-type) (zero? child-type))
+      (if (= child-type parent-type)
+          (return #t))
+      (set! child-type (-> child-type parent)))))
+
+
+(defun find-parent-method ((child-type type) (method-id int))
+  "Find the first implementation of this method in a parent type that differs,
+   allowing you to access the original method that you have overriden."
+  (let ((original-method (-> child-type method-table method-id)))
+    (label reloop)
+    (if (= child-type object)
+        (return nothing))
+    (set! child-type (-> child-type parent))
+    (let ((current-method (-> child-type method-table method-id)))
+      ;; Stop when reaching a pure virtual method
+      (if (zero? current-method)
+          (return nothing))
+      (branch (= current-method original-method) reloop)
+      current-method)))
+
+;;;;;;;;;;;;;;;
+;; list & pair
+;;;;;;;;;;;;;;;
+
+(defun ref ((list object) (index int))
+  "Return the list element at index."
+  (dotimes (count index)
+    ;; avoid ee short loop bug
+    (nop!)
+    (nop!)
+    (set! list (cdr list)))
+  (car list))

@@ -2084,22 +2084,6 @@ fn mtc0(mips_name: &'static str) -> OpcodeInfo {
     }
 }
 
-fn srt_srs_i16(mips_name: &'static str, code: Op) -> OpcodeInfo {
-    OpcodeInfo {
-        mips_name,
-        encoding_mask: mask(&OP_FIELD),
-        encoding: encode(&OP_FIELD, code as u32),
-        operands: vec![
-            src_gpr(RT_FIELD),
-            src_gpr(RS_FIELD),
-            OperandInfo {
-                kind: OperandKind::Immediate(ImmediateKind::I16),
-                field: LOW16_FIELD,
-            },
-        ],
-    }
-}
-
 fn srt_ai16_srs(mips_name: &'static str, code: Op) -> OpcodeInfo {
     OpcodeInfo {
         mips_name,
@@ -2978,7 +2962,7 @@ impl OpcodeTable {
         def(Opcode::Div1, srs_srt_m("div1", MmiOp::Div1));
         def(Opcode::Divu1, srs_srt_m("divu1", MmiOp::Divu1));
 
-        def(Opcode::Lq, drt_srs_i16("lq", Op::Lq));
+        def(Opcode::Lq, drt_ai16_srs("lq", Op::Lq));
 
         def(Opcode::Madd, drd_srs_srt_m("madd", MmiOp::Madd));
         def(Opcode::Madd1, drd_srs_srt_m("madd1", MmiOp::Madd1));
@@ -3094,7 +3078,7 @@ impl OpcodeTable {
         def(Opcode::Psubw, drd_srs_srt_m0("psubw", Mmi0Op::Psubw));
         def(Opcode::Pxor, drd_srs_srt_m2("pxor", Mmi2Op::Pxor));
         def(Opcode::Qfsrv, drd_srs_srt_m1("qfsrv", Mmi1Op::Qfsrv));
-        def(Opcode::Sq, srt_srs_i16("sq", Op::Sq));
+        def(Opcode::Sq, srt_ai16_srs("sq", Op::Sq));
 
         def(Opcode::Bc0f, branch_cop("bc0f", Bc::Bcf, Op::Cop0));
         def(Opcode::Bc0fl, branch_cop("bc0fl", Bc::Bcfl, Op::Cop0));

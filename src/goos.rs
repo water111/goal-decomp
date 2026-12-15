@@ -14,6 +14,7 @@ pub struct Goos {
     repl_file: FileId,
     root_env: EnvId,
     next_gensym: u64,
+    pub(crate) current_method: Option<(SymId, SymId)>,
 }
 
 impl ListIterator {
@@ -133,6 +134,7 @@ impl Goos {
             repl_file,
             root_env,
             next_gensym: 0,
+            current_method: None,
         };
 
         let path = FilePath::Relative(PathBuf::from("scommon.gs"));
@@ -187,6 +189,7 @@ impl Goos {
                 sym!("begin") => return self.eval_body(p.cdr, env),
                 sym!("read") => return self.eval_read(p.car, p.cdr, env),
                 sym!("print") => return self.eval_print(p.car, p.cdr, env),
+                sym!("error") => return self.eval_error(p.car, p.cdr, env),
                 sym!("exit") => return self.eval_exit(p.car, p.cdr, env),
                 sym!("eq?") => return self.eval_eq(p.car, p.cdr, env),
                 sym!("equal?") => return self.eval_equal(p.car, p.cdr, env),
@@ -205,6 +208,9 @@ impl Goos {
                 sym!("set-car!") => return self.eval_set_car(p.car, p.cdr, env),
                 sym!("set-cdr!") => return self.eval_set_cdr(p.car, p.cdr, env),
                 sym!("cons") => return self.eval_cons(p.car, p.cdr, env),
+                sym!("current-method-type") | sym!("current-method-name") => {
+                    return self.eval_current_method(sid, car, rest);
+                }
                 sym!("gensym") => return self.eval_gensym(p.car, p.cdr, env),
                 sym!("null?") => return self.eval_null(p.car, p.cdr, env),
                 sym!("type?") => return self.eval_type(p.car, p.cdr, env),
@@ -216,7 +222,11 @@ impl Goos {
         // application!
         let head = self.eval(&car, env)?;
         if let Value::Closure(closure) = head.value {
-            return self.invoke(closure, rest, env);
+            if self.heap.closures.get(closure).func {
+                return self.invoke(closure, rest, env);
+            }
+            let expanded = self.invoke(closure, rest, env)?;
+            return self.eval(&expanded, env);
         }
 
         Err(car.err("expected a callable"))
@@ -511,6 +521,12 @@ impl Goos {
         Ok(Object::empty_list())
     }
 
+    fn eval_error(&mut self, obj: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+        let [message] = it(rest).collect_exact(&self.heap)?;
+        let id = self.eval(&message, env)?.str_e()?;
+        Err(obj.err(self.heap.strings.get(id).clone()))
+    }
+
     fn eval_exit(&mut self, _: Object, rest: Object, _: EnvId) -> Result<Object, Error> {
         it(rest).ended_e()?;
         self.want_exit = true;
@@ -696,6 +712,19 @@ impl Goos {
     fn eval_cons(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
         let [car, cdr] = it(rest).collect_exact_eval(self, env)?;
         Ok(Object::make_pair(self.heap.alloc_pair(car, cdr), None))
+    }
+
+    fn eval_current_method(&self, sid: SymId, car: Object, rest: Object) -> Result<Object, Error> {
+        it(rest).ended_e()?;
+        let Some((owner, name)) = self.current_method else {
+            return Ok(Object::bool(false));
+        };
+        let result = if sid == sym!("current-method-type") {
+            owner
+        } else {
+            name
+        };
+        Ok(Object::make_symbol(result, car.span_e()?))
     }
 
     fn eval_gensym(&mut self, _: Object, rest: Object, _: EnvId) -> Result<Object, Error> {

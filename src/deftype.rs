@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 #[derive(Default)]
 struct FieldOptions {
+    print_as: Option<SymId>,
     array: Option<Array>,
     inline: bool,
     replace: bool,
@@ -22,6 +23,7 @@ struct FieldOptions {
 struct TypeOptions {
     /// don't create runtime type.
     c_type: bool,
+    inspector: Option<bool>,
     pad_inline_arrays: bool,
     align_inline: bool,
     heap_base: Option<u32>,
@@ -292,13 +294,107 @@ impl FileCompiler<'_> {
                 .ok_or_else(|| name.err("runtime type needs a parent"))?;
             self.create_type(id, parent, ty.flags(), name)?;
         }
-        // TODO: emit inspector and field accessors.
+        let inspect = opts
+            .inspector
+            .unwrap_or(!opts.c_type && matches!(ty.kind, TypeKind::Structure(_)));
+        let inspector = if ty.runtime && inspect {
+            Some(self.inspector(&ty, name)?)
+        } else {
+            None
+        };
         let key = DefKey::Type(ty.name);
         self.defs.define_type(ty, name.span_e()?)?;
+        if let Some(method) = inspector {
+            self.defmethod(it(method), name, crate::DEBUG_SEGMENT)?;
+        }
         if let Some(doc) = opts.documentation {
             self.defs.document(key, doc);
         }
         Ok(())
+    }
+
+    fn inspector(&mut self, ty: &Type, name: Object) -> Result<Object, Error> {
+        let at = name.span_e()?;
+        let symbol = |id| Object::make_symbol(id, at);
+        let inspect = symbol(self.goos.st.intern("inspect"));
+        let this = symbol(self.goos.st.intern("this"));
+        let format = symbol(self.goos.st.intern("format"));
+        let deref = symbol(self.goos.st.intern("->"));
+        let quote = symbol(self.goos.st.intern("quote"));
+        let stream = symbol(sym!("#t"));
+        let heap = &mut self.goos.heap;
+        let param = heap.alloc_list(&[this, name], at);
+        let params = heap.alloc_list(&[param], at);
+        let mut method = vec![inspect, params];
+
+        let basic = matches!(&ty.kind, TypeKind::Structure(s) if s.tag_offset == BASIC_TAG_OFFSET);
+        let type_arg = if basic {
+            heap.alloc_list(&[deref, this, symbol(sym!("type"))], at)
+        } else {
+            heap.alloc_list(&[quote, name], at)
+        };
+        let header = heap.alloc_string("[~8x] ~A~%".into(), at);
+        method.push(heap.alloc_list(&[format, stream, header, this, type_arg], at));
+
+        let mut field = |id, spec, array, inline, print_as| -> Result<(), Error> {
+            if print_as == Some(sym!("nothing")) {
+                return Ok(());
+            }
+            let field_name = self.goos.st.lookup(id);
+            let base = self.specs.get(spec).base;
+            let text = if let Some(array) = array {
+                let len = match array {
+                    Array::Constant(n) => n,
+                    Array::Dynamic => 0,
+                };
+                format!("~T{field_name}[{len}] @ #x~X~%")
+            } else {
+                let info = if base == ty.name {
+                    Some(ty)
+                } else {
+                    self.defs.try_lookup_type_or_parent(base, at)?
+                };
+                let value = info.and_then(|t| t.kind.value_type());
+                let directive = match print_as {
+                    Some(sym!("hex")) => "#x~X".into(),
+                    Some(sym!("meters")) => "~M".into(),
+                    Some(sym!("deg")) => "~R".into(),
+                    Some(other) => format!("~`{}`P", self.goos.st.lookup(other)),
+                    None if base == sym!("pointer") => "#x~X".into(),
+                    None if value.is_some_and(|v| v.fpr) => "~f".into(),
+                    None if value.is_some_and(|v| v.integer) => "~D".into(),
+                    None if inline
+                        || matches!(info.map(|t| &t.kind), Some(TypeKind::Structure(s)) if s.tag_offset == 0) =>
+                    {
+                        format!("#<{} @ #x~X>", self.goos.st.lookup(base))
+                    }
+                    None => "~A".into(),
+                };
+                format!("~T{field_name}: {directive}~%")
+            };
+            let text = heap.alloc_string(text, at);
+            let value = heap.alloc_list(&[deref, this, symbol(id)], at);
+            method.push(heap.alloc_list(&[format, stream, text, value], at));
+            Ok(())
+        };
+        match &ty.kind {
+            TypeKind::Structure(s) => {
+                for f in &s.fields {
+                    if basic && f.name == sym!("type") {
+                        continue;
+                    }
+                    field(f.name, f.ty, f.array, f.inline, f.print_as)?;
+                }
+            }
+            TypeKind::BitField(bits) => {
+                for f in &bits.fields {
+                    field(f.name, f.ty, None, false, f.print_as)?;
+                }
+            }
+            _ => return Err(name.err("expected a structure or bit-field for inspector")),
+        }
+        method.push(this);
+        Ok(heap.alloc_list(&method, at))
     }
 
     fn finish_layout(
@@ -405,7 +501,10 @@ impl FileCompiler<'_> {
                         let doc = rest.next_e(&self.goos.heap)?.str_e()?;
                         opts.documentation = Some(self.goos.heap.strings.get(doc).to_owned());
                     }
-                    sym!(":inspector") | sym!(":allow-array-access") | sym!(":inline-new") => {
+                    sym!(":inspector") => {
+                        opts.inspector = Some(rest.next_e(&self.goos.heap)?.bool_e()?)
+                    }
+                    sym!(":allow-array-access") | sym!(":inline-new") => {
                         // TODO: use these options during code generation.
                         rest.next_e(&self.goos.heap)?;
                     }
@@ -563,7 +662,8 @@ impl FileCompiler<'_> {
                     }
                     opts.align = Some((bits / 8) as u8);
                 }
-                sym!(":accessor") | sym!(":private") | sym!(":print-as") => (), // TODO: accessors and inspection.
+                sym!(":print-as") => opts.print_as = Some(val.symi_e()?),
+                sym!(":accessor") | sym!(":private") => (), // TODO: accessors
                 _ => return Err(opt.err("unknown field option")),
             }
         }
@@ -657,6 +757,7 @@ impl FileCompiler<'_> {
             }
             let field = Field {
                 name,
+                print_as: opts.print_as,
                 ty,
                 offset,
                 align_override: opts.align,
@@ -780,6 +881,7 @@ impl FileCompiler<'_> {
             }
             let field = BitField {
                 name,
+                print_as: opts.print_as,
                 ty,
                 offset,
                 size,

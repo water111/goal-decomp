@@ -28,6 +28,7 @@ pub enum RegKind {
 /// Definition of a virtual register.
 pub struct VRegDef {
     pub kind: RegKind,
+    pub wide: bool,
     /// by default, the allocator may assign different
     /// registers to the same vreg, but the user can
     /// disable this feature if desired.
@@ -48,12 +49,21 @@ pub enum IrReg {
 pub struct LabelId(usize);
 
 pub enum BranchCondition {
+    Always,
+    Truthy(IrReg),
+    Falsy(IrReg),
+    Zero(VRegId),
+    Nonzero(VRegId),
+    Eq(VRegId, VRegId),
+    Ne(VRegId, VRegId),
+    GtZero(VRegId),
     GeZero(VRegId),
     LtZero(VRegId),
 }
 
 #[derive(Default)]
 pub struct Function {
+    pub segment: usize,
     pub name: Option<SymId>,
     pub regs: Vec<VRegDef>,
     pub code: Vec<Ir>,
@@ -68,9 +78,12 @@ impl Function {
     }
 
     pub fn bind_label(&mut self, label: LabelId) {
-        let pos = &mut self.labels[label.0];
-        assert!(pos.is_none());
-        *pos = Some(self.code.len());
+        self.bind_label_at(label, self.code.len());
+    }
+
+    pub fn bind_label_at(&mut self, label: LabelId, pos: usize) {
+        assert!(self.labels[label.0].is_none());
+        self.labels[label.0] = Some(pos);
     }
 
     pub fn label_pos(&self, label: LabelId) -> usize {
@@ -83,11 +96,22 @@ pub enum AsmOperand {
     Ee(ee::Operand),
 }
 
+impl IrReg {
+    pub fn operand(self) -> AsmOperand {
+        match self {
+            Self::VReg(reg) => AsmOperand::VReg(reg),
+            Self::Hreg(reg) => AsmOperand::Ee(ee::Operand::Register(reg)),
+            Self::None => unreachable!(),
+        }
+    }
+}
+
 pub fn gpr(reg: Gpr) -> AsmOperand {
     AsmOperand::Ee(ee::Operand::Register(ee::gprr(reg)))
 }
 
 pub enum Ir {
+    Align(u32),
     Copy(IrReg, IrReg),
     CopyNoCoalesce(IrReg, IrReg),
     Asm(ee::Opcode, Box<[AsmOperand]>),
@@ -100,9 +124,22 @@ pub enum Ir {
     Integer(VRegId, i64),
     Float(VRegId, f32),
     Symbol(VRegId, SymId),
+    String(VRegId, String),
     LoadGlobal(VRegId, SymId),
-    StoreGlobal(SymId, VRegId),
+    StoreGlobal(SymId, IrReg),
     FunctionHi(VRegId, usize),
     FunctionLo(VRegId, VRegId),
     // TODO: consider if this can be consolidated with other loads?
+}
+
+impl Ir {
+    pub fn forced_move(dst: VRegId, src: IrReg, wide: bool) -> Self {
+        let op = if wide { ee::Opcode::Por } else { ee::Opcode::Or };
+        Ir::Asm(op, [AsmOperand::VReg(dst), src.operand(), gpr(Gpr::R0)].into())
+    }
+
+    pub fn nop() -> Self {
+        let zero = AsmOperand::Ee(ee::Operand::Immediate(ee::Immediate::ShiftAmount(0)));
+        Ir::Asm(ee::Opcode::Sll, [gpr(Gpr::R0), gpr(Gpr::R0), zero].into())
+    }
 }

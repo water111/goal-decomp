@@ -13,15 +13,19 @@ use crate::type_system::{BASIC_ALIGNMENT, OBJECT_METHOD_COUNT};
 use std::collections::BTreeMap;
 
 impl Ir {
-    fn reg_info(&self, ops: &OpcodeTable) -> Result<RaInstruction, String> {
+    fn reg_info(&self, ops: &OpcodeTable, in_delay_slot: bool) -> Result<RaInstruction, String> {
         use IrReg::VReg;
         let mut src = ArrayVec::new();
         let mut kind = RaInstructionKind::Normal;
         let dst = match self {
+            Ir::Align(_) => None,
             Ir::Copy(dst, from) | Ir::CopyNoCoalesce(dst, from) => {
-                kind = RaInstructionKind::Copy {
-                    coalesce: matches!(self, Ir::Copy(..)),
-                };
+                // A delay slot must stay filled, so there's no benefit to coalescing its copy.
+                if !in_delay_slot {
+                    kind = RaInstructionKind::Copy {
+                        coalesce: matches!(self, Ir::Copy(..)),
+                    };
+                }
                 src.push(from.clone());
                 Some(dst.clone())
             }
@@ -65,18 +69,35 @@ impl Ir {
             }
             Ir::Integer(dst, _)
             | Ir::Float(dst, _)
+            | Ir::String(dst, _)
             | Ir::Symbol(dst, _)
             | Ir::LoadGlobal(dst, _)
             | Ir::FunctionHi(dst, _) => Some(VReg(*dst)),
-            Ir::Branch {
-                condition: BranchCondition::GeZero(test) | BranchCondition::LtZero(test),
-                ..
-            } => {
-                src.push(VReg(*test));
+            Ir::Branch { condition, .. } => {
+                match condition {
+                    BranchCondition::Always => (),
+                    BranchCondition::Truthy(reg) | BranchCondition::Falsy(reg) => {
+                        src.push(IrReg::Hreg(gprr(Gpr::S7)));
+                        src.push(reg.clone());
+                    }
+                    BranchCondition::Zero(reg) | BranchCondition::Nonzero(reg) => {
+                        src.push(VReg(*reg));
+                        src.push(IrReg::Hreg(gprr(Gpr::R0)));
+                    }
+                    BranchCondition::Eq(a, b) | BranchCondition::Ne(a, b) => {
+                        src.push(VReg(*a));
+                        src.push(VReg(*b));
+                    }
+                    BranchCondition::GtZero(test)
+                    | BranchCondition::GeZero(test)
+                    | BranchCondition::LtZero(test) => {
+                        src.push(VReg(*test));
+                    }
+                }
                 None
             }
             Ir::StoreGlobal(_, value) => {
-                src.push(VReg(*value));
+                src.push(value.clone());
                 None
             }
             Ir::FunctionLo(dst, hi) => {
@@ -132,9 +153,17 @@ fn find_basic_blocks(function: &Function) -> Vec<BasicBlock> {
                 successors.push(i + 1);
                 successors.push(i + 2);
             }
-            [.., Ir::Branch { target, likely, .. }, _] if !block.instructions.is_empty() => {
+            [
+                ..,
+                Ir::Branch {
+                    target,
+                    likely,
+                    condition,
+                },
+                _,
+            ] if !block.instructions.is_empty() => {
                 successors.push(starts.binary_search(&function.label_pos(*target)).unwrap());
-                if !likely {
+                if !likely && !matches!(condition, BranchCondition::Always) {
                     successors.push(i + 1);
                 }
             }
@@ -205,13 +234,18 @@ impl ConstantLoad {
 
     fn write(data: &mut Vec<u8>, loads: &[Self], bytes: &[u8]) -> Result<(), String> {
         data.resize(data.len().next_multiple_of(bytes.len()), 0);
+        Self::patch(data, loads)?;
+        data.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn patch(data: &mut [u8], loads: &[Self]) -> Result<(), String> {
         for load in loads {
             let offset = i16::try_from(data.len() - load.function as usize)
                 .map_err(|_| "constant out of range of fp-relative load")?;
             let pos = load.instruction as usize;
             data[pos..pos + 2].copy_from_slice(&offset.to_le_bytes());
         }
-        data.extend_from_slice(bytes);
         Ok(())
     }
 }
@@ -220,10 +254,11 @@ struct SegmentBuilder<'a> {
     segment: &'a mut Segment,
     st: &'a SymbolTable,
     function_links: Vec<(u32, usize)>,
+    strings: BTreeMap<String, Vec<ConstantLoad>>,
     floats: AllegroHashTable<f32, Vec<ConstantLoad>>,
     integers: AllegroHashTable<i64, Vec<ConstantLoad>>,
     types: BTreeMap<&'static str, usize>,
-    symbols: BTreeMap<SymId, usize>,
+    symbols: AllegroHashTable<&'a str, Vec<SymbolLink>>,
 }
 
 impl<'a> SegmentBuilder<'a> {
@@ -232,10 +267,11 @@ impl<'a> SegmentBuilder<'a> {
             segment: seg,
             st,
             function_links: Vec::new(),
+            strings: BTreeMap::new(),
             floats: AllegroHashTable::new(),
             integers: AllegroHashTable::new(),
             types: BTreeMap::new(),
-            symbols: BTreeMap::new(),
+            symbols: AllegroHashTable::new(),
         }
     }
 
@@ -266,31 +302,63 @@ impl<'a> SegmentBuilder<'a> {
         if name.is_empty() || !name.is_ascii() || name.contains('\0') {
             return Err(format!("invalid link symbol: {name}"));
         }
-        let groups = &mut self.segment.symbols;
-        let index = self.symbols.entry(id).or_insert_with(|| {
-            groups.push(SymbolLinks {
-                name: name.into(),
-                links: Vec::new(),
-            });
-            groups.len() - 1
-        });
-        groups[*index].links.push(SymbolLink {
+        let link = SymbolLink {
             offset,
             offset_from_st,
-        });
+        };
+        if let Some(links) = self.symbols.lookup(&name) {
+            links.push(link);
+        } else {
+            self.symbols.insert(&name, vec![link]);
+        }
         Ok(())
     }
 
-    fn finish(self, function_offsets: &[u32]) -> Result<(), String> {
+    fn finish(
+        mut self,
+        segment: usize,
+        function_offsets: &[u32],
+        functions: &[Function],
+    ) -> Result<(), String> {
+        // Emit shared strings in reverse order of first use in the source.
+        let mut strings = Vec::new();
+        for ir in functions
+            .iter()
+            .filter(|f| f.segment == segment)
+            .flat_map(|f| &f.code)
+        {
+            if let Ir::String(_, text) = ir
+                && let Some(loads) = self.strings.remove(text)
+            {
+                strings.push((text, loads));
+            }
+        }
+        for (text, loads) in strings.into_iter().rev() {
+            let data = &mut self.segment.data;
+            data.resize(data.len().next_multiple_of(16), 0);
+            self.type_tag("string", OBJECT_METHOD_COUNT);
+            let data = &mut self.segment.data;
+            ConstantLoad::patch(data, &loads)?;
+            data.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            data.extend_from_slice(text.as_bytes());
+            data.push(0);
+            data.resize(data.len().next_multiple_of(4), 0);
+        }
         for (src_offset, id) in self.function_links {
             self.segment.split_pointers.push(SplitPointerLink {
                 src_offset,
                 dst_offset: function_offsets[id],
-                dst_seg: MAIN_SEGMENT as u8,
+                dst_seg: functions[id].segment as u8,
                 lo_hi_word_offset: 1,
             });
         }
-        // The pool is stored in reverse Allegro hash table order.
+        // Symbol groups follow Allegro iteration order, constant pools use the reverse.
+        for (name, links) in self.symbols.into_entries() {
+            self.segment.symbols.push(SymbolLinks {
+                name: name.into(),
+                links,
+            });
+        }
         let data = &mut self.segment.data;
         for (value, loads) in self.floats.iter().rev() {
             ConstantLoad::write(data, loads, &value.to_le_bytes())?;
@@ -317,7 +385,7 @@ impl StackFrame {
         let save_fp = function
             .code
             .iter()
-            .any(|ir| matches!(ir, Ir::Float(..) | Ir::Integer(..)));
+            .any(|ir| matches!(ir, Ir::Float(..) | Ir::Integer(..) | Ir::String(..)));
         let gpr_base = if save_ra || save_fp { 16 } else { 0 };
         let fpr_base = gpr_base + (saved as u32).count_ones() as i16 * 16;
         let size = fpr_base + (saved >> 32).count_ones() as i16 * 4;
@@ -379,10 +447,16 @@ impl Codegen {
         seg.offset()
     }
 
-    fn copy(&self, seg: &mut SegmentBuilder, inst: &RaInstructionOut) -> Result<(), String> {
+    fn copy(
+        &self,
+        seg: &mut SegmentBuilder,
+        inst: &RaInstructionOut,
+        wide: bool,
+    ) -> Result<(), String> {
         match (&inst.dst, &inst.src[0]) {
             (Some(Register::Gpr(_)), Some(Register::Gpr(_))) => {
-                self.emit(seg, Opcode::Or, &[inst.dst(), inst.src(0), reg(Gpr::R0)])
+                let op = if wide { Opcode::Por } else { Opcode::Or };
+                self.emit(seg, op, &[inst.dst(), inst.src(0), reg(Gpr::R0)])
             }
             (Some(Register::Fpr(_)), Some(Register::Gpr(_))) => {
                 self.emit(seg, Opcode::Mtc1, &[inst.dst(), inst.src(0)])
@@ -410,7 +484,7 @@ impl Codegen {
             self.emit(seg, Opcode::Or, &[reg(Gpr::FP), reg(Gpr::T9), reg(Gpr::R0)])?;
         }
         for (r, offset) in frame.gprs() {
-            self.emit(seg, Opcode::Sq, &[reg(r), reg(Gpr::SP), Imm(Immediate::I16(offset))])?;
+            self.emit(seg, Opcode::Sq, &[reg(r), Imm(Immediate::AddrOffsetI16(offset)), reg(Gpr::SP)])?;
         }
         for (r, offset) in frame.fprs() {
             self.emit(seg, Opcode::Swc1, &[Operand::Register(fprr(r)), Imm(Immediate::I16(offset)), reg(Gpr::SP)])?;
@@ -427,7 +501,7 @@ impl Codegen {
             self.emit(seg, Opcode::Ld, &[reg(Gpr::FP), Imm(Immediate::AddrOffsetI16(8)), reg(Gpr::SP)])?;
         }
         for (r, offset) in frame.gprs().rev() {
-            self.emit(seg, Opcode::Lq, &[reg(r), reg(Gpr::SP), Imm(Immediate::I16(offset))])?;
+            self.emit(seg, Opcode::Lq, &[reg(r), Imm(Immediate::AddrOffsetI16(offset)), reg(Gpr::SP)])?;
         }
         for (r, offset) in frame.fprs().rev() {
             self.emit(seg, Opcode::Lwc1, &[Operand::Register(fprr(r)), Imm(Immediate::AddrOffsetI16(offset)), reg(Gpr::SP)])?;
@@ -445,18 +519,19 @@ impl Codegen {
     /// Return the byte offset of the function's first instruction in its segment.
     fn function(&self, seg: &mut SegmentBuilder, function: &Function) -> Result<u32, String> {
         use Operand::Immediate as Imm;
-        let instructions: Vec<_> = function
-            .code
-            .iter()
-            .map(|ir| ir.reg_info(&self.ops))
-            .collect::<Result<_, _>>()?;
+        let mut instructions = Vec::with_capacity(function.code.len());
+        let mut in_delay_slot = false;
+        for ir in &function.code {
+            instructions.push(ir.reg_info(&self.ops, in_delay_slot)?);
+            in_delay_slot = matches!(ir, Ir::Branch { .. });
+        }
         let blocks = find_basic_blocks(function);
         let input = RegisterAllocationInput {
             instructions: &instructions,
             vregs: &function.regs,
             blocks: &blocks,
         };
-        let mut allocated = allocate_registers(&input, &self.alloc)?;
+        let allocated = allocate_registers(&input, &self.alloc)?;
         let frame = StackFrame::new(function, allocated.saved);
 
         let entry = self.start_function(seg);
@@ -464,18 +539,16 @@ impl Codegen {
         assert_eq!(function.code.len(), allocated.instructions.len());
         // Labels refer to IR positions, some of which may be removed.
         let mut positions = Vec::with_capacity(function.code.len() + 1);
-        let mut word = 0i32;
-        for (i, inst) in allocated.instructions.iter_mut().enumerate() {
-            // Removing a redundant copy here would move the next instruction into the slot.
-            if i > 0 && matches!(function.code[i - 1], Ir::Branch { .. }) {
-                inst.eliminated = false;
-            }
-            positions.push(word);
-            if !inst.eliminated {
+        let mut word = seg.offset() / 4;
+        for (ir, inst) in function.code.iter().zip(&allocated.instructions) {
+            positions.push(word as i32);
+            if let Ir::Align(words) = ir {
+                word = word.next_multiple_of(*words);
+            } else if !inst.eliminated {
                 word += 1;
             }
         }
-        positions.push(word);
+        positions.push(word as i32);
 
         let mut operands = Vec::new();
         for (i, (ir, inst)) in function
@@ -488,7 +561,12 @@ impl Codegen {
                 continue;
             }
             match ir {
-                Ir::Copy(..) | Ir::CopyNoCoalesce(..) => self.copy(seg, inst)?,
+                Ir::Align(_) => seg.segment.data.resize(positions[i + 1] as usize * 4, 0),
+                Ir::Copy(dst, src) | Ir::CopyNoCoalesce(dst, src) => {
+                    let wide =
+                        |r: &IrReg| matches!(r, IrReg::VReg(id) if function.regs[id.index()].wide);
+                    self.copy(seg, inst, wide(dst) || wide(src))?;
+                }
                 Ir::Asm(op, args) => {
                     inst.asm_operands(self.ops.info(*op), args, &mut operands);
                     self.emit(seg, *op, &operands)?;
@@ -498,15 +576,31 @@ impl Codegen {
                     target,
                     likely,
                 } => {
+                    use BranchCondition::*;
                     let opcode = match (condition, likely) {
-                        (BranchCondition::GeZero(_), true) => Opcode::Bgezl,
-                        (BranchCondition::GeZero(_), false) => Opcode::Bgez,
-                        (BranchCondition::LtZero(_), true) => Opcode::Bltzl,
-                        (BranchCondition::LtZero(_), false) => Opcode::Bltz,
+                        (Always, _) | (Eq(..) | Zero(_) | Falsy(_), false) => Opcode::Beq,
+                        (Eq(..) | Zero(_) | Falsy(_), true) => Opcode::Beql,
+                        (Ne(..) | Nonzero(_) | Truthy(_), false) => Opcode::Bne,
+                        (Ne(..) | Nonzero(_) | Truthy(_), true) => Opcode::Bnel,
+                        (GtZero(_), true) => Opcode::Bgtzl,
+                        (GtZero(_), false) => Opcode::Bgtz,
+                        (GeZero(_), true) => Opcode::Bgezl,
+                        (GeZero(_), false) => Opcode::Bgez,
+                        (LtZero(_), true) => Opcode::Bltzl,
+                        (LtZero(_), false) => Opcode::Bltz,
                     };
                     let delta = positions[function.label_pos(*target)] - (positions[i] + 1);
                     let offset = i16::try_from(delta).map_err(|_| "branch target out of range")?;
-                    self.emit(seg, opcode, &[inst.src(0), Imm(Immediate::BranchTarget(offset))])?;
+                    let target = Imm(Immediate::BranchTarget(offset));
+                    match condition {
+                        BranchCondition::Always => {
+                            self.emit(seg, opcode, &[reg(Gpr::R0), reg(Gpr::R0), target])?;
+                        }
+                        Eq(..) | Ne(..) | Zero(_) | Nonzero(_) | Truthy(_) | Falsy(_) => {
+                            self.emit(seg, opcode, &[inst.src(0), inst.src(1), target])?;
+                        }
+                        _ => self.emit(seg, opcode, &[inst.src(0), target])?,
+                    }
                 }
                 Ir::Call(_) => self.emit(seg, Opcode::Jalr, &[inst.dst(), inst.src(0)])?,
                 Ir::Float(..) | Ir::Integer(..) => {
@@ -517,7 +611,10 @@ impl Codegen {
                     let op = match ir {
                         Ir::Float(_, value) => {
                             load.record(&mut seg.floats, value);
-                            Opcode::Lwc1
+                            match inst.dst {
+                                Some(Register::Gpr(_)) => Opcode::Lw,
+                                _ => Opcode::Lwc1,
+                            }
                         }
                         Ir::Integer(_, value) => {
                             load.record(&mut seg.integers, value);
@@ -529,6 +626,18 @@ impl Codegen {
                         seg,
                         op,
                         &[inst.dst(), Imm(Immediate::AddrOffsetI16(0)), reg(Gpr::FP)],
+                    )?;
+                }
+                Ir::String(_, text) => {
+                    let load = ConstantLoad {
+                        instruction: seg.offset(),
+                        function: entry,
+                    };
+                    seg.strings.entry(text.clone()).or_default().push(load);
+                    self.emit(
+                        seg,
+                        Opcode::Daddiu,
+                        &[inst.dst(), reg(Gpr::FP), Imm(Immediate::I16(0))],
                     )?;
                 }
                 Ir::Symbol(_, name) => {
@@ -576,7 +685,6 @@ impl Codegen {
         &self,
         name: &str,
         st: &SymbolTable,
-        top_level: &Function,
         functions: &[Function],
     ) -> Result<Vec<u8>, String> {
         if name.len() >= 64 {
@@ -584,14 +692,18 @@ impl Codegen {
         }
         let mut object = ObjectFile::new(name);
         let mut offsets = vec![0; functions.len()];
-        let mut main = SegmentBuilder::new(&mut object.segments[MAIN_SEGMENT], st);
+        let mut segments: Vec<_> = object
+            .segments
+            .iter_mut()
+            .map(|s| SegmentBuilder::new(s, st))
+            .collect();
         for (i, function) in functions.iter().enumerate().rev() {
-            offsets[i] = self.function(&mut main, function)?;
+            offsets[i] = self.function(&mut segments[function.segment], function)?;
         }
-        main.finish(&offsets)?;
-        let mut top = SegmentBuilder::new(&mut object.segments[TOP_LEVEL_SEGMENT], st);
-        self.function(&mut top, top_level)?;
-        top.finish(&offsets)?;
+        // A function can link to a function in another segment.
+        for (id, segment) in segments.into_iter().enumerate() {
+            segment.finish(id, &offsets, functions)?;
+        }
         Ok(object.write())
     }
 }
