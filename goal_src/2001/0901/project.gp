@@ -3,4 +3,11 @@
 
 (package kernel
   "gcommon"
+  "gstring-h"
+  ("gkernel-h" "gcommon")
+  "gkernel"
+  "pskernel"
+  "gstring"
+  "dgo-h"
+  "gstate"
   )
