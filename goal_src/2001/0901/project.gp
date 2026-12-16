@@ -3,9 +3,9 @@
 
 (package kernel
   "gcommon"
-  "gstring-h"
+  ("gstring-h" "gcommon")
   ("gkernel-h" "gcommon")
-  ("gkernel" "gkernel-h" "gcommon")
+  ("gkernel" "gkernel-h" "gstring-h" "gcommon")
   "pskernel"
   "gstring"
   "dgo-h"

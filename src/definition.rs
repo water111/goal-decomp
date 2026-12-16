@@ -49,6 +49,7 @@ impl DefKey {
 }
 
 pub struct FunctionDef {
+    pub external: bool,
     pub ty: TypeSpecId,
     pub keywords: Vec<KeywordParam>,
 }
@@ -80,6 +81,14 @@ impl DefValue {
     /// Can this definition and another co-exist?
     fn compatible(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Function(a), Self::Function(b)) => {
+                (a.external || b.external)
+                    && a.ty == b.ty
+                    && a.keywords
+                        .iter()
+                        .map(|k| k.name)
+                        .eq(b.keywords.iter().map(|k| k.name))
+            }
             (Self::Global(a), Self::Global(b)) => a == b,
             (Self::TypeParent(a), Self::TypeParent(b)) => a == b,
             _ => false,
@@ -455,11 +464,20 @@ impl DefinitionContext<'_> {
         name: SymId,
         ty: TypeSpecId,
         keywords: Vec<KeywordParam>,
+        external: bool,
         inline_form: Option<Object>,
         at: SpanRef,
     ) -> Result<(), Error> {
         self.define_global(name, ty, at)?;
-        self.define(name, DefValue::Function(FunctionDef { ty, keywords }), at)?;
+        self.define(
+            name,
+            DefValue::Function(FunctionDef {
+                ty,
+                keywords,
+                external,
+            }),
+            at,
+        )?;
         if let Some(form) = inline_form {
             self.define(name, DefValue::InlineFunction(ty, form), at)?;
         }

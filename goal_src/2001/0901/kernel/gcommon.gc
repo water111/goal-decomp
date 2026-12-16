@@ -223,7 +223,7 @@
 (deftype kheap (structure)
   ((base     pointer)
    (top      pointer)
-   (current  pointer)
+   (cur      pointer)
    (top-base pointer))
   (:documentation
    "Kernel heap, supports allocations from top and bottom.
@@ -266,6 +266,29 @@
 
 ;; controls if debug segments of object files are loaded.
 (define-extern *debug-segment* symbol)
+;; enable the slower defmethod that correctly handles out-of-order definition of
+;; overriding methods (where 1 defmethod has to change > 1 vtable).
+(define-extern *enable-method-set* int)
+
+(defun-extern malloc ((heap symbol) (size integer)) pointer)
+(defun-extern nothing () none)
+
+;; GOAL linker options
+(defenum link-flag
+  (output-load-msg       ;; inform listener of objects loaded
+   output-load-true-msg  ;; Add true flag to the output message above.
+   execute-login         ;; run initializers of objects
+   print-login           ;; unused debug print of object login
+   force-debug           ;; force loading the debug segment
+   fast-link)            ;; faster link when methods are defined in order
+  :bit-list #t
+  :type int32)
+
+(defun-extern dgo-load ((package string) &key (allocation kheap global)
+                        (flags link-flag (link-flag output-load-msg output-load-true-msg
+                                                    execute-login print-login))
+                        (buffer-size integer #x200000))
+  none)
 
 ;;;;;;;;;;;;;;
 ;; Macros
@@ -278,13 +301,30 @@
 
 (defmacro defun (name args &rest body)
   "Define a function with the given name."
-  (cond
-    ;; detect docstring
-    ((and (type? 'pair body) (type? 'pair (cdr body)) (type? 'string (car body)))
-     `(define ,name (lambda (:name ,name) ,args ,@(cdr body))
-        :documentation ,(car body)))
-    (else
-     `(define ,name (lambda (:name ,name) ,args ,@body)))))
+  (let ((parts (get-docstring body)))
+    `(define ,name (lambda (:name ,name) ,args ,@(first parts))
+       ,@(second parts))))
+
+(defmacro defbehavior (name type args &rest body)
+  "Define a behavior. This is a function that has access to the currently running
+   process, bound to self. type specifies the function type."
+  (let ((parts (get-docstring body)))
+    `(define ,name
+       (lambda (:name ,name :class behavior :type ,type) ,args
+         ,@(first parts))
+       ,@(second parts))))
+
+(defmacro defun-debug (name args &rest body)
+  "Define a function that is only loaded when debug is enabled. Otherwise
+   the function is replaced with nothing."
+  (let ((parts (get-docstring body)))
+    `(if *debug-segment*
+         (define ,name
+           (lambda (:name ,name) ,args
+             (declare (segment debug))
+             ,@(first parts))
+           ,@(second parts))
+         (set! (the function ,name) nothing))))
 
 (defmacro defun-recursive (name return-type parameters &rest body)
   "Define a function which is recursive. The GOAL compiler must be told
@@ -308,6 +348,18 @@
       `(let (,(car bindings))
          (let* ,(cdr bindings) ,@body))))
 
+(defmacro protect (places &rest body)
+  "Save places and restore them on normal exit."
+  (if (null? places)
+      `(begin ,@body)
+      (let ((place (car places))
+            (saved (gensym))
+            (result (gensym)))
+        `(let ((,saved ,place))
+           (let ((,result (protect ,(cdr places) ,@body)))
+             (set! ,place ,saved)
+             ,result)))))
+
 ;; control flow
 
 (defmacro return (x)
@@ -320,22 +372,14 @@
   "Scheme do loop with parallel initializers and step expressions."
   (let* ((initializers (map (lambda (b) (list (car b) (cadr b))) bindings))
          (stepped (filter (lambda (b) (not (null? (cddr b)))) bindings))
-         (steps
-          (cond
-            ((null? stepped) '())
-            ((null? (cdr stepped))
-             (let ((b (car stepped)))
-               (list `(set! ,(car b) ,(caddr b)))))
-            (else
-             ;; Evaluate all steps before assigning any loop variable.
-             (let ((temps (map (lambda (b) (list (gensym) (car b) (caddr b))) stepped)))
-               (list
-                `(let ,(map (lambda (t) (list (car t) (caddr t))) temps)
-                   ,@(map (lambda (t) `(set! ,(cadr t) ,(car t))) temps))))))))
+         (steps (map (lambda (b) (list (gensym) (car b) (caddr b))) stepped)))
     `(let ,initializers
        (while (not ,(car termination))
          ,@body
-         ,@steps)
+         ;; Evaluate all steps before assigning any loop variable.
+         (let ,(map (lambda (s) (list (car s) (caddr s))) steps)
+           ,@(map (lambda (s) `(set! ,(cadr s) ,(car s))) steps)
+           (none)))
        ,@(cdr termination))))
 
 (defmacro do* (bindings termination &rest body)
@@ -407,10 +451,12 @@
       `(cond (,condition ,true-case)
              (else ,(car false-case)))))
 
-(defmacro case (value &rest clauses)
-  "Evaluate value once and execute the first matching clause."
+(defmacro case-impl (value clauses quote-symbols)
   (with-gensyms (test-value)
-    (let ((test (lambda (alternative) `(= ,test-value ,alternative))))
+    (let ((test (lambda (key)
+                  (if (and quote-symbols (type? 'symbol key))
+                      `(= ,test-value ',key)
+                      `(= ,test-value ,key)))))
       `(let ((,test-value ,value))
          (cond
            ,@(map (lambda (clause)
@@ -418,9 +464,18 @@
                           (body (cdr clause)))
                       (cond
                         ((eq? keys 'else) clause)
+                        ((not (type? 'pair keys)) `(,(test keys) ,@body))
                         ((null? (cdr keys)) `(,(test (car keys)) ,@body))
                         (else `((or ,@(map test keys)) ,@body)))))
                   clauses))))))
+
+(defmacro case (value &rest clauses)
+  "Match a literal key or a list of keys."
+  `(case-impl ,value ,clauses #t))
+
+(defmacro typecase (value &rest clauses)
+  "Match the type of a basic against one or more type names."
+  `(case-impl (-> ,value type) ,clauses #f))
 
 ;; tests
 
@@ -432,6 +487,15 @@
   "Test whether value is a pair."
   ;; Shift the pair tag bit into the sign bit.
   `(< (ash (the int ,value) 62) 0))
+
+(defmacro symbol? (value)
+  "Is this basic a symbol?"
+  `(eq? (-> ,value type) symbol))
+
+(defmacro type= (value type)
+  "Test the exact runtime type of a basic."
+  `(eq? (-> ,value type) ,type))
+
 
 ;; pairs
 
@@ -447,6 +511,18 @@
 
 ;; math/bits
 
+(defmacro &- (a b)
+  `(- (the int ,a) (the int ,b)))
+
+(defmacro &-! (place offset)
+  `(set! ,place (&+ ,place (- ,offset))))
+
+(defmacro 1+ (value)
+  `(+ ,value 1))
+
+(defmacro 1- (value)
+  `(- ,value 1))
+
 (defmacro +! (place inc)
   `(set! ,place (+ ,place ,inc)))
 
@@ -460,11 +536,36 @@
 (defmacro &+! (place value)
   `(set! ,place (&+ ,place ,value)))
 
+(defmacro align (value alignment)
+  "Round an integer up to a power-of-two boundary."
+  (with-gensyms (mask)
+    `(let ((,mask (- ,alignment)))
+       (logand ,mask (+ ,value (- ,alignment 1))))))
+
+(defmacro align& (address alignment)
+  "Round an address up to a power-of-two boundary."
+  `(the pointer (align (the int ,address) ,alignment)))
+
 (defmacro align16 (x)
   "Round up to the nearest multiple of 16."
-  `(logand #xfffffff0 (+ ,x 15)))
+  `(align ,x 16))
+
+(defmacro bit-list-enum->string (type value stream)
+  "Print the names of set bits from high to low."
+  (with-gensyms (bits)
+    `(let ((,bits ,value))
+       ,@(map (lambda (name)
+                `(when (= (logand (,type ,name) ,bits) (,type ,name))
+                   (format ,stream ,(string-append (symbol->string name) " "))))
+              (get-enum-vals type)))))
 
 ;; assembly
+
+(defmacro break ()
+  "Trap with an unaligned load."
+  `(begin
+     (l.w r0 r0 2)
+     0))
 
 (defmacro unroll (count &rest body)
   "Repeat body count times."
@@ -475,6 +576,13 @@
     `(begin ,@result (none))))
 
 ;; Allocation
+
+(defmacro new-with-method (allocation quoted-type &rest args)
+  "Call the the new method directly, bypassing compiler's
+   handling of new special form. This is useful for forwarding
+   the allocation argument to a new within a new."
+  (let ((type (cadr quoted-type)))
+    `((method ,type new) ,allocation ,type ,@args)))
 
 (defmacro object-new (&rest size)
   "Allocate storage for an object. Must be called in the new method."
@@ -491,7 +599,7 @@
          (current-function-param 1)
          ,(if (null? size)
               '(the int (-> (current-function-param 1) size))
-              (car size)))))
+              `(the int ,(car size))))))
 
 
 ;; misc
@@ -501,8 +609,35 @@
   `(& (-> ,value ,@accessors)))
 
 
-;; defined in C kernel
-(defun-extern nothing () none)
+(defmacro field-set! (object &rest fields)
+  "Evaluate object once, assign fields in order and return it."
+  (with-gensyms (obj)
+    (let ((sets '()))
+      (while (not (null? fields))
+        (if (null? (cdr fields))
+            (error "expected a value after field name")
+            #f)
+        (let ((field (keyword->symbol (car fields))))
+          (set! sets (append sets (list `(set! (-> ,obj ,field) ,(cadr fields))))))
+        (set! fields (cddr fields)))
+      `(let ((,obj ,object))
+         ,@sets
+         ,obj))))
+
+(defmacro with-method-set (options &rest body)
+  "Temporarily allow out-of-order method definitions."
+  `(begin
+     (+! *enable-method-set* ,(car options))
+     ,@body
+     (+! *enable-method-set* (- ,(car options)))
+     (none)))
+
+(defmacro msg-err (message &rest args)
+  `(format 0 ,(string-append "ERROR: " message) ,@args))
+
+(defmacro msg-warn (message &rest args)
+  `(format 0 ,(string-append "WARNING: " message) ,@args))
+
 
 ;; Actual code starts here.
 
@@ -587,7 +722,7 @@
 
 ;; Set up format from C, which exports it as _format.
 ;; Calls to format can take extra arguments after the format string.
-(defun-extern _format ((stream object) (fmt string)) string)
+(define-extern _format function)
 (define format _format)
 (defun-extern method-set! ((owner type) (id integer) (method function)) object)
 
@@ -620,8 +755,7 @@
   "Get the size in memory of a type"
   ;; BUG: size calculation here is wrong, should use
   ;; (size-of type) == 20, not 28 here.
-  ;; MATCH: constant folding on logand is tricky here.
-  (align16 (+ (* 4 (-> this allocated-length)) 28)))
+  (logand #xfffffff0 (+ (* 4 (-> this allocated-length)) 28 15)))
 
 ;;;;;;;;;;;;;;;;;
 ;; type system
@@ -883,31 +1017,31 @@
   (cond
     ((type-type? (-> this content-type) integer)
      (case (-> this content-type symbol)
-       (('int32)
+       (int32
         (dotimes (i (-> this length))
           (format #t (if (zero? i) "~D" " ~D") (-> (the (array int32) this) i))))
-       (('uint32)
+       (uint32
         (dotimes (i (-> this length))
           (format #t (if (zero? i) "~D" " ~D") (-> (the (array uint32) this) i))))
-       (('int64)
+       (int64
         (dotimes (i (-> this length))
           (format #t (if (zero? i) "~D" " ~D") (-> (the (array int64) this) i))))
-       (('uint64)
+       (uint64
         (dotimes (i (-> this length))
           (format #t (if (zero? i) "#x~X" " #x~X") (-> (the (array uint64) this) i))))
-       (('int8)
+       (int8
         (dotimes (i (-> this length))
           (format #t (if (zero? i) "~D" " ~D") (-> (the (array int8) this) i))))
-       (('uint8)
+       (uint8
         (dotimes (i (-> this length))
           (format #t (if (zero? i) "~D" " ~D") (-> (the (array uint8) this) i))))
-       (('int16)
+       (int16
         (dotimes (i (-> this length))
           (format #t (if (zero? i) "~D" " ~D") (-> (the (array int16) this) i))))
-       (('uint16)
+       (uint16
         (dotimes (i (-> this length))
           (format #t (if (zero? i) "~D" " ~D") (-> (the (array uint16) this) i))))
-       (('uint128 'int128)
+       ((uint128 int128)
         (dotimes (i (-> this length))
           (format #t (if (zero? i) "#x~X" " #x~X") (-> (the (array uint128) this) i))))
        (else
@@ -937,32 +1071,32 @@
   (cond
     ((type-type? (-> this content-type) integer)
      (case (-> this content-type symbol)
-       (('int32)
+       (int32
         (dotimes (i (-> this length))
           (format #t "~T  [~D] ~D~%" i (-> (the (array int32) this) i))))
-       (('uint32)
+       (uint32
         (dotimes (i (-> this length))
           (format #t "~T  [~D] ~D~%" i (-> (the (array uint32) this) i))))
-       (('int64)
+       (int64
         (dotimes (i (-> this length))
           (format #t "~T  [~D] ~D~%" i (-> (the (array int64) this) i))))
-       (('uint64)
+       (uint64
         (dotimes (i (-> this length))
           (format #t "~T  [~D] #x~X~%" i (-> (the (array uint64) this) i))))
-       (('int8)
+       (int8
         (dotimes (i (-> this length))
           (format #t "~T  [~D] ~D~%" i (-> (the (array int8) this) i))))
-       (('uint8)
+       (uint8
         ;; BUG: uint8 printed as int8
         (dotimes (i (-> this length))
           (format #t "~T  [~D] ~D~%" i (-> (the (array int8) this) i))))
-       (('int16)
+       (int16
         (dotimes (i (-> this length))
           (format #t "~T  [~D] ~D~%" i (-> (the (array int16) this) i))))
-       (('uint16)
+       (uint16
         (dotimes (i (-> this length))
           (format #t "~T  [~D] ~D~%" i (-> (the (array uint16) this) i))))
-       (('int128 'uint128)
+       ((int128 uint128)
         (dotimes (i (-> this length))
           (format #t "~T  [~D] #x~X~%" i (-> (the (array uint128) this) i))))
        (else
@@ -1024,7 +1158,7 @@
                        (-> (the (pointer uint128) source-end)))))
     result))
 
-(defun mem-set32! ((destination pointer) (word-count int) (value int))
+(defun mem-set32! ((destination pointer) (word-count integer) (value int))
   "Fill word-count words with value and return destination."
   (let ((result destination))
     (dotimes (index word-count)
@@ -1058,8 +1192,8 @@
 
         (sub rem0 count 4) ;; remaining after first 4-qw body
         (m dcur dst)
-        (b.lt rem0 0 copy-tail
-              :delay (m scur src))
+        (b.lt rem0 0 copy-tail)
+        (m scur src)
 
         (label copy-loop)
         (nop)               (l.q q0 scur)
@@ -1069,14 +1203,14 @@
         (add scur scur 64)  (s.q q0 dcur -64)
         (sub rem count 4)   (s.q q1 dcur -48)
         (nop)               (s.q q2 dcur -32)
-        (b.ge rem 0 copy-loop
-              :delay        (s.q q3 dcur -16))
+        (b.ge rem 0 copy-loop)
+        (s.q q3 dcur -16)
 
         ;; handle the remainder 1, 2, 3, or 0
         (label copy-tail)
         (unroll 4
-          (b.z count copy-done
-               :delay (l.q tail scur))
+          (b.z count copy-done)
+          (l.q tail scur)
           (add scur scur 16)
           (add dcur dcur 16)
           (sub count count 1)
@@ -1114,11 +1248,22 @@
    Supports basics, pairs, and bintegers."
   ((method object inspect) object))
 
+;; trick: we want to use methods to print/inspect things, since the compiler
+;; can pick the right method for a non-boxed object. But, methods are lower
+;; priority than functions. Create a macro (which is high priority than functions)
+;; which calls the method to fix this.
+(defmacro print (obj)
+  (with-gensyms (value)
+    `(let ((,value ,obj))
+       ((method ,value print) ,value))))
 
+(defmacro inspect (obj)
+  (with-gensyms (value)
+    `(let ((,value ,obj))
+       ((method ,value inspect) ,value))))
 
-(defun mem-print ((data (pointer uint32)) (word-count int))
+(defun-debug mem-print ((data (pointer uint32)) (word-count int))
   "Print addresses and hexadecimal words in rows of four."
-  (declare (segment debug))
   (dotimes (current-qword (/ word-count 4))
     (format 0 "~X: ~X ~X ~X ~X~%"
             (&-> data (* current-qword 4))

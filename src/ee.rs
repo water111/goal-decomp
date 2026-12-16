@@ -3306,7 +3306,7 @@ impl OpcodeTable {
                 operands: vec![
                     src_fpr(FT_FIELD),
                     OperandInfo {
-                        kind: OperandKind::Immediate(ImmediateKind::I16),
+                        kind: OperandKind::Immediate(ImmediateKind::AddrOffsetI16),
                         field: LOW16_FIELD,
                     },
                     src_gpr(RS_FIELD),

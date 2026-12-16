@@ -1,36 +1,92 @@
 use super::*;
+use crate::ee::Fpr;
 
 pub(super) enum Asm {
     Move,
+    Jump,
+    MoveQuad,
     Binary(Opcode),
     RegisterBinary(Opcode),
-    Memory(Opcode),
+    Load(Opcode),
+    Store(Opcode),
     BranchZero,
-    BranchSign(fn(VRegId) -> BranchCondition),
+    BranchSign(fn(IrReg) -> BranchCondition),
     MoveToCop0,
+}
+
+pub(super) fn gpr_by_name(name: &str) -> Option<Gpr> {
+    Some(match name {
+        "r0" | "zero" => Gpr::R0,
+        "r1" | "at" => Gpr::AT,
+        "r2" | "v0" => Gpr::V0,
+        "r3" | "v1" => Gpr::V1,
+        "r4" | "a0" => Gpr::A0,
+        "r5" | "a1" => Gpr::A1,
+        "r6" | "a2" => Gpr::A2,
+        "r7" | "a3" => Gpr::A3,
+        "r8" | "a4" => Gpr::T0,
+        "r9" | "a5" => Gpr::T1,
+        "r10" | "a6" => Gpr::T2,
+        "r11" | "a7" => Gpr::T3,
+        "r12" | "t0" => Gpr::T4,
+        "r13" | "t1" => Gpr::T5,
+        "r14" | "t2" => Gpr::T6,
+        "r15" | "t3" => Gpr::T7,
+        "r16" | "s0" => Gpr::S0,
+        "r17" | "s1" => Gpr::S1,
+        "r18" | "s2" => Gpr::S2,
+        "r19" | "s3" => Gpr::S3,
+        "r20" | "s4" => Gpr::S4,
+        "r21" | "s5" => Gpr::S5,
+        "r22" | "s6" | "pp" => Gpr::S6,
+        "r23" | "s7" | "st" => Gpr::S7,
+        "r24" | "t4" => Gpr::T8,
+        "r25" | "t5" | "fp" => Gpr::T9,
+        "r26" | "kt0" => Gpr::K0,
+        "r27" | "kt1" => Gpr::K1,
+        "r28" | "cgp" => Gpr::GP,
+        "r29" | "sp" => Gpr::SP,
+        "r30" | "s8" | "gp" => Gpr::FP,
+        "r31" | "ra" => Gpr::RA,
+        _ => return None,
+    })
+}
+
+pub(super) fn fpr_by_name(name: &str) -> Option<Fpr> {
+    Fpr::from_name(match name {
+        "fs0" => "f20",
+        "fs1" => "f22",
+        "fs2" => "f24",
+        "fs3" => "f26",
+        "fs4" => "f28",
+        "fs5" => "f30",
+        _ => name,
+    })
 }
 
 impl Asm {
     pub(super) fn lookup(name: SymId) -> Option<Self> {
         Some(match name {
+            sym!("j") => Self::Jump,
+            sym!("m.q") => Self::MoveQuad,
             sym!("m") => Self::Move,
             sym!("add") => Self::Binary(Opcode::Daddu),
             sym!("sub") => Self::Binary(Opcode::Dsubu),
             sym!("sub.w") => Self::RegisterBinary(Opcode::Subu),
             sym!("sl.w") => Self::RegisterBinary(Opcode::Sllv),
-            sym!("l.b") => Self::Memory(Opcode::Lb),
-            sym!("l.bu") => Self::Memory(Opcode::Lbu),
-            sym!("l.h") => Self::Memory(Opcode::Lh),
-            sym!("l.hu") => Self::Memory(Opcode::Lhu),
-            sym!("l.w") => Self::Memory(Opcode::Lw),
-            sym!("l.wu") => Self::Memory(Opcode::Lwu),
-            sym!("l.l") => Self::Memory(Opcode::Ld),
-            sym!("l.q") => Self::Memory(Opcode::Lq),
-            sym!("s.b") => Self::Memory(Opcode::Sb),
-            sym!("s.h") => Self::Memory(Opcode::Sh),
-            sym!("s.w") => Self::Memory(Opcode::Sw),
-            sym!("s.l") => Self::Memory(Opcode::Sd),
-            sym!("s.q") => Self::Memory(Opcode::Sq),
+            sym!("l.b") => Self::Load(Opcode::Lb),
+            sym!("l.bu") => Self::Load(Opcode::Lbu),
+            sym!("l.h") => Self::Load(Opcode::Lh),
+            sym!("l.hu") => Self::Load(Opcode::Lhu),
+            sym!("l.w") => Self::Load(Opcode::Lw),
+            sym!("l.wu") => Self::Load(Opcode::Lwu),
+            sym!("l.l") => Self::Load(Opcode::Ld),
+            sym!("l.q") => Self::Load(Opcode::Lq),
+            sym!("s.b") => Self::Store(Opcode::Sb),
+            sym!("s.h") => Self::Store(Opcode::Sh),
+            sym!("s.w") => Self::Store(Opcode::Sw),
+            sym!("s.l") => Self::Store(Opcode::Sd),
+            sym!("s.q") => Self::Store(Opcode::Sq),
             sym!("b.z") => Self::BranchZero,
             sym!("b.lt") => Self::BranchSign(BranchCondition::LtZero),
             sym!("b.ge") => Self::BranchSign(BranchCondition::GeZero),
@@ -68,7 +124,15 @@ impl FileCompiler<'_> {
                         };
                         ty = Some(self.parse_typespec(spec)?);
                     }
-                    sym!(":reg") if alias.is_none() => alias = Some(self.asm_reg(val)?),
+                    sym!(":reg") if alias.is_none() => {
+                        let value = self.compile_form(val, false)?;
+                        let reg = match value.kind {
+                            ValKind::Reg { reg, .. } => IrReg::VReg(reg),
+                            ValKind::Hreg(reg @ Register::Gpr(_)) => IrReg::Hreg(reg),
+                            _ => return Err(val.err("expected a register variable")),
+                        };
+                        alias = Some((reg, value.ty));
+                    }
                     _ => return Err(key.err("unknown or duplicate rlet option")),
                 }
             }
@@ -78,12 +142,15 @@ impl FileCompiler<'_> {
                 let ty = ty.unwrap_or_else(|| self.specs.simple(self.goos.st.intern("int")));
                 let reg = self.new_gpr_for_type(ty, name)?;
                 self.current.function.regs[reg.index()].single_web = true;
-                (reg, ty)
+                (IrReg::VReg(reg), ty)
             };
             if self.value_type(ty, name)?.is_some_and(|v| v.fpr) {
                 return Err(name.err("rlet only supports general-purpose registers"));
             }
-            if scope.insert(name.sym_e()?, (reg, ty)).is_some() {
+            if scope
+                .insert(name.sym_e()?, (Binding::Register(reg), ty))
+                .is_some()
+            {
                 return Err(name.err("duplicate rlet binding"));
             }
         }
@@ -93,30 +160,29 @@ impl FileCompiler<'_> {
         result
     }
 
-    fn asm_reg(&self, arg: Object) -> Result<(VRegId, TypeSpecId), Error> {
-        let Some(Val {
-            kind: ValKind::Reg { reg, .. },
-            ty,
-        }) = self.lookup_local(arg.sym_e()?)
-        else {
-            return Err(arg.err("expected a register variable"));
-        };
-        Ok((reg, ty))
+    fn asm_gpr_src(&mut self, arg: Object) -> Result<IrReg, Error> {
+        let value = self.compile_form(arg, false)?;
+        Ok(self.to_gpr(value, arg)?.0)
     }
 
-    fn asm_src(&self, arg: Object) -> Result<AsmOperand, Error> {
+    fn asm_gpr_dst(&mut self, arg: Object) -> Result<(IrReg, Val), Error> {
         let name = arg.sym_e()?;
-        if let Some(local) = self.lookup_local(name)
-            && let ValKind::Reg { reg, .. } = local.kind
-        {
-            return Ok(VReg(reg));
-        }
-        if let Symbol::Interned(id) = name
-            && let Some(reg) = Gpr::from_name(self.goos.st.lookup(id))
-        {
-            return Ok(gpr(reg));
-        }
-        Err(arg.err("expected a register variable or GPR name"))
+        let value = self.lookup_local(name).or_else(|| match name {
+            Symbol::Interned(id) => self.special_symbol(id),
+            _ => None,
+        });
+        let error = || arg.err("expected a register variable or GPR name");
+        let value = value.ok_or_else(error)?;
+        let reg = match &value.kind {
+            ValKind::Reg { reg, .. }
+                if self.current.function.regs[reg.index()].kind == RegKind::Gpr =>
+            {
+                IrReg::VReg(*reg)
+            }
+            ValKind::Hreg(reg @ Register::Gpr(_)) => IrReg::Hreg(reg.clone()),
+            _ => return Err(error()),
+        };
+        Ok((reg, value))
     }
 
     pub(super) fn compile_asm(
@@ -127,22 +193,42 @@ impl FileCompiler<'_> {
     ) -> Result<Val, Error> {
         let first = args.next_e(&self.goos.heap)?;
         let ir = match op {
+            Asm::Jump => {
+                args.ended_e()?;
+                Ir::Asm(Opcode::Jr, [self.asm_gpr_src(first)?.operand()].into())
+            }
+            Asm::MoveQuad => {
+                let [src] = args.collect_exact(&self.goos.heap)?;
+                Ir::Move {
+                    dst: self.asm_gpr_dst(first)?.0,
+                    src: self.asm_gpr_src(src)?,
+                    width: MoveWidth::Quad,
+                    policy: MovePolicy::Coalesce,
+                }
+            }
             Asm::Move => {
                 let [src] = args.collect_exact(&self.goos.heap)?;
-                let (dst, _) = self.asm_reg(first)?;
+                let (dst, result) = self.asm_gpr_dst(first)?;
                 let value = self.compile_form(src, false)?;
-                self.move_to(IrReg::VReg(dst), value, true, form)?;
-                return Ok(self.none());
+                let policy = if matches!(dst, IrReg::Hreg(_)) {
+                    MovePolicy::Coalesce
+                } else {
+                    MovePolicy::Keep
+                };
+                self.move_to(dst, value, policy, form)?;
+                return Ok(result);
             }
             Asm::RegisterBinary(op) => {
                 let [a, b] = args.collect_exact(&self.goos.heap)?;
-                let dst = VReg(self.asm_reg(first)?.0);
-                Ir::Asm(op, [dst, self.asm_src(a)?, self.asm_src(b)?].into())
+                let dst = self.asm_gpr_dst(first)?.0.operand();
+                let lhs = self.asm_gpr_src(a)?.operand();
+                let rhs = self.asm_gpr_src(b)?.operand();
+                Ir::Asm(op, [dst, lhs, rhs].into())
             }
             Asm::Binary(op) => {
                 let [a, b] = args.collect_exact(&self.goos.heap)?;
-                let dst = VReg(self.asm_reg(first)?.0);
-                let lhs = VReg(self.asm_reg(a)?.0);
+                let dst = self.asm_gpr_dst(first)?.0.operand();
+                let lhs = self.asm_gpr_src(a)?.operand();
                 let rhs = self.compile_form(b, false)?;
                 if let Some(n) = rhs.integer() {
                     let n = if matches!(op, Opcode::Dsubu) {
@@ -156,13 +242,17 @@ impl FileCompiler<'_> {
                         [dst, lhs, Ee(Operand::Immediate(Immediate::I16(imm)))].into(),
                     )
                 } else {
-                    let reg = self.to_reg_kind(rhs, RegKind::Gpr, b)?;
-                    Ir::Asm(op, [dst, lhs, VReg(reg)].into())
+                    let rhs = self.to_gpr(rhs, b)?.0.operand();
+                    Ir::Asm(op, [dst, lhs, rhs].into())
                 }
             }
-            Asm::Memory(op) => {
-                let reg = self.asm_reg(first)?.0;
-                let base = self.asm_reg(args.next_e(&self.goos.heap)?)?.0;
+            Asm::Load(opcode) | Asm::Store(opcode) => {
+                let reg = if matches!(op, Asm::Load(_)) {
+                    self.asm_gpr_dst(first)?.0
+                } else {
+                    self.asm_gpr_src(first)?
+                };
+                let base = self.asm_gpr_src(args.next_e(&self.goos.heap)?)?;
                 let offset = if args.ended() {
                     0
                 } else {
@@ -172,7 +262,7 @@ impl FileCompiler<'_> {
                         .map_err(|_| arg.err("offset out of range"))?
                 };
                 let imm = Ee(Operand::Immediate(Immediate::AddrOffsetI16(offset)));
-                Ir::Asm(op, [VReg(reg), imm, VReg(base)].into())
+                Ir::Asm(opcode, [reg.operand(), imm, base.operand()].into())
             }
             Asm::MoveToCop0 => {
                 let [src] = args.collect_exact(&self.goos.heap)?;
@@ -182,10 +272,10 @@ impl FileCompiler<'_> {
                     sym!("dabm") => Opcode::Mtdabm,
                     _ => return Err(first.err("unsupported cop0 register")),
                 };
-                Ir::Asm(op, [VReg(self.asm_reg(src)?.0)].into())
+                Ir::Asm(op, [self.asm_gpr_src(src)?.operand()].into())
             }
             Asm::BranchZero | Asm::BranchSign(_) => {
-                let reg = self.asm_reg(first)?.0;
+                let reg = self.asm_gpr_src(first)?;
                 let condition = if let Asm::BranchSign(condition) = op {
                     let rhs = args.next_e(&self.goos.heap)?;
                     if self.constant_i64(rhs)? != 0 {
@@ -195,32 +285,12 @@ impl FileCompiler<'_> {
                 } else {
                     BranchCondition::Zero(reg)
                 };
-                let name = args.next_e(&self.goos.heap)?;
+                let [name] = args.collect_exact(&self.goos.heap)?;
                 let target = self.label_reference(name, form.span_e()?)?;
-                self.emit(
-                    Ir::Branch {
-                        condition,
-                        target,
-                        likely: false,
-                    },
-                    form,
-                )?;
-                if args.ended() {
-                    Ir::nop()
-                } else {
-                    let [key, delay] = args.collect_exact(&self.goos.heap)?;
-                    if key.symi_e()? != sym!(":delay") {
-                        return Err(key.err("expected :delay"));
-                    }
-                    let start = self.current.function.code.len();
-                    self.compile_form(delay, true)?;
-                    if !matches!(
-                        &self.current.function.code[start..],
-                        [Ir::Asm(..) | Ir::Copy(..) | Ir::LoadGlobal(..)]
-                    ) {
-                        return Err(delay.err("expected one instruction in the delay slot"));
-                    }
-                    return Ok(self.none());
+                Ir::Branch {
+                    condition,
+                    target,
+                    likely: false,
                 }
             }
         };

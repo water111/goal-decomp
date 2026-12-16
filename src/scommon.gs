@@ -38,3 +38,15 @@
   (macro (names &rest body)
     `(let ,(map (lambda (name) `(,name (gensym))) names)
        ,@body)))
+
+(define append
+  (lambda (xs ys)
+    (if (null? xs) ys (cons (car xs) (append (cdr xs) ys)))))
+
+;; Return the body and the optional arguments to define.
+;; A string on its own is the function's return value.
+(define get-docstring
+  (lambda (body)
+    (if (and (type? 'pair body) (type? 'string (car body)) (type? 'pair (cdr body)))
+        (list (cdr body) `(:documentation ,(car body)))
+        (list body '()))))

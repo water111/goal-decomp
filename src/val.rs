@@ -1,5 +1,5 @@
 //! Values produced by the GOAL frontend.
-use crate::ee::Gpr;
+use crate::ee::Register;
 use crate::intern::SymId;
 use crate::ir::{StaticData, VRegId};
 use crate::scheme_object::{KeywordParam, Object, StringId, Symbol};
@@ -14,7 +14,7 @@ pub enum ValKind {
     None,
     Constant(Constant),
     Reg { reg: VRegId, settable: bool },
-    Hreg(Gpr),
+    Hreg(Register),
     EmptyList,
     Symbol(SymId),
     String(StringId),
@@ -27,7 +27,8 @@ pub enum ValKind {
         scale: i32,
         offset: i32,
     },
-    Deref { addr: Box<Val> },
+    // The element type determines memory width. Val.ty is the type after loading.
+    Deref { addr: Box<Val>, element: TypeSpecId },
     Static(Box<StaticData>),
     Quadword(u128),
 }
@@ -45,9 +46,18 @@ pub struct LambdaParameters {
     pub keywords: Vec<KeywordParam>,
 }
 
-pub struct Lambda {
+#[derive(Default)]
+pub struct LambdaDeclarations {
     pub segment: usize,
+    pub asm_func: bool,
+    pub no_gp: bool,
+    pub stack_reg: bool,
+}
+
+pub struct Lambda {
+    pub declarations: LambdaDeclarations,
     pub name: Option<SymId>,
+    pub behavior: Option<SymId>,
     pub method_type: Option<SymId>,
     pub params: LambdaParameters,
     pub body: Object,
@@ -83,6 +93,28 @@ impl Val {
             index: Some(Box::new(self)),
             scale: factor,
             offset: 0,
+        }
+    }
+
+    pub fn indexed(mut self, index: Val, scale: i32, offset: i32) -> ValKind {
+        if let ValKind::Offset {
+            index: slot @ None,
+            scale: stride,
+            offset: displacement,
+            ..
+        } = &mut self.kind
+            && let Some(sum) = displacement.checked_add(offset)
+        {
+            *slot = Some(Box::new(index));
+            *stride = scale;
+            *displacement = sum;
+            return self.kind;
+        }
+        ValKind::Offset {
+            base: Some(Box::new(self)),
+            index: Some(Box::new(index)),
+            scale,
+            offset,
         }
     }
 

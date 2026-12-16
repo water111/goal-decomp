@@ -17,7 +17,7 @@
 (defconstant PROCESS_STACK_SAVE_SIZE 256)
 
 ;; total size for process heap, used to dynamically allocate processes.
-(defconstant PROCESS_HEAP_SIZE (* 984 1024))
+(defconstant PROCESS_HEAP_SIZE (* 1000 1024))
 
 ;; address of the end of scratchpad memory
 (defconstant *scratch-memory-top* (the pointer #x70004000))
@@ -98,7 +98,7 @@
       none)))
 
 (deftype cpu-thread (thread)
-  ((rreg  uint64 8)
+  ((rreg  object64 8)
    (freg  float 6)
    (stack uint8 0) ;; stack memory (dynamic array)
    )
@@ -181,7 +181,7 @@
    ;; the kernel runs the trans, post, and event callbacks
    (trans-hook       function)
    (post-hook        function)
-   (event-hook       (function process int symbol event-message-block object)) 
+   (event-hook       (function process int symbol event-message-block object))
 
    (allocated-length int32)   ;; The size of "stack" below.
    (next-state       state)   ;; if we are "going", the next state to go to.
@@ -190,7 +190,7 @@
    (heap-cur         pointer)
    ;; BUG: this overlay doesn't have enough room and heap.top-cur overlays
    ;; stack-frame-top.
-   (heap             kheap :overlay-at heap-base)
+   (heap             kheap :inline #t :overlay-at heap-base)
    (stack-frame-top  stack-frame) ;; top means "closest to current execution"
    (connection-list  connectable :inline #t) ;; list of engines we're connected to
    (stack            uint8 0)      ;; memory for fields + process heap
@@ -209,7 +209,8 @@
    "Process tree node where all children are dead processes that
    can be allocated by the methods below.")
   (:methods
-    (defmethod new ((alloc symbol) (type-to-make type) (count int) (stack-size int) (name basic))
+    (defmethod new ((alloc symbol) (type-to-make type) (count int) (stack-size int)
+                    &key (name basic 'dead-pool))
       _type_)
     (defmethod get-process ((this _type_) (type-to-make type) (stack-size int))
       process)
@@ -323,21 +324,21 @@
                      (unused resolved))
                 resolved))))))
 
-(defmacro ppointer->process (ppointer)
+(defmacro as-process (ppointer)
   "convert a (pointer process) to a process."
   ;; unclear why this uses the self field.
-  `(let ((the-pp ,ppointer)) 
-     (the process-tree (if the-pp (-> the-pp 0 self)))))
+  `(let ((the-pp ,ppointer))
+     (the process-tree (if the-pp (-> the-pp self)))))
 
-(defmacro process->ppointer (proc)
+(defmacro as-ppointer (proc)
   "safely get a (pointer process) from a process, returning #f if invalid."
-  `(let ((the-proc ,proc)) 
+  `(let ((the-proc ,proc))
      (if the-proc (-> the-proc ppointer))))
 
 (defmacro ppointer->handle (pproc)
   "convert a ppointer to a handle. assumes the ppointer is valid."
   `(let ((the-process (the (pointer process) ,pproc)))
-     (new 'static 'handle :process the-process :pid (-> the-process 0 pid))))
+     (new 'static 'handle :process the-process :pid (-> the-process pid))))
 
 (defmacro process->handle (proc)
   "convert a process to a handle. if proc is #f, returns a #f handle."
@@ -387,13 +388,73 @@
    "Data sent between processes when sending an event.
     There's a symbol to identify the message, then 7 64-bit parameters."))
 
-;; GOAL linker options
-(defenum link-flag
-  (output-load-msg       ;; inform listener of objects loaded
-   output-load-true-msg  ;; Add true flag to the output message above.
-   execute-login         ;; run initializers of objects
-   print-login           ;; unused debug print of object login
-   force-debug           ;; force loading the debug segment
-   fast-link)            ;; faster link when methods are defined in order
-  :bit-list #t
-  :type int32)
+;; Process links and memory usage
+
+(defmacro process-mask? (mask flag)
+  `(logtest? ,mask (process-mask ,flag)))
+
+(defmacro process-mask-set! (mask &rest flags)
+  `(set! ,mask (logior ,mask (process-mask ,@flags))))
+
+(defmacro process-stack-used (proc)
+  `(- (the int (-> ,proc top-thread stack-top))
+      (the int (-> ,proc top-thread sp))))
+
+(defmacro process-stack-size (proc)
+  `(-> ,proc main-thread stack-size))
+
+(defmacro process-heap-used (proc)
+  `(- (-> ,proc allocated-length)
+      (- (the int (-> ,proc heap-top)) (the int (-> ,proc heap-cur)))))
+
+(defmacro process-heap-size (proc)
+  `(the int (-> ,proc allocated-length)))
+
+
+(define-extern *vis-boot* boolean)
+
+(define-extern *debug-dead-pool* dead-pool-heap)
+(define-extern *null-process* process)
+(define-extern *active-pool* process-tree)
+(define-extern *listener-process* process)
+(define-extern *listener-function* function)
+(define-extern *debug-draw-pauseable* symbol)
+
+(defun-extern process-disconnect ((proc process)) int)
+(defun-extern change-parent ((this process-tree) (new-parent process-tree)) process-tree)
+
+(defun-extern search-process-tree ((obj process-tree) (func (function process-tree object)))
+  basic)
+
+(defun-extern iterate-process-tree ((this process-tree) (func (function object object))
+                                    (context kernel-context))
+  object)
+
+(defun-extern execute-process-tree ((this process-tree) (func (function object object))
+                                    (context kernel-context))
+  object)
+
+(defmacro process-by-type (type &key (pool '*active-pool*))
+  `(the process
+        (search-process-tree ,pool
+          (lambda ((proc process-tree))
+            (eq? (-> proc type) ,type)))))
+
+(defmacro process-not-type (type &key (pool '*active-pool*))
+  `(the process
+        (search-process-tree ,pool
+          (lambda ((proc process-tree))
+            (!= (-> proc type) ,type)))))
+
+(defmacro with-process (proc &rest body)
+  "Run body with pp set to proc and restore the previous process."
+  `(protect (pp)
+     (set! pp ,proc)
+     ,@body
+     #f))
+
+(defmacro abandon ()
+  "Return to the kernel without unwinding the current stack."
+  `(begin
+     (j (m ra return-from-thread))
+     (nop)))

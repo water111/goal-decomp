@@ -188,38 +188,20 @@ impl FileCompiler<'_> {
         Ok(size)
     }
 
-    // Keep expansion and diagnostics in the same scope as the initializer.
     fn expand_static<T>(
         &mut self,
-        mut form: Object,
+        form: Object,
         compile: impl FnOnce(&mut Self, Object) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        form.span = form.span.or(self.macro_site);
-        let at = form.span_e()?;
-        if let Value::Pair(id) = form.value {
-            let pair = self.goos.heap.pairs.get(id);
-            if let Ok(op) = pair.car.symi_e()
-                && let Some(id) = self.defs.try_lookup_macro(op, at)
+        self.with_expanded_form(form, |this, form| {
+            if let Value::Symbol(Symbol::Interned(name)) = form.value
+                && !matches!(name, sym!("#t") | sym!("#f"))
+                && let Some(value) = this.defs.try_lookup_constant(name, form.span_e()?)
             {
-                return self.compile_macro(id, op, pair.cdr, at, |this, expanded| {
-                    this.expand_static(expanded, compile)
-                });
+                return this.expand_static(value, compile);
             }
-        }
-        if self.depth >= 64 {
-            return Err(form.err("compilation depth limit exceeded"));
-        }
-        self.depth += 1;
-        let result = if let Value::Symbol(Symbol::Interned(name)) = form.value
-            && !matches!(name, sym!("#t") | sym!("#f"))
-            && let Some(value) = self.defs.try_lookup_constant(name, at)
-        {
-            self.expand_static(value, compile)
-        } else {
-            compile(self, form)
-        };
-        self.depth -= 1;
-        result
+            compile(this, form)
+        })
     }
 
     /// Write one initializer and return the space occupied by its destination.

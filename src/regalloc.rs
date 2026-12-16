@@ -7,7 +7,7 @@
 use crate::{
     containers::{ArrayVec, BitSet, Idx},
     ee::{self, fprr, gprr},
-    ir::{self, IrReg, VRegDef, VRegId},
+    ir::{self, IrReg, MovePolicy, VRegDef, VRegId},
 };
 use std::ops::Range;
 
@@ -22,8 +22,7 @@ pub struct RegBank {
 /// Instruction kinds
 pub enum RaInstructionKind {
     Normal,
-    /// Even without coalescing, omit a move if both registers end up the same.
-    Copy { coalesce: bool },
+    Move(MovePolicy),
     /// Function call with given argument count.
     Call {
         args: u8,
@@ -73,7 +72,8 @@ pub struct RegisterAllocator {
     fpr_pool: u64,
     call_clobbers: u64,
     saved: u64,
-    arg_masks: Vec<u64>,
+    exit_live: u64,
+    call_inputs: Vec<u64>,
 }
 
 impl RegisterAllocator {
@@ -121,8 +121,6 @@ fn hwfpr(reg: u8) -> HWRegId {
 /// Convert ee register to hw register ID or None if this register isn't
 /// in a register file involved in coloring.
 fn hw(reg: &ee::Register) -> Option<HWRegId> {
-    // note: currently includes registers like r0, sp, fp, which don't participate
-    // in coloring. I believe it's harmless though.
     match reg {
         ee::Register::Gpr(x) => Some(HWRegId(x.index())),
         ee::Register::Fpr(x) => Some(HWRegId(x.index() + 32)),
@@ -148,11 +146,16 @@ impl RegisterAllocator {
         let gpr_pool = regs_mask(gpr_alloc_order.as_slice());
         let fpr_pool = regs_mask(fpr_alloc_order.as_slice());
 
-        let mut arg_mask: u64 = 0;
-        let mut arg_masks: Vec<u64> = vec![0u64];
+        // The epilogue is emitted after allocation. Conservatively keep ra
+        // and fp live even for frames that will restore them from the stack.
+        use ee::Gpr as G;
+        let exit_live = regs_mask(&[G::S6, G::S7, G::SP, G::FP, G::RA].map(hwgpr));
+        let call_clobbers = default_call_clobbers();
+        let mut inputs = exit_live & !call_clobbers;
+        let mut call_inputs = vec![inputs];
         for reg in ir::ARG_REGS {
-            arg_mask |= hwgpr(reg).mask();
-            arg_masks.push(arg_mask);
+            inputs |= hwgpr(reg).mask();
+            call_inputs.push(inputs);
         }
 
         Self {
@@ -160,9 +163,10 @@ impl RegisterAllocator {
             fpr_alloc_order,
             gpr_pool,
             fpr_pool,
-            call_clobbers: default_call_clobbers(),
+            call_clobbers,
             saved: regs_mask(&gpr_saved) | regs_mask(&fpr_saved),
-            arg_masks,
+            exit_live,
+            call_inputs,
         }
     }
 }
@@ -347,7 +351,7 @@ fn block_liveness(
             match instr.kind {
                 RaInstructionKind::Call { args } => {
                     // use args, define clobbers
-                    flow.uses.data[0] |= alloc.arg_masks[args as usize] & !flow.defs.data[0];
+                    flow.uses.data[0] |= alloc.call_inputs[args as usize] & !flow.defs.data[0];
                     flow.defs.data[0] |= alloc.call_clobbers;
                 }
                 _ => (),
@@ -370,6 +374,9 @@ fn block_liveness(
         for (i, block) in input.blocks.iter().enumerate().rev() {
             // this block's new live out is its successor's live-in:
             out.clear_all();
+            if block.successors.iter().next().is_none() {
+                out.data[0] = alloc.exit_live;
+            }
             for &s in block.successors.iter() {
                 out.set_bits(&result[s].input);
             }
@@ -388,10 +395,7 @@ fn block_liveness(
     // later code doesn't handle undefined vregs correctly.
     for (i, vreg) in input.vregs.iter().enumerate() {
         if result[0].input.get(RegIndex::from(VRegId(i as u32))) {
-            return Err(format!(
-                "Use of unitialized variable {} - {}",
-                i, vreg.debug_name
-            ));
+            return Err(format!("Use of unitialized variable {} - {}", i, vreg.debug_name));
         }
     }
 
@@ -459,241 +463,199 @@ impl Idx for Node {
 struct InstrNodes {
     src: [Option<Node>; 3],
     dst: Option<Node>,
+    fixed_source: u64,
 }
 
-// Segments to find webs.
-// We'll build a graph of segments.
-// Each vertex is a segment: a group of uses of the same value
-// within the same block, and the definition (a defining instruction, or live-in to the block)
-// Edges follow these values across control flow.
-// Finding connected components of this segment graph will give us webs.
-// The algorithm here is chosen to be both sane and produce web
-// ordering consistent with the compile code.
-
-/// Reference to a specific vreg read: the instruction and src slot
-struct RegisterRead {
-    instr_idx: usize,
-    slot: usize,
+// A segment starts at a definition or a block entry. Its outgoing edges
+// carry the value to live-in segments of successor blocks.
+#[derive(Clone, Copy)]
+enum Origin {
+    Entry(usize),
+    Definition(usize),
 }
 
-/// A segment is a fragment of a vreg's def-use chain within a block
-/// It contains the definition, and all uses within the block.
 struct Segment {
-    /// instruction index of definition, or None if defined outside the block.
-    definition: Option<usize>,
-    /// reads within the block
-    reads: Vec<RegisterRead>,
-    /// indices of connected segments in this vreg's graph, in other blocks
-    /// (or this block, if there's a self-loop)
-    neighbors: Vec<usize>,
+    origin: Origin,
+    reads: Vec<(usize, usize)>,
+    successors: Vec<usize>,
 }
 
-/// The segment associated with vreg on entry to a block
-struct BlockEntry {
-    vreg: VRegId,
-    /// local index in this vreg's segment graph
-    segment: usize,
-}
-
-struct SegmentGraph {
-    /// Per-vreg segment graphs. All segment indices are local to that vreg.
-    segments: Vec<Vec<Segment>>,
-    /// per-instruction, local segment index within the destination vreg.
-    definitions: Vec<Option<usize>>,
-    /// live-in vregs/segments
-    block_entries: Vec<Vec<BlockEntry>>,
-}
-
-/// Create the graph without adding any edges or reads yet.
-fn build_segments(input: &RegisterAllocationInput, flows: &[BlockFlow]) -> SegmentGraph {
-    let mut block_entries: Vec<Vec<BlockEntry>> = Vec::new();
-    block_entries.resize_with(input.blocks.len(), Vec::new);
-
-    let mut segments: Vec<Vec<Segment>> = Vec::new();
-    segments.resize_with(input.vregs.len(), Vec::new);
-    let mut graph = SegmentGraph {
-        segments,
-        definitions: vec![None; input.instructions.len()],
-        block_entries,
-    };
-
-    // insert segments for each definition, in instruction order.
-    for (instr_idx, op) in input.instructions.iter().enumerate() {
-        if let Some(IrReg::VReg(vreg)) = op.dst {
-            let segments = &mut graph.segments[vreg.index()];
-            let segment = segments.len();
-            segments.push(Segment {
-                definition: Some(instr_idx),
-                reads: Vec::new(),
-                neighbors: Vec::new(),
-            });
-            graph.definitions[instr_idx] = Some(segment);
+impl Segment {
+    fn new(origin: Origin) -> Self {
+        Self {
+            origin,
+            reads: Vec::new(),
+            successors: Vec::new(),
         }
     }
-
-    // insert segments for block entries.
-    for (block, flow) in flows.iter().enumerate() {
-        for vreg in flow.input.iter_ones().filter_map(|reg| reg.virt()) {
-            let segments = &mut graph.segments[vreg.index()];
-            let segment = segments.len();
-            graph.block_entries[block].push(BlockEntry { vreg, segment });
-            segments.push(Segment {
-                definition: None,
-                reads: Vec::new(),
-                neighbors: Vec::new(),
-            });
-        }
-    }
-
-    graph
 }
 
-/// Mark segment a and b as connected.
-fn connect_segments(segments: &mut [Segment], a: usize, b: usize) {
-    if a != b {
-        segments[a].neighbors.push(b);
-        segments[b].neighbors.push(a);
-    }
-}
-
-/// Add edges to graph to represent definitions/uses crossing control flow,
-/// add reads to segments
-fn connect_def_uses(graph: &mut SegmentGraph, input: &RegisterAllocationInput) {
-    // Iterate through instructions, propagating which segment is held by each
-    // vreg at each point.
-
-    let mut current: Vec<Option<usize>> = vec![None; input.vregs.len()];
-
-    // loop over blocks
-    for (block_index, block) in input.blocks.iter().enumerate() {
-        // initialize to block entry segments
-        for entry in &graph.block_entries[block_index] {
-            current[entry.vreg.index()] = Some(entry.segment);
+fn build_segments(
+    input: &RegisterAllocationInput,
+    flows: &[BlockFlow],
+    alloc: &RegisterAllocator,
+) -> Vec<Vec<Segment>> {
+    // Argument and result registers already participate in ordinary coalescing.
+    // Calls have implicit clobbers, not value definitions for these registers.
+    let skip = alloc.gpr_pool | alloc.fpr_pool | alloc.call_clobbers | hwgpr(ee::Gpr::R0).mask();
+    let track = |r: &RegIndex| r.index() >= HW_REG_COUNT || skip & (1 << r.index()) == 0;
+    let count = input.vregs.len() + HW_REG_COUNT;
+    let mut segments: Vec<Vec<Segment>> = Vec::from_fn(count, |_| Vec::new());
+    let mut entries = Vec::with_capacity(input.blocks.len());
+    for (i, flow) in flows.iter().enumerate() {
+        let mut block = Vec::new();
+        for reg in flow.input.iter_ones().filter(track) {
+            let list = &mut segments[reg.index()];
+            block.push((reg, list.len()));
+            list.push(Segment::new(Origin::Entry(i)));
         }
-        // loop over instructions, filling out reads, updating current.
-        for instr_idx in block.instructions.clone() {
-            let op = &input.instructions[instr_idx];
-            for (slot, reg) in op.src.iter().enumerate() {
-                if let IrReg::VReg(vreg) = reg {
-                    let segment = current[vreg.index()].unwrap();
-                    graph.segments[vreg.index()][segment]
-                        .reads
-                        .push(RegisterRead { instr_idx, slot });
+        entries.push(block);
+    }
+
+    let mut current = vec![0; count];
+    for (i, block) in input.blocks.iter().enumerate() {
+        for &(reg, segment) in &entries[i] {
+            current[reg.index()] = segment;
+        }
+        for j in block.instructions.clone() {
+            let op = &input.instructions[j];
+            for (slot, src) in op.src.iter().enumerate() {
+                if let Some(reg) = RegIndex::from_ir(src).filter(track) {
+                    let segment = current[reg.index()];
+                    segments[reg.index()][segment].reads.push((j, slot));
                 }
             }
-            if let Some(IrReg::VReg(vreg)) = op.dst {
-                current[vreg.index()] = graph.definitions[instr_idx];
+            if let Some(reg) = op.dst.as_ref().and_then(RegIndex::from_ir).filter(track) {
+                let list = &mut segments[reg.index()];
+                current[reg.index()] = list.len();
+                list.push(Segment::new(Origin::Definition(j)));
             }
         }
-
-        // connect to successors
-        for &successor in block.successors.iter() {
-            for entry in &graph.block_entries[successor] {
-                connect_segments(
-                    &mut graph.segments[entry.vreg.index()],
-                    current[entry.vreg.index()].unwrap(),
-                    entry.segment,
-                );
+        for &s in block.successors.iter() {
+            for &(reg, target) in &entries[s] {
+                let segment = current[reg.index()];
+                segments[reg.index()][segment].successors.push(target);
             }
         }
     }
+    segments
 }
 
-/// Output of assign_nodes - instructions in terms of nodes and web info
+fn root(parent: &mut [usize], mut i: usize) -> usize {
+    while parent[i] != i {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+    }
+    i
+}
+
+/// Start at real definitions. A join unites definitions that reach it,
+/// but doesn't make a definition reach backwards into an incoming path.
+fn webs(segments: &[Segment]) -> Vec<usize> {
+    let mut parent: Vec<_> = (0..segments.len()).collect();
+    let mut stack = Vec::new();
+    for (i, segment) in segments.iter().enumerate() {
+        if matches!(segment.origin, Origin::Definition(_)) {
+            stack.push(i);
+        }
+    }
+    while let Some(i) = stack.pop() {
+        for &j in &segments[i].successors {
+            let a = root(&mut parent, i);
+            // Every successor is a block entry. Once reached, its
+            // representative is always a definition.
+            if parent[j] == j {
+                parent[j] = a;
+                stack.push(j);
+            } else {
+                let b = root(&mut parent, j);
+                parent[b] = a;
+            }
+        }
+    }
+    for i in 0..parent.len() {
+        parent[i] = root(&mut parent, i);
+    }
+    parent
+}
+
 struct NodeInfo {
     instructions: Vec<InstrNodes>,
     web_kinds: Vec<ir::RegKind>,
     entries: Vec<Vec<Node>>,
 }
 
-/// Assign instructions using this segment to the given node.
-fn assign_segment(segment: &Segment, node: Node, instructions: &mut [InstrNodes]) {
-    if let Some(instr_idx) = segment.definition {
-        instructions[instr_idx].dst = Some(node);
-    }
-    for read in &segment.reads {
-        instructions[read.instr_idx].src[read.slot] = Some(node);
-    }
-}
-
-/// Construct webs, create instructions in terms of nodes.
-fn assign_nodes(graph: &SegmentGraph, input: &RegisterAllocationInput) -> NodeInfo {
-    let mut result = NodeInfo {
-        // start with only hw regs filled out.
-        instructions: input
-            .instructions
-            .iter()
-            .map(InstrNodes::from_hw_only)
-            .collect(),
-        web_kinds: Vec::new(),
-        entries: Vec::with_capacity(input.blocks.len()),
-    };
-
-    // Per-vreg segment -> node mapping, also used to fill out block entries.
-    let mut assigned: Vec<Vec<Option<Node>>> = graph
-        .segments
+fn build_nodes(
+    input: &RegisterAllocationInput,
+    flows: &[BlockFlow],
+    alloc: &RegisterAllocator,
+) -> NodeInfo {
+    let segments = build_segments(input, flows, alloc);
+    let mut instructions: Vec<_> = input
+        .instructions
         .iter()
-        .map(|segments| vec![None; segments.len()])
+        .map(InstrNodes::from_hw_only)
         .collect();
+    let mut entries: Vec<Vec<Node>> = Vec::from_fn(input.blocks.len(), |_| Vec::new());
+    let mut web_kinds = Vec::new();
 
-    // dfs stack - holds vreg-local segment index.
-    let mut stack: Vec<usize> = Vec::new();
-
-    // loop over each vreg, then segments within the vreg
-    for (vreg, segments) in graph.segments.iter().enumerate() {
-        let assigned = &mut assigned[vreg];
-        if segments.is_empty() {
+    for (r, list) in segments.iter().enumerate() {
+        if list.is_empty() {
             continue;
         }
+        let info = RegIndex(r).virt().map(|v| &input.vregs[v.index()]);
+        let roots = if info.is_some_and(|v| v.single_web) {
+            vec![0; list.len()]
+        } else {
+            webs(list)
+        };
 
-        // If the user requested a single web, just create one web
-        // and assign to all segments for the vreg.
-        if input.vregs[vreg].single_web {
-            let node = Node::from_web(result.web_kinds.len());
-            result.web_kinds.push(input.vregs[vreg].kind);
-            assigned.fill(Some(node));
-            for segment in segments {
-                assign_segment(segment, node, &mut result.instructions);
-            }
-            continue;
-        }
-
-        // loop over all segments, if we haven't seen this yet do DFS
-        // to find connected components and assign them all a new web.
-        for seed in 0..segments.len() {
-            if assigned[seed].is_some() {
-                // already assigned during DFS.
-                continue;
-            }
-            let node = Node::from_web(result.web_kinds.len());
-            result.web_kinds.push(input.vregs[vreg].kind);
-            assigned[seed] = Some(node);
-            stack.push(seed);
-
-            // follow graph to assign webs
-            while let Some(segment) = stack.pop() {
-                let segment = &segments[segment];
-                assign_segment(segment, node, &mut result.instructions);
-                for &neighbor in &segment.neighbors {
-                    if assigned[neighbor].is_none() {
-                        assigned[neighbor] = Some(node);
-                        stack.push(neighbor);
+        let Some(info) = info else {
+            for (i, segment) in list.iter().enumerate() {
+                if matches!(list[roots[i]].origin, Origin::Entry(_)) {
+                    continue;
+                }
+                for &(j, _) in &segment.reads {
+                    if matches!(
+                        input.instructions[j].kind,
+                        RaInstructionKind::Move(MovePolicy::Coalesce)
+                    ) {
+                        instructions[j].fixed_source = 1 << r;
                     }
                 }
             }
+            continue;
+        };
+
+        // Number webs in definition order. Unreachable reads without a
+        // definition still need a register, so handle entries last.
+        let mut nodes: Vec<Option<Node>> = vec![None; list.len()];
+        let first = list.partition_point(|s| matches!(s.origin, Origin::Entry(_)));
+        for i in (first..list.len()).chain(0..first) {
+            let segment = &list[i];
+            let slot = &mut nodes[roots[i]];
+            let node = *slot.get_or_insert_with(|| {
+                let node = Node::from_web(web_kinds.len());
+                web_kinds.push(info.kind);
+                node
+            });
+            match segment.origin {
+                Origin::Definition(j) => {
+                    instructions[j].dst = Some(node);
+                }
+                Origin::Entry(block) => entries[block].push(node),
+            }
+            for &(j, slot) in &segment.reads {
+                instructions[j].src[slot] = Some(node);
+            }
         }
     }
-    for entries in &graph.block_entries {
-        result.entries.push(
-            entries
-                .iter()
-                .map(|entry| assigned[entry.vreg.index()][entry.segment].unwrap())
-                .collect(),
-        );
+    NodeInfo {
+        instructions,
+        web_kinds,
+        entries,
     }
-    result
 }
-
 impl InstrNodes {
     fn from_hw_only(op: &RaInstruction) -> Self {
         fn hardware_node(reg: &IrReg) -> Option<Node> {
@@ -709,52 +671,45 @@ impl InstrNodes {
         Self {
             src,
             dst: op.dst.as_ref().and_then(hardware_node),
+            fixed_source: 0,
         }
     }
 }
 
-/// Discover connected def/use components and assign their final graph IDs.
-fn build_nodes(input: &RegisterAllocationInput, flows: &[BlockFlow]) -> NodeInfo {
-    let mut graph = build_segments(input, flows);
-    connect_def_uses(&mut graph, input);
-    assign_nodes(&graph, input)
-}
-
+// One row per web. The first word holds forbidden hardware registers.
+// The remaining words are symmetric edges between webs.
 struct InterferenceGraph {
     rows: Vec<BitSet<Node>>,
 }
 
 impl InterferenceGraph {
-    fn new(count: usize) -> Self {
-        let mut rows: Vec<BitSet<Node>> = Vec::new();
-        rows.resize_with(count, || BitSet::new(count));
-        InterferenceGraph { rows }
-    }
-
-    fn add_edge(&mut self, a: Node, b: Node) {
-        if a != b {
-            self.rows[a.index()].set(b);
-            self.rows[b.index()].set(a);
+    fn new(webs: usize) -> Self {
+        Self {
+            rows: Vec::from_fn(webs, |_| BitSet::new(HW_REG_COUNT + webs)),
         }
     }
 
     fn len(&self) -> usize {
-        self.rows.len()
+        HW_REG_COUNT + self.rows.len()
     }
-}
 
-fn add_call_clobbers(graph: &mut InterferenceGraph, clobbers: u64, live: &mut BitSet<Node>) {
-    // first part, adding the edges
-    for x in live.iter_ones() {
-        for i in 0..64 {
-            if (clobbers & (1u64 << i)) != 0 {
-                graph.add_edge(x, Node::from_reg(HWRegId(i as u8)));
+    fn add_def(&mut self, dst: Node, live: &BitSet<Node>, fixed_source: u64) {
+        if let Some(w) = dst.web() {
+            // A copy of a locally defined fixed register can share its
+            // source, even while live. Other definitions still constrain it.
+            self.rows[w].data[0] |= live.data[0] & !fixed_source;
+        }
+        for other in live.iter_ones() {
+            if let Some(w) = other.web() {
+                if other != dst {
+                    self.rows[w].set(dst);
+                    if let Some(d) = dst.web() {
+                        self.rows[d].set(other);
+                    }
+                }
             }
         }
     }
-
-    // remove call clobbers
-    live.data[0] &= !clobbers;
 }
 
 fn build_graph(
@@ -763,7 +718,7 @@ fn build_graph(
     input: &RegisterAllocationInput,
     block_flows: &[BlockFlow],
 ) -> InterferenceGraph {
-    let mut graph = InterferenceGraph::new(nodes.web_kinds.len() + HW_REG_COUNT);
+    let mut graph = InterferenceGraph::new(nodes.web_kinds.len());
     let mut live = BitSet::<Node>::new(graph.len());
 
     for (i, block) in input.blocks.iter().enumerate() {
@@ -786,17 +741,14 @@ fn build_graph(
         for instr_idx in block.instructions.clone().rev() {
             let instr = &nodes.instructions[instr_idx];
             if let Some(dst) = instr.dst {
-                for live_node in live.iter_ones() {
-                    graph.add_edge(dst, live_node);
-                }
+                graph.add_def(dst, &live, instr.fixed_source);
             }
 
-            // call clobbers
-            match input.instructions[instr_idx].kind {
-                RaInstructionKind::Call { .. } => {
-                    add_call_clobbers(&mut graph, alloc.call_clobbers, &mut live);
+            if let RaInstructionKind::Call { .. } = input.instructions[instr_idx].kind {
+                for w in live.iter_ones().filter_map(|n| n.web()) {
+                    graph.rows[w].data[0] |= alloc.call_clobbers;
                 }
-                _ => (),
+                live.data[0] &= !alloc.call_clobbers;
             }
 
             if let Some(dst) = instr.dst {
@@ -811,7 +763,7 @@ fn build_graph(
 
             match input.instructions[instr_idx].kind {
                 RaInstructionKind::Call { args } => {
-                    live.data[0] |= alloc.arg_masks[args as usize];
+                    live.data[0] |= alloc.call_inputs[args as usize];
                 }
                 _ => (),
             }
@@ -844,40 +796,31 @@ fn try_merge(
     graph: &mut InterferenceGraph,
     merges: &mut Vec<Node>,
     web_kinds: &Vec<ir::RegKind>,
-    alloc: &RegisterAllocator,
-    scratch: &mut BitSet<Node>,
 ) -> bool {
-    let src_kind = kind(src, web_kinds);
-    let dst_kind = kind(dst, web_kinds);
-    if !active_web(src, merges)  // src must be virtual reg.
-    || src == dst  // already the same
-    || merges[dst.index()] != dst
-    || src_kind != dst_kind
-    // same register file.
+    if !active_web(src, merges)
+        || dst == Node::from_reg(hwgpr(ee::Gpr::R0))
+        || src == dst
+        || merges[dst.index()] != dst
+        || kind(src, web_kinds) != kind(dst, web_kinds)
     {
         return false;
     }
 
-    if let Some(dst_hw) = dst.hw() {
-        if alloc.pool(src_kind) & dst_hw.mask() == 0 {
-            return false;
-        }
-    }
-
-    if graph.rows[src.index()].get(dst) {
+    let w = src.web().unwrap();
+    if graph.rows[w].get(dst) {
         return false;
     }
 
-    // update the graph
-    scratch.copy_from(&graph.rows[src.index()]);
-    graph.rows[src.index()].clear_all();
-
-    for n in scratch.iter_ones() {
-        graph.rows[n.index()].clear(src);
-        graph.rows[n.index()].set(dst);
+    let mut edges = std::mem::replace(&mut graph.rows[w], BitSet::new(0));
+    if let Some(d) = dst.web() {
+        graph.rows[d].set_bits(&edges);
     }
-
-    graph.rows[dst.index()].set_bits(&scratch);
+    edges.data[0] = 0;
+    for n in edges.iter_ones() {
+        let row = &mut graph.rows[n.web().unwrap()];
+        row.clear(src);
+        row.set(dst);
+    }
     merges[src.index()] = dst;
 
     true
@@ -887,44 +830,22 @@ fn coalesce(
     input: &RegisterAllocationInput,
     nodes: &NodeInfo,
     graph: &mut InterferenceGraph,
-    alloc: &RegisterAllocator,
 ) -> Vec<Node> {
     let mut merges: Vec<Node> = Vec::new();
     for i in 0..(64 + nodes.web_kinds.len()) {
         merges.push(Node(i as u32));
     }
 
-    let mut scratch = BitSet::<Node>::new(merges.len());
-
     for (instr, node_instr) in input.instructions.iter().zip(nodes.instructions.iter()) {
-        if !matches!(instr.kind, RaInstructionKind::Copy { coalesce: true }) {
+        if !matches!(instr.kind, RaInstructionKind::Move(MovePolicy::Coalesce)) {
             continue;
         }
 
         let s = node_instr.src[0].unwrap();
         let d = node_instr.dst.unwrap();
 
-        if s.is_web() {
-            try_merge(
-                s,
-                d,
-                graph,
-                &mut merges,
-                &nodes.web_kinds,
-                alloc,
-                &mut scratch,
-            );
-        } else {
-            try_merge(
-                d,
-                s,
-                graph,
-                &mut merges,
-                &nodes.web_kinds,
-                alloc,
-                &mut scratch,
-            );
-        }
+        let (src, dst) = if s.is_web() { (s, d) } else { (d, s) };
+        try_merge(src, dst, graph, &mut merges, &nodes.web_kinds);
     }
     merges
 }
@@ -935,7 +856,7 @@ fn degree(
     nodes: &NodeInfo,
     alloc: &RegisterAllocator,
 ) -> u32 {
-    let words = &graph.rows[node.index()].data;
+    let words = &graph.rows[node.web().unwrap()].data;
     let physical: u32 = (words[0] & alloc.pool(kind(node, &nodes.web_kinds))).count_ones();
     physical + words[1..].iter().map(|x| x.count_ones()).sum::<u32>()
 }
@@ -947,7 +868,6 @@ fn color(
     alloc: &RegisterAllocator,
 ) -> Result<(), String> {
     let mut web_order = Vec::new();
-    let mut scratch = BitSet::<Node>::new(merges.len());
 
     // coloring order
     for w in HW_REG_COUNT..graph.len() {
@@ -961,7 +881,7 @@ fn color(
     for (_, node) in web_order {
         let k = kind(node, &nodes.web_kinds);
         let pool = alloc.pool(k);
-        let blocked = graph.rows[node.index()].data[0] & pool;
+        let blocked = graph.rows[node.web().unwrap()].data[0] & pool;
         let free = pool & !blocked;
         if free == 0 {
             return Err("failed".to_owned());
@@ -971,15 +891,7 @@ fn color(
             .iter()
             .find(|r| (free & r.mask()) != 0)
             .unwrap();
-        let assigned = try_merge(
-            node,
-            Node::from_reg(*reg),
-            graph,
-            merges,
-            &nodes.web_kinds,
-            alloc,
-            &mut scratch,
-        );
+        let assigned = try_merge(node, Node::from_reg(*reg), graph, merges, &nodes.web_kinds);
         assert!(assigned);
     }
 
@@ -1023,9 +935,9 @@ pub fn allocate_registers(
         return Ok(RegisterAllocation::default());
     }
     let block_flow = block_liveness(input, alloc)?;
-    let nodes = build_nodes(input, &block_flow);
+    let nodes = build_nodes(input, &block_flow, alloc);
     let mut graph = build_graph(alloc, &nodes, input, &block_flow);
-    let mut merges = coalesce(input, &nodes, &mut graph, alloc);
+    let mut merges = coalesce(input, &nodes, &mut graph);
     color(&mut graph, &mut merges, &nodes, alloc)?;
 
     let mut used = 0;
@@ -1039,11 +951,14 @@ pub fn allocate_registers(
             .dst
             .as_ref()
             .and_then(|x| ir_to_final(x, slots.dst, &mut merges));
-        let eliminated = matches!(instr.kind, RaInstructionKind::Copy { .. }) && (src[0] == dst);
-        if !eliminated {
-            for reg in src.iter().chain([&dst]).flatten().filter_map(hw) {
-                used |= reg.mask();
-            }
+        let eliminated = matches!(
+            instr.kind,
+            RaInstructionKind::Move(MovePolicy::Coalesce | MovePolicy::NoCoalesce)
+        ) && src[0] == dst;
+        // only writes to saved registers count -- some function snapshot them and don't
+        // have them backed up.
+        if !eliminated && let Some(reg) = dst.as_ref().and_then(hw) {
+            used |= reg.mask();
         }
         output.push(RaInstructionOut {
             src,

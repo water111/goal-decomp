@@ -25,6 +25,15 @@ pub enum RegKind {
     Fpr,
 }
 
+impl RegKind {
+    pub fn matches(self, reg: &ee::Register) -> bool {
+        matches!(
+            (self, reg),
+            (Self::Gpr, ee::Register::Gpr(_)) | (Self::Fpr, ee::Register::Fpr(_))
+        )
+    }
+}
+
 /// Definition of a virtual register.
 pub struct VRegDef {
     pub kind: RegKind,
@@ -52,17 +61,25 @@ pub enum BranchCondition {
     Always,
     Truthy(IrReg),
     Falsy(IrReg),
-    Zero(VRegId),
-    Nonzero(VRegId),
+    Zero(IrReg),
+    Nonzero(IrReg),
     Eq(VRegId, VRegId),
     Ne(VRegId, VRegId),
-    GtZero(VRegId),
-    GeZero(VRegId),
-    LtZero(VRegId),
+    GtZero(IrReg),
+    GeZero(IrReg),
+    LtZero(IrReg),
+    Cop1(bool),
 }
+
+/// Space for ra and gp below the function's stack locals.
+pub const STACK_HEADER_SIZE: u32 = 16;
+pub const STACK_ALIGNMENT: u32 = 16;
 
 #[derive(Default)]
 pub struct Function {
+    pub asm: bool,
+    pub no_gp: bool,
+    pub local_bytes: u32,
     pub segment: usize,
     pub name: Option<SymId>,
     pub regs: Vec<VRegDef>,
@@ -129,10 +146,27 @@ pub struct StaticData {
     pub links: Vec<(u32, DataLink)>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum MoveWidth {
+    Infer,
+    Quad,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum MovePolicy {
+    Coalesce,
+    NoCoalesce,
+    Keep, // also disables coalescing
+}
+
 pub enum Ir {
     Align(u32),
-    Copy(IrReg, IrReg),
-    CopyNoCoalesce(IrReg, IrReg),
+    Move {
+        dst: IrReg,
+        src: IrReg,
+        width: MoveWidth,
+        policy: MovePolicy,
+    },
     Asm(ee::Opcode, Box<[AsmOperand]>),
     Branch {
         condition: BranchCondition,
@@ -143,8 +177,8 @@ pub enum Ir {
     Integer(VRegId, i64),
     Float(VRegId, f32),
     Symbol(VRegId, SymId),
-    Static(VRegId, usize),
-    LoadGlobal(VRegId, SymId),
+    Static(VRegId, Address),
+    LoadGlobal(IrReg, SymId),
     StoreGlobal(SymId, IrReg),
     AddressHi(VRegId, Address),
     AddressLo(VRegId, VRegId),
@@ -152,9 +186,27 @@ pub enum Ir {
 }
 
 impl Ir {
-    pub fn forced_move(dst: VRegId, src: IrReg, wide: bool) -> Self {
-        let op = if wide { ee::Opcode::Por } else { ee::Opcode::Or };
-        Ir::Asm(op, [AsmOperand::VReg(dst), src.operand(), gpr(Gpr::R0)].into())
+    /// Jumps that transfer control without a return address.
+    pub fn is_jump(&self) -> bool {
+        matches!(self, Ir::Asm(ee::Opcode::J | ee::Opcode::Jr, _))
+    }
+
+    pub fn has_delay_slot(&self) -> bool {
+        use ee::Opcode;
+        self.is_jump()
+            || matches!(
+                self,
+                Ir::Branch { .. } | Ir::Call(_) | Ir::Asm(Opcode::Jal | Opcode::Jalr, _)
+            )
+    }
+
+    pub fn copy(dst: IrReg, src: IrReg) -> Self {
+        Ir::Move {
+            dst,
+            src,
+            width: MoveWidth::Infer,
+            policy: MovePolicy::Coalesce,
+        }
     }
 
     pub fn nop() -> Self {

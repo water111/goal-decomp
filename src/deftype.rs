@@ -32,8 +32,8 @@ struct TypeOptions {
 }
 
 pub(crate) struct FieldLayout {
-    size: u32,
-    align: u8,
+    pub size: u32,
+    pub align: u8,
     pub stride: u32,
 }
 
@@ -212,7 +212,9 @@ impl FileCompiler<'_> {
                 Some(n.wrapping_add(1))
             };
         }
-        // TODO: generate the GOAL and GOOS enum macros.
+        let mut names: Vec<_> = entries.keys().copied().collect();
+        names.sort_by_key(|key| std::cmp::Reverse(entries[key]));
+        self.goos.enum_names.insert(name.symi_e()?, names);
         self.define_type_global(name)?;
         self.defs.define_type(
             Type {

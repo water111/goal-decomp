@@ -14,6 +14,7 @@ pub struct Goos {
     repl_file: FileId,
     root_env: EnvId,
     next_gensym: u64,
+    pub(crate) enum_names: std::collections::BTreeMap<SymId, Vec<SymId>>,
     pub(crate) current_method: Option<(SymId, SymId)>,
 }
 
@@ -134,6 +135,7 @@ impl Goos {
             repl_file,
             root_env,
             next_gensym: 0,
+            enum_names: Default::default(),
             current_method: None,
         };
 
@@ -172,54 +174,64 @@ impl Goos {
         let (car, rest) = (p.car, p.cdr);
         if let Value::Symbol(Symbol::Interned(sid)) = car.value {
             match sid {
-                sym!("define") => return self.eval_define(p.car, p.cdr, env),
-                sym!("set!") => return self.eval_set(p.car, p.cdr, env),
-                sym!("let") => return self.eval_let(p.car, p.cdr, env),
-                sym!("let*") => return self.eval_letstar(p.car, p.cdr, env),
-                sym!("lambda") => return self.eval_lambda(p.car, p.cdr, env),
-                sym!("macro") => return self.eval_macro(p.car, p.cdr, env),
-                sym!("cond") => return self.eval_cond(p.car, p.cdr, env),
-                sym!("or") => return self.eval_or(p.car, p.cdr, env),
-                sym!("and") => return self.eval_and(p.car, p.cdr, env),
-                sym!("while") => return self.eval_while(p.car, p.cdr, env),
-                sym!("quote") => return self.eval_quote(p.car, p.cdr, env),
-                sym!("quasiquote") => return self.eval_quasiquote(p.car, p.cdr, env),
+                sym!("define") => return self.eval_define(car, rest, env),
+                sym!("set!") => return self.eval_set(car, rest, env),
+                sym!("let") => return self.eval_let(car, rest, env),
+                sym!("let*") => return self.eval_letstar(car, rest, env),
+                sym!("lambda") => return self.eval_lambda(car, rest, env),
+                sym!("macro") => return self.eval_macro(car, rest, env),
+                sym!("cond") => return self.eval_cond(car, rest, env),
+                sym!("or") => return self.eval_or(car, rest, env),
+                sym!("and") => return self.eval_and(car, rest, env),
+                sym!("while") => return self.eval_while(car, rest, env),
+                sym!("quote") => return self.eval_quote(car, rest, env),
+                sym!("quasiquote") => return self.eval_quasiquote(car, rest, env),
 
                 // Non-special
-                sym!("begin") => return self.eval_body(p.cdr, env),
-                sym!("read") => return self.eval_read(p.car, p.cdr, env),
-                sym!("print") => return self.eval_print(p.car, p.cdr, env),
-                sym!("error") => return self.eval_error(p.car, p.cdr, env),
-                sym!("exit") => return self.eval_exit(p.car, p.cdr, env),
-                sym!("eq?") => return self.eval_eq(p.car, p.cdr, env),
-                sym!("equal?") => return self.eval_equal(p.car, p.cdr, env),
-                sym!("+") => return self.eval_add(p.car, p.cdr, env),
-                sym!("*") => return self.eval_mul(p.car, p.cdr, env),
-                sym!("-") => return self.eval_sub(p.car, p.cdr, env),
-                sym!("/") => return self.eval_div(p.car, p.cdr, env),
-                sym!("=") => return self.eval_num_equal(p.car, p.cdr, env),
-                sym!("<") => return self.eval_num_less(p.car, p.cdr, env),
-                sym!(">") => return self.eval_num_greater(p.car, p.cdr, env),
-                sym!("<=") => return self.eval_num_less_equal(p.car, p.cdr, env),
-                sym!(">=") => return self.eval_num_greater_equal(p.car, p.cdr, env),
-                sym!("eval") => return self.eval_eval(p.car, p.cdr, env),
-                sym!("car") => return self.eval_car(p.car, p.cdr, env),
-                sym!("cdr") => return self.eval_cdr(p.car, p.cdr, env),
-                sym!("set-car!") => return self.eval_set_car(p.car, p.cdr, env),
-                sym!("set-cdr!") => return self.eval_set_cdr(p.car, p.cdr, env),
-                sym!("cons") => return self.eval_cons(p.car, p.cdr, env),
-                sym!("current-method-type") | sym!("current-method-name") => {
-                    return self.eval_current_method(sid, car, rest);
+                sym!("begin") => return self.eval_body(rest, env),
+                sym!("read") => return self.eval_read(car, rest, env),
+                sym!("print") => return self.eval_print(car, rest, env),
+                sym!("error") => return self.eval_error(car, rest, env),
+                sym!("exit") => return self.eval_exit(car, rest, env),
+                sym!("eq?") => return self.eval_eq(car, rest, env),
+                sym!("equal?") => return self.eval_equal(car, rest, env),
+                sym!("+") => return self.eval_add(car, rest, env),
+                sym!("*") => return self.eval_mul(car, rest, env),
+                sym!("-") => return self.eval_sub(car, rest, env),
+                sym!("/") => return self.eval_div(car, rest, env),
+                sym!("=") => return self.eval_num_equal(car, rest, env),
+                sym!("<") => return self.eval_num_less(car, rest, env),
+                sym!(">") => return self.eval_num_greater(car, rest, env),
+                sym!("<=") => return self.eval_num_less_equal(car, rest, env),
+                sym!(">=") => return self.eval_num_greater_equal(car, rest, env),
+                sym!("eval") => return self.eval_eval(car, rest, env),
+                sym!("car") => return self.eval_car(car, rest, env),
+                sym!("cdr") => return self.eval_cdr(car, rest, env),
+                sym!("set-car!") => return self.eval_set_car(car, rest, env),
+                sym!("set-cdr!") => return self.eval_set_cdr(car, rest, env),
+                sym!("cons") => return self.eval_cons(car, rest, env),
+                sym!("get-enum-vals") => return self.eval_get_enum_vals(car, rest, env),
+                sym!("keyword->symbol") => return self.eval_keyword_to_symbol(car, rest, env),
+                sym!("symbol->string") => return self.eval_symbol_to_string(car, rest, env),
+                sym!("string-append") => return self.eval_string_append(car, rest, env),
+                sym!("current-method-type") => {
+                    return self.eval_current_method_type(car, rest, env);
                 }
-                sym!("gensym") => return self.eval_gensym(p.car, p.cdr, env),
-                sym!("null?") => return self.eval_null(p.car, p.cdr, env),
-                sym!("type?") => return self.eval_type(p.car, p.cdr, env),
-                sym!("type-of") => return self.eval_type_of(p.car, p.cdr, env),
+                sym!("current-method-name") => {
+                    return self.eval_current_method_name(car, rest, env);
+                }
+                sym!("gensym") => return self.eval_gensym(car, rest, env),
+                sym!("null?") => return self.eval_null(car, rest, env),
+                sym!("type?") => return self.eval_type(car, rest, env),
+                sym!("type-of") => return self.eval_type_of(car, rest, env),
                 _ => (),
             }
         }
 
-        // application!
+        self.eval_application(car, rest, env)
+    }
+
+    fn eval_application(&mut self, car: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
         let head = self.eval(&car, env)?;
         if let Value::Closure(closure) = head.value {
             if self.heap.closures.get(closure).func {
@@ -250,6 +262,9 @@ impl Goos {
         params: &Parameters,
         env: &Environment,
     ) -> Result<Option<Symbol>, Error> {
+        if params.key.is_empty() {
+            return Ok(None);
+        }
         let Some(keyword) = form.keyword(&self.st) else {
             return Ok(None);
         };
@@ -714,17 +729,87 @@ impl Goos {
         Ok(Object::make_pair(self.heap.alloc_pair(car, cdr), None))
     }
 
-    fn eval_current_method(&self, sid: SymId, car: Object, rest: Object) -> Result<Object, Error> {
+    fn eval_get_enum_vals(
+        &mut self,
+        car: Object,
+        rest: Object,
+        env: EnvId,
+    ) -> Result<Object, Error> {
+        let [name] = it(rest).collect_exact_eval(self, env)?;
+        let entries = self
+            .enum_names
+            .get(&name.symi_e()?)
+            .ok_or_else(|| name.err("unknown enum"))?;
+        let mut result = ListBuilder::new();
+        for &key in entries {
+            result.push(&mut self.heap, Object::make_symbol(key, car.span_e()?));
+        }
+        Ok(result.head)
+    }
+
+    fn eval_keyword_to_symbol(
+        &mut self,
+        _: Object,
+        rest: Object,
+        env: EnvId,
+    ) -> Result<Object, Error> {
+        let [key] = it(rest).collect_exact_eval(self, env)?;
+        let name = key
+            .keyword(&self.st)
+            .ok_or_else(|| key.err("expected a keyword"))?;
+        let id = self.st.intern(&name.to_owned());
+        Ok(Object::make_symbol(id, key.span_e()?))
+    }
+
+    fn eval_symbol_to_string(
+        &mut self,
+        car: Object,
+        rest: Object,
+        env: EnvId,
+    ) -> Result<Object, Error> {
+        let [name] = it(rest).collect_exact_eval(self, env)?;
+        let text = self.st.lookup(name.symi_e()?).to_owned();
+        Ok(self.heap.alloc_string(text, car.span_e()?))
+    }
+
+    fn eval_string_append(
+        &mut self,
+        car: Object,
+        rest: Object,
+        env: EnvId,
+    ) -> Result<Object, Error> {
+        let mut text = String::new();
+        let mut args = it(rest);
+        while let Some(value) = args.next_eval(self, env) {
+            text.push_str(self.heap.strings.get(value?.str_e()?));
+        }
+        Ok(self.heap.alloc_string(text, car.span_e()?))
+    }
+
+    fn eval_current_method_type(
+        &self,
+        car: Object,
+        rest: Object,
+        _: EnvId,
+    ) -> Result<Object, Error> {
         it(rest).ended_e()?;
-        let Some((owner, name)) = self.current_method else {
+        let Some((owner, _)) = self.current_method else {
             return Ok(Object::bool(false));
         };
-        let result = if sid == sym!("current-method-type") {
-            owner
-        } else {
-            name
+        Ok(Object::make_symbol(owner, car.span_e()?))
+    }
+
+    fn eval_current_method_name(
+        &self,
+        car: Object,
+        rest: Object,
+        _: EnvId,
+    ) -> Result<Object, Error> {
+        it(rest).ended_e()?;
+        let Some((_, name)) = self.current_method else {
+            return Ok(Object::bool(false));
         };
-        Ok(Object::make_symbol(result, car.span_e()?))
+        Ok(Object::make_symbol(name, car.span_e()?))
     }
 
     fn eval_gensym(&mut self, _: Object, rest: Object, _: EnvId) -> Result<Object, Error> {
@@ -963,18 +1048,15 @@ impl Goos {
     // string-ref
     // string-length
     // int->string
-    // string-append
     // string-starts-with?
     // string-ends-with?
     // string-split
     // string-substr
-    // symbol->string
     // string->symbol
     // get-environment-variable
     // make-string-hash-table,
     // hash-table-set!
     // hash-table-try-ref
-    // get-enum-vals
     // current-method-type
     // current-function-param-length
     // current-function-name

@@ -6,10 +6,13 @@ use crate::ee::{
     fprr, gprr,
 };
 use crate::intern::{SymId, SymbolTable};
-use crate::ir::{Address, AsmOperand, BranchCondition, DataLink, Function, Ir, IrReg, StaticData};
+use crate::ir::{
+    Address, AsmOperand, BranchCondition, DataLink, Function, Ir, IrReg, MovePolicy, MoveWidth,
+    STACK_ALIGNMENT, STACK_HEADER_SIZE, StaticData,
+};
 use crate::objectfile::*;
 use crate::regalloc::*;
-use crate::type_system::{BASIC_ALIGNMENT, OBJECT_METHOD_COUNT};
+use crate::type_system::{BASIC_ALIGNMENT, OBJECT_METHOD_COUNT, PAIR_TAG_OFFSET};
 use std::collections::BTreeMap;
 
 impl Ir {
@@ -19,13 +22,18 @@ impl Ir {
         let mut kind = RaInstructionKind::Normal;
         let dst = match self {
             Ir::Align(_) => None,
-            Ir::Copy(dst, from) | Ir::CopyNoCoalesce(dst, from) => {
-                // A delay slot must stay filled, so there's no benefit to coalescing its copy.
-                if !in_delay_slot {
-                    kind = RaInstructionKind::Copy {
-                        coalesce: matches!(self, Ir::Copy(..)),
-                    };
-                }
+            Ir::Move {
+                dst,
+                src: from,
+                policy,
+                ..
+            } => {
+                // A delay slot must stay filled even for a move to the same register.
+                kind = RaInstructionKind::Move(if in_delay_slot {
+                    MovePolicy::Keep
+                } else {
+                    *policy
+                });
                 src.push(from.clone());
                 Some(dst.clone())
             }
@@ -67,21 +75,28 @@ impl Ir {
                 src.push(IrReg::Hreg(gprr(Gpr::T9)));
                 Some(IrReg::Hreg(gprr(Gpr::RA)))
             }
-            Ir::Integer(dst, _)
-            | Ir::Float(dst, _)
-            | Ir::Static(dst, _)
-            | Ir::Symbol(dst, _)
-            | Ir::LoadGlobal(dst, _)
-            | Ir::AddressHi(dst, _) => Some(VReg(*dst)),
+            Ir::LoadGlobal(dst, _) => {
+                src.push(IrReg::Hreg(gprr(Gpr::S7)));
+                Some(dst.clone())
+            }
+            Ir::Integer(dst, _) | Ir::Float(dst, _) | Ir::Static(dst, _) => {
+                src.push(IrReg::Hreg(gprr(Gpr::FP)));
+                Some(VReg(*dst))
+            }
+            Ir::Symbol(dst, _) => {
+                src.push(IrReg::Hreg(gprr(Gpr::S7)));
+                Some(VReg(*dst))
+            }
+            Ir::AddressHi(dst, _) => Some(VReg(*dst)),
             Ir::Branch { condition, .. } => {
                 match condition {
-                    BranchCondition::Always => (),
+                    BranchCondition::Always | BranchCondition::Cop1(_) => (),
                     BranchCondition::Truthy(reg) | BranchCondition::Falsy(reg) => {
                         src.push(IrReg::Hreg(gprr(Gpr::S7)));
                         src.push(reg.clone());
                     }
                     BranchCondition::Zero(reg) | BranchCondition::Nonzero(reg) => {
-                        src.push(VReg(*reg));
+                        src.push(reg.clone());
                         src.push(IrReg::Hreg(gprr(Gpr::R0)));
                     }
                     BranchCondition::Eq(a, b) | BranchCondition::Ne(a, b) => {
@@ -91,13 +106,14 @@ impl Ir {
                     BranchCondition::GtZero(test)
                     | BranchCondition::GeZero(test)
                     | BranchCondition::LtZero(test) => {
-                        src.push(VReg(*test));
+                        src.push(test.clone());
                     }
                 }
                 None
             }
             Ir::StoreGlobal(_, value) => {
                 src.push(value.clone());
+                src.push(IrReg::Hreg(gprr(Gpr::S7)));
                 None
             }
             Ir::AddressLo(dst, hi) => {
@@ -114,12 +130,14 @@ fn find_basic_blocks(function: &Function) -> Vec<BasicBlock> {
     let mut starts = vec![0];
     for (i, ir) in code.iter().enumerate() {
         if let Ir::Branch { target, likely, .. } = ir {
-            assert!(i + 1 < code.len() && !matches!(code[i + 1], Ir::Branch { .. }));
             starts.push(function.label_pos(*target));
             starts.push(i + 2);
             if *likely {
                 starts.push(i + 1);
             }
+        } else if ir.is_jump() {
+            // The delay slot executes in this block. The next instruction is unreachable by fallthrough.
+            starts.push(i + 2);
         }
     }
     starts.sort_unstable();
@@ -167,6 +185,7 @@ fn find_basic_blocks(function: &Function) -> Vec<BasicBlock> {
                     successors.push(i + 1);
                 }
             }
+            [.., jump, _] if jump.is_jump() => (),
             _ if i + 1 < starts.len() => successors.push(i + 1),
             _ => (),
         }
@@ -255,7 +274,7 @@ struct SegmentBuilder<'a> {
     segment: &'a mut Segment,
     st: &'a SymbolTable,
     address_links: Vec<(u32, Address)>,
-    static_loads: Vec<(usize, ConstantLoad)>,
+    static_loads: Vec<(Address, ConstantLoad)>,
     pointers: Vec<(u32, Address)>,
     floats: AllegroHashTable<f32, Vec<ConstantLoad>>,
     integers: AllegroHashTable<i64, Vec<ConstantLoad>>,
@@ -282,7 +301,7 @@ impl<'a> SegmentBuilder<'a> {
         self.segment.data.len() as u32
     }
 
-    fn type_link(&mut self, offset: u32, name: &'a str, methods: u8) {
+    fn type_group(&mut self, name: &'a str, methods: u8) -> &mut TypeLinks {
         let groups = &mut self.segment.types;
         let index = self.types.entry(name).or_insert_with(|| {
             groups.push(TypeLinks {
@@ -294,7 +313,7 @@ impl<'a> SegmentBuilder<'a> {
         });
         let group = &mut groups[*index];
         assert_eq!(group.num_methods, methods);
-        group.offsets.push(offset);
+        group
     }
 
     fn symbol_link(&mut self, id: SymId, offset_from_st: bool) -> Result<(), String> {
@@ -320,7 +339,8 @@ impl<'a> SegmentBuilder<'a> {
 
     fn static_data(&mut self, obj: &StaticData) -> Result<u32, String> {
         let data = &mut self.segment.data;
-        let start = data.len().next_multiple_of(16);
+        let alignment = if obj.tag == PAIR_TAG_OFFSET { 8 } else { 16 };
+        let start = data.len().next_multiple_of(alignment);
         let size = obj.bytes.len().max(usize::from(obj.tag) + 1);
         if start + size > 1 << 24 {
             return Err("static data exceeds the 24-bit segment offset limit".into());
@@ -335,7 +355,10 @@ impl<'a> SegmentBuilder<'a> {
                 return Err("unaligned static object link".into());
             }
             match *link {
-                DataLink::Type(name, methods) => self.type_link(pos, self.st.lookup(name), methods),
+                DataLink::Type(name, methods) => self
+                    .type_group(self.st.lookup(name), methods)
+                    .offsets
+                    .push(pos),
                 DataLink::Symbol(name) => self.symbol_at(pos, name, false)?,
                 DataLink::Pointer(target) => self.pointers.push((pos, target)),
             }
@@ -354,7 +377,7 @@ impl<'a> SegmentBuilder<'a> {
             Address::Data(id) => objects[id],
         };
         for (id, load) in self.static_loads {
-            load.patch(&mut self.segment.data, objects[id].1)?;
+            load.patch(&mut self.segment.data, address(id).1)?;
         }
         for (src_offset, target) in self.pointers {
             let (dst_seg, dst_offset) = address(target);
@@ -402,6 +425,7 @@ impl<'a> SegmentBuilder<'a> {
     }
 }
 
+#[derive(Default)]
 struct StackFrame {
     size: i16,
     save_ra: bool,
@@ -412,23 +436,36 @@ struct StackFrame {
 }
 
 impl StackFrame {
-    fn new(function: &Function, saved: u64) -> Self {
+    const GPR_SIZE: u32 = 16;
+    const FPR_SIZE: u32 = 4;
+
+    fn new(function: &Function, saved: u64) -> Result<Self, String> {
+        if function.asm {
+            return Ok(Self::default());
+        }
         let save_ra = function.code.iter().any(|ir| matches!(ir, Ir::Call(_)));
         let save_fp = function
             .code
             .iter()
             .any(|ir| matches!(ir, Ir::Float(..) | Ir::Integer(..) | Ir::Static(..)));
-        let gpr_base = if save_ra || save_fp { 16 } else { 0 };
-        let fpr_base = gpr_base + (saved as u32).count_ones() as i16 * 16;
-        let size = fpr_base + (saved >> 32).count_ones() as i16 * 4;
-        Self {
-            size: (size + 15) & !15,
+        let gpr_base = if function.local_bytes > 0 || save_ra || save_fp {
+            (STACK_HEADER_SIZE + function.local_bytes).next_multiple_of(STACK_ALIGNMENT)
+        } else {
+            0
+        };
+        let fpr_base = gpr_base + (saved as u32).count_ones() * Self::GPR_SIZE;
+        let size = fpr_base + (saved >> 32).count_ones() * Self::FPR_SIZE;
+        // Both stack adjustments and all frame offsets must fit signed immediates.
+        let size = i16::try_from(size.next_multiple_of(STACK_ALIGNMENT))
+            .map_err(|_| "stack frame too large")?;
+        Ok(Self {
+            size,
             save_ra,
             save_fp,
             saved,
-            gpr_base,
-            fpr_base,
-        }
+            gpr_base: gpr_base as i16,
+            fpr_base: fpr_base as i16,
+        })
     }
 
     fn slots(mask: u32, base: i16, stride: i16) -> impl DoubleEndedIterator<Item = (u8, i16)> {
@@ -444,12 +481,12 @@ impl StackFrame {
     }
 
     fn gprs(&self) -> impl DoubleEndedIterator<Item = (Gpr, i16)> {
-        Self::slots(self.saved as u32, self.gpr_base, 16)
+        Self::slots(self.saved as u32, self.gpr_base, Self::GPR_SIZE as i16)
             .map(|(i, offset)| (Gpr::from_index(i as usize).unwrap(), offset))
     }
 
     fn fprs(&self) -> impl DoubleEndedIterator<Item = (u8, i16)> {
-        Self::slots((self.saved >> 32) as u32, self.fpr_base, 4)
+        Self::slots((self.saved >> 32) as u32, self.fpr_base, Self::FPR_SIZE as i16)
     }
 }
 
@@ -475,7 +512,10 @@ impl Codegen {
     fn start_function(&self, seg: &mut SegmentBuilder) -> u32 {
         let data = &mut seg.segment.data;
         data.resize(data.len().next_multiple_of(usize::from(BASIC_ALIGNMENT)), 0);
-        seg.type_link(seg.offset(), "function", OBJECT_METHOD_COUNT);
+        let offset = seg.offset();
+        seg.type_group("function", OBJECT_METHOD_COUNT)
+            .offsets
+            .push(offset);
         seg.segment.data.extend_from_slice(&0u32.to_le_bytes());
         seg.offset()
     }
@@ -520,7 +560,7 @@ impl Codegen {
             self.emit(seg, Opcode::Sq, &[reg(r), Imm(Immediate::AddrOffsetI16(offset)), reg(Gpr::SP)])?;
         }
         for (r, offset) in frame.fprs() {
-            self.emit(seg, Opcode::Swc1, &[Operand::Register(fprr(r)), Imm(Immediate::I16(offset)), reg(Gpr::SP)])?;
+            self.emit(seg, Opcode::Swc1, &[Operand::Register(fprr(r)), Imm(Immediate::AddrOffsetI16(offset)), reg(Gpr::SP)])?;
         }
         Ok(())
     }
@@ -555,8 +595,15 @@ impl Codegen {
         let mut instructions = Vec::with_capacity(function.code.len());
         let mut in_delay_slot = false;
         for ir in &function.code {
+            let has_delay_slot = ir.has_delay_slot();
+            if in_delay_slot && (has_delay_slot || matches!(ir, Ir::Align(_))) {
+                return Err("expected an instruction in the delay slot".into());
+            }
             instructions.push(ir.reg_info(&self.ops, in_delay_slot)?);
-            in_delay_slot = matches!(ir, Ir::Branch { .. });
+            in_delay_slot = has_delay_slot;
+        }
+        if in_delay_slot {
+            return Err("missing instruction in the delay slot".into());
         }
         let blocks = find_basic_blocks(function);
         let input = RegisterAllocationInput {
@@ -565,7 +612,17 @@ impl Codegen {
             blocks: &blocks,
         };
         let allocated = allocate_registers(&input, &self.alloc)?;
-        let frame = StackFrame::new(function, allocated.saved);
+        let frame = StackFrame::new(function, allocated.saved)?;
+
+        // GOAL gp is the MIPS fp register.
+        if function.no_gp {
+            let writes_gp = allocated.instructions.iter().any(|inst| {
+                !inst.eliminated && matches!(inst.dst, Some(Register::Gpr(Gpr::FP)))
+            });
+            if frame.save_fp || writes_gp {
+                return Err("function declared no-gp would overwrite gp".into());
+            }
+        }
 
         let entry = self.start_function(seg);
         self.prologue(seg, &frame)?;
@@ -595,10 +652,16 @@ impl Codegen {
             }
             match ir {
                 Ir::Align(_) => seg.segment.data.resize(positions[i + 1] as usize * 4, 0),
-                Ir::Copy(dst, src) | Ir::CopyNoCoalesce(dst, src) => {
-                    let wide =
+                Ir::Move {
+                    dst, src, width, ..
+                } => {
+                    let is_wide =
                         |r: &IrReg| matches!(r, IrReg::VReg(id) if function.regs[id.index()].wide);
-                    self.copy(seg, inst, wide(dst) || wide(src))?;
+                    let wide = match width {
+                        MoveWidth::Infer => is_wide(dst) || is_wide(src),
+                        MoveWidth::Quad => true,
+                    };
+                    self.copy(seg, inst, wide)?;
                 }
                 Ir::Asm(op, args) => {
                     inst.asm_operands(self.ops.info(*op), args, &mut operands);
@@ -621,6 +684,10 @@ impl Codegen {
                         (GeZero(_), false) => Opcode::Bgez,
                         (LtZero(_), true) => Opcode::Bltzl,
                         (LtZero(_), false) => Opcode::Bltz,
+                        (Cop1(false), false) => Opcode::Bc1f,
+                        (Cop1(true), false) => Opcode::Bc1t,
+                        (Cop1(false), true) => Opcode::Bc1fl,
+                        (Cop1(true), true) => Opcode::Bc1tl,
                     };
                     let delta = positions[function.label_pos(*target)] - (positions[i] + 1);
                     let offset = i16::try_from(delta).map_err(|_| "branch target out of range")?;
@@ -632,6 +699,7 @@ impl Codegen {
                         Eq(..) | Ne(..) | Zero(_) | Nonzero(_) | Truthy(_) | Falsy(_) => {
                             self.emit(seg, opcode, &[inst.src(0), inst.src(1), target])?;
                         }
+                        Cop1(_) => self.emit(seg, opcode, &[target])?,
                         _ => self.emit(seg, opcode, &[inst.src(0), target])?,
                     }
                 }
@@ -734,6 +802,14 @@ impl Codegen {
         for (i, function) in functions.iter().enumerate().rev() {
             let segment = function.segment;
             entries[i] = (segment, self.function(&mut segments[segment], function)?);
+        }
+        // Type groups follow creation order even though objects are emitted in reverse.
+        for obj in objects {
+            for (_, link) in &obj.links {
+                if let DataLink::Type(name, methods) = link {
+                    segments[obj.segment].type_group(st.lookup(*name), *methods);
+                }
+            }
         }
         // Lay out all segments before resolving references between them.
         let mut addresses = vec![(0, 0); objects.len()];
