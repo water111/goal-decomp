@@ -1,5 +1,5 @@
 use super::*;
-use crate::ee::Fpr;
+use crate::ee::{Cop0Reg, Fpr};
 
 pub(super) enum Asm {
     Move,
@@ -9,7 +9,9 @@ pub(super) enum Asm {
     RegisterBinary(Opcode),
     Load(Opcode),
     Store(Opcode),
-    BranchZero,
+    NoArgs(Opcode),
+    Syscall,
+    BranchZero(fn(IrReg) -> BranchCondition),
     BranchSign(fn(IrReg) -> BranchCondition),
     MoveToCop0,
 }
@@ -87,7 +89,12 @@ impl Asm {
             sym!("s.w") => Self::Store(Opcode::Sw),
             sym!("s.l") => Self::Store(Opcode::Sd),
             sym!("s.q") => Self::Store(Opcode::Sq),
-            sym!("b.z") => Self::BranchZero,
+            sym!("sync.l") => Self::NoArgs(Opcode::Syncl),
+            sym!("sync.p") => Self::NoArgs(Opcode::Syncp),
+            sym!("eret") => Self::NoArgs(Opcode::Eret),
+            sym!("syscall") => Self::Syscall,
+            sym!("b.z") => Self::BranchZero(BranchCondition::Zero),
+            sym!("b.nz") => Self::BranchZero(BranchCondition::Nonzero),
             sym!("b.lt") => Self::BranchSign(BranchCondition::LtZero),
             sym!("b.ge") => Self::BranchSign(BranchCondition::GeZero),
             sym!("m.c0") => Self::MoveToCop0,
@@ -191,8 +198,22 @@ impl FileCompiler<'_> {
         mut args: ListIterator,
         form: Object,
     ) -> Result<Val, Error> {
+        if let Asm::NoArgs(opcode) = op {
+            args.ended_e()?;
+            self.emit(Ir::Asm(opcode, [].into()), form)?;
+            return Ok(self.none());
+        }
         let first = args.next_e(&self.goos.heap)?;
         let ir = match op {
+            Asm::NoArgs(_) => unreachable!(),
+            Asm::Syscall => {
+                args.ended_e()?;
+                let code = self.constant_u32(first)?;
+                if code >= 1 << 20 {
+                    return Err(first.err("syscall code out of range"));
+                }
+                Ir::Asm(Opcode::Syscall, [Ee(Operand::Immediate(Immediate::U20(code)))].into())
+            }
             Asm::Jump => {
                 args.ended_e()?;
                 Ir::Asm(Opcode::Jr, [self.asm_gpr_src(first)?.operand()].into())
@@ -266,25 +287,29 @@ impl FileCompiler<'_> {
             }
             Asm::MoveToCop0 => {
                 let [src] = args.collect_exact(&self.goos.heap)?;
-                let op = match first.symi_e()? {
-                    sym!("cop0") => Opcode::Mtbpc,
-                    sym!("dab") => Opcode::Mtdab,
-                    sym!("dabm") => Opcode::Mtdabm,
-                    _ => return Err(first.err("unsupported cop0 register")),
-                };
-                Ir::Asm(op, [self.asm_gpr_src(src)?.operand()].into())
+                let src = self.asm_gpr_src(src)?.operand();
+                match first.symi_e()? {
+                    sym!("cop0") => Ir::Asm(Opcode::Mtbpc, [src].into()),
+                    sym!("dab") => Ir::Asm(Opcode::Mtdab, [src].into()),
+                    sym!("dabm") => Ir::Asm(Opcode::Mtdabm, [src].into()),
+                    name => {
+                        let name = self.goos.st.lookup(name);
+                        let reg = Cop0Reg::from_name(name)
+                            .ok_or_else(|| first.err("unknown cop0 register"))?;
+                        let dst = Ee(Operand::Register(Register::Cop0(reg)));
+                        Ir::Asm(Opcode::Mtc0, [src, dst].into())
+                    }
+                }
             }
-            Asm::BranchZero | Asm::BranchSign(_) => {
+            Asm::BranchZero(condition) | Asm::BranchSign(condition) => {
                 let reg = self.asm_gpr_src(first)?;
-                let condition = if let Asm::BranchSign(condition) = op {
+                if matches!(op, Asm::BranchSign(_)) {
                     let rhs = args.next_e(&self.goos.heap)?;
                     if self.constant_i64(rhs)? != 0 {
                         return Err(rhs.err("only comparisons with zero are implemented"));
                     }
-                    condition(reg)
-                } else {
-                    BranchCondition::Zero(reg)
-                };
+                }
+                let condition = condition(reg);
                 let [name] = args.collect_exact(&self.goos.heap)?;
                 let target = self.label_reference(name, form.span_e()?)?;
                 Ir::Branch {

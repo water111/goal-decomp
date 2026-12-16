@@ -618,7 +618,7 @@
             (error "expected a value after field name")
             #f)
         (let ((field (keyword->symbol (car fields))))
-          (set! sets (append sets (list `(set! (-> ,obj ,field) ,(cadr fields))))))
+          (set! sets `(,@sets (set! (-> ,obj ,field) ,(cadr fields)))))
         (set! fields (cddr fields)))
       `(let ((,obj ,object))
          ,@sets

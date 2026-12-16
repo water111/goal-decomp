@@ -643,6 +643,13 @@ impl Cop0Reg {
         None,
     ];
 
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::INFO
+            .iter()
+            .position(|r| *r == Some(name))
+            .map(|i| Self(i as u8))
+    }
+
     pub fn from_index(idx: usize) -> Result<Cop0Reg, String> {
         if idx < Self::COUNT {
             let info = Self::INFO[idx];
@@ -2650,6 +2657,10 @@ impl OperandInfo {
             (OperandKind::Register { kind: RegKind::Fpr, .. }, Operand::Register(Register::Fpr(r))) => {
                 u32::from(r.index())
             }
+            (OperandKind::Register { kind: RegKind::Cop0, .. }, Operand::Register(Register::Cop0(r))) => {
+                u32::from(r.0)
+            }
+            (Kind(K::U20), Imm(Immediate::U20(n))) if *n < 1 << 20 => *n,
             (Kind(K::I16), Imm(Immediate::I16(n)))
             | (Kind(K::BranchTarget), Imm(Immediate::BranchTarget(n)))
             | (Kind(K::AddrOffsetI16), Imm(Immediate::AddrOffsetI16(n))) => u32::from(*n as u16),

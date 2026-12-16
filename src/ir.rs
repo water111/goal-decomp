@@ -88,6 +88,12 @@ pub struct Function {
 }
 
 impl Function {
+    pub fn remap_labels(&mut self, positions: &[usize]) {
+        for pos in self.labels.iter_mut().flatten() {
+            *pos = positions[*pos];
+        }
+    }
+
     pub fn new_label(&mut self) -> LabelId {
         let id = LabelId(self.labels.len());
         self.labels.push(None);

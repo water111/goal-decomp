@@ -6,7 +6,7 @@
   ("gstring-h" "gcommon")
   ("gkernel-h" "gcommon")
   ("gkernel" "gkernel-h" "gstring-h" "gcommon")
-  "pskernel"
+  ("pskernel" "gcommon")
   "gstring"
   "dgo-h"
   "gstate"

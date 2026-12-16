@@ -146,7 +146,7 @@ impl<'a> FileCompiler<'a> {
         self.finish_function(result, code)?;
         self.functions
             .push(std::mem::take(&mut self.current.function));
-        cg.generate(name, &self.goos.st, &self.functions, &self.objects)
+        cg.generate(name, &self.goos.st, &mut self.functions, &self.objects)
             .map_err(|e| code.err(e))
     }
 
@@ -1126,11 +1126,19 @@ impl<'a> FileCompiler<'a> {
                         self.coerce_math(rhs, mode, b)?
                     };
                     let invert = matches!(op, sym!("<=") | sym!(">="));
-                    let rhs = self.gpr_source(rhs, b)?.0.operand();
-                    let (lhs, rhs) = if op == sym!("<=") {
-                        (rhs, lhs)
+                    let (opcode, lhs, rhs) = if op == sym!("<=") {
+                        (opcode, self.gpr_source(rhs, b)?.0.operand(), lhs)
+                    } else if let Some(n) = rhs.integer().and_then(|n| i16::try_from(n).ok())
+                        && n != 0
+                    {
+                        let op = if mode == MathMode::Uint {
+                            Opcode::Sltiu
+                        } else {
+                            Opcode::Slti
+                        };
+                        (op, lhs, Ee(Operand::Immediate(Immediate::I16(n))))
                     } else {
-                        (lhs, rhs)
+                        (opcode, lhs, self.gpr_source(rhs, b)?.0.operand())
                     };
                     let dst = self.new_gpr();
                     self.emit(Ir::Asm(opcode, [VReg(dst), lhs, rhs].into()), test)?;
@@ -1541,6 +1549,8 @@ impl<'a> FileCompiler<'a> {
 
         // Materialize non-immediate literals before lowering the other operands.
         if mode == MathMode::Float
+            || matches!(op, Arithmetic::Math(MathOp::Add | MathOp::Sub))
+                && !result.integer().is_some_and(|n| i32::try_from(n).is_ok())
             || matches!(op, Arithmetic::Log(_))
                 && !result.integer().is_some_and(|n| u16::try_from(n).is_ok())
         {

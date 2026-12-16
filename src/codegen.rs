@@ -8,7 +8,7 @@ use crate::ee::{
 use crate::intern::{SymId, SymbolTable};
 use crate::ir::{
     Address, AsmOperand, BranchCondition, DataLink, Function, Ir, IrReg, MovePolicy, MoveWidth,
-    STACK_ALIGNMENT, STACK_HEADER_SIZE, StaticData,
+    STACK_ALIGNMENT, STACK_HEADER_SIZE, StaticData, VRegDef, VRegId,
 };
 use crate::objectfile::*;
 use crate::regalloc::*;
@@ -589,9 +589,7 @@ impl Codegen {
         Ok(())
     }
 
-    /// Return the byte offset of the function's first instruction in its segment.
-    fn function(&self, seg: &mut SegmentBuilder, function: &Function) -> Result<u32, String> {
-        use Operand::Immediate as Imm;
+    fn allocate(&self, function: &Function, retry: bool) -> Result<Allocation, String> {
         let mut instructions = Vec::with_capacity(function.code.len());
         let mut in_delay_slot = false;
         for ir in &function.code {
@@ -611,14 +609,143 @@ impl Codegen {
             vregs: &function.regs,
             blocks: &blocks,
         };
-        let allocated = allocate_registers(&input, &self.alloc)?;
+        allocate_registers(&input, &self.alloc, retry)
+    }
+
+    fn replace_read(&self, ir: &mut Ir, from: VRegId, to: VRegId) {
+        use BranchCondition::*;
+        let replace = |v: &mut VRegId| {
+            if v.index() == from.index() {
+                *v = to;
+            }
+        };
+        let replace_reg = |r: &mut IrReg| {
+            if let IrReg::VReg(v) = r {
+                replace(v);
+            }
+        };
+        match ir {
+            Ir::Move { src, .. } | Ir::StoreGlobal(_, src) => replace_reg(src),
+            Ir::AddressLo(_, hi) => replace(hi),
+            Ir::Branch { condition, .. } => match condition {
+                Truthy(r) | Falsy(r) | Zero(r) | Nonzero(r) | GtZero(r) | GeZero(r) | LtZero(r) => {
+                    replace_reg(r)
+                }
+                Eq(a, b) | Ne(a, b) => {
+                    replace(a);
+                    replace(b);
+                }
+                _ => unreachable!(),
+            },
+            Ir::Asm(op, args) => {
+                for (arg, spec) in args.iter_mut().zip(&self.ops.info(*op).operands) {
+                    if let AsmOperand::VReg(v) = arg
+                        && matches!(
+                            spec.kind,
+                            OperandKind::Register {
+                                access: RegAccess::Read,
+                                ..
+                            }
+                        )
+                    {
+                        replace(v);
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn spill(&self, function: &mut Function, spills: Vec<Spill>) -> Result<(), String> {
+        use crate::ir::{RegKind, gpr};
+        use AsmOperand::{Ee, VReg};
+        if function.asm {
+            return Err("cannot spill registers in an asm-func".into());
+        }
+        let base = function.local_bytes.next_multiple_of(STACK_ALIGNMENT);
+        let mut positions = Vec::new();
+        let mut spills = spills.into_iter().peekable();
+        let mut in_slot = false;
+        for (i, mut ir) in std::mem::take(&mut function.code).into_iter().enumerate() {
+            positions.push(function.code.len());
+            let mut store = None;
+            while spills.peek().is_some_and(|s| s.instruction == i) {
+                let s = spills.next().unwrap();
+                let info = &function.regs[s.reg.index()];
+                if in_slot
+                    || info.single_web
+                    || matches!(ir, Ir::Asm(Opcode::Movn | Opcode::Movz, _))
+                {
+                    return Err(
+                        "unsupported spill in delay slot, conditional move or fixed web".into()
+                    );
+                }
+                let offset = base + 16 * s.slot;
+                let addr = i16::try_from(STACK_HEADER_SIZE + offset)
+                    .map_err(|_| "spill offset out of range")?;
+                function.local_bytes = function.local_bytes.max(offset + 16);
+                let op = match (info.kind, s.store) {
+                    (RegKind::Gpr, false) => Opcode::Lq,
+                    (RegKind::Gpr, true) => Opcode::Sq,
+                    (RegKind::Fpr, false) => Opcode::Lwc1,
+                    (RegKind::Fpr, true) => Opcode::Swc1,
+                };
+                let offset = Ee(Operand::Immediate(Immediate::AddrOffsetI16(addr)));
+                let reg = if s.store {
+                    s.reg
+                } else {
+                    let id = VRegId(function.regs.len() as u32);
+                    function.regs.push(VRegDef {
+                        kind: info.kind,
+                        wide: info.wide,
+                        single_web: false,
+                        debug_name: String::new(),
+                    });
+                    self.replace_read(&mut ir, s.reg, id);
+                    id
+                };
+                let access = Ir::Asm(op, [VReg(reg), offset, gpr(Gpr::SP)].into());
+                if s.store {
+                    store = Some(access)
+                } else {
+                    function.code.push(access);
+                }
+            }
+            in_slot = ir.has_delay_slot();
+            function.code.push(ir);
+            if let Some(store) = store {
+                function.code.push(store);
+            }
+        }
+        positions.push(function.code.len());
+        function.remap_labels(&positions);
+        Ok(())
+    }
+
+    /// Return the byte offset of the function's first instruction in its segment.
+    fn function(&self, seg: &mut SegmentBuilder, function: &mut Function) -> Result<u32, String> {
+        use Operand::Immediate as Imm;
+        let mut attempts = 0;
+        let allocated = loop {
+            match self.allocate(function, attempts > 0)? {
+                Allocation::Done(alloc) => break alloc,
+                Allocation::Spill(spills) => {
+                    if attempts >= 3 {
+                        return Err("failed to allocate after spilling".into());
+                    }
+                    self.spill(function, spills)?;
+                    attempts += 1;
+                }
+            }
+        };
         let frame = StackFrame::new(function, allocated.saved)?;
 
         // GOAL gp is the MIPS fp register.
         if function.no_gp {
-            let writes_gp = allocated.instructions.iter().any(|inst| {
-                !inst.eliminated && matches!(inst.dst, Some(Register::Gpr(Gpr::FP)))
-            });
+            let writes_gp = allocated
+                .instructions
+                .iter()
+                .any(|inst| !inst.eliminated && matches!(inst.dst, Some(Register::Gpr(Gpr::FP))));
             if frame.save_fp || writes_gp {
                 return Err("function declared no-gp would overwrite gp".into());
             }
@@ -786,7 +913,7 @@ impl Codegen {
         &self,
         name: &str,
         st: &SymbolTable,
-        functions: &[Function],
+        functions: &mut [Function],
         objects: &[StaticData],
     ) -> Result<Vec<u8>, String> {
         if name.len() >= 64 {
@@ -799,7 +926,7 @@ impl Codegen {
             .iter_mut()
             .map(|s| SegmentBuilder::new(s, st))
             .collect();
-        for (i, function) in functions.iter().enumerate().rev() {
+        for (i, function) in functions.iter_mut().enumerate().rev() {
             let segment = function.segment;
             entries[i] = (segment, self.function(&mut segments[segment], function)?);
         }

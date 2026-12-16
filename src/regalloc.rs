@@ -830,22 +830,24 @@ fn coalesce(
     input: &RegisterAllocationInput,
     nodes: &NodeInfo,
     graph: &mut InterferenceGraph,
+    retry: bool,
 ) -> Vec<Node> {
-    let mut merges: Vec<Node> = Vec::new();
-    for i in 0..(64 + nodes.web_kinds.len()) {
-        merges.push(Node(i as u32));
-    }
+    let mut merges: Vec<_> = (0..graph.len()).map(Node::new).collect();
+    // After spilling, give moves simplified by the first pass another chance.
+    for pass in 0..=usize::from(retry) {
+        let previous = (pass != 0).then(|| merges.clone());
+        let resolve = |n: Node| previous.as_ref().map_or(n, |m| m[n.index()]);
+        for (instr, node_instr) in input.instructions.iter().zip(nodes.instructions.iter()) {
+            if !matches!(instr.kind, RaInstructionKind::Move(MovePolicy::Coalesce)) {
+                continue;
+            }
 
-    for (instr, node_instr) in input.instructions.iter().zip(nodes.instructions.iter()) {
-        if !matches!(instr.kind, RaInstructionKind::Move(MovePolicy::Coalesce)) {
-            continue;
+            let s = resolve(node_instr.src[0].unwrap());
+            let d = resolve(node_instr.dst.unwrap());
+
+            let (src, dst) = if s.is_web() { (s, d) } else { (d, s) };
+            try_merge(src, dst, graph, &mut merges, &nodes.web_kinds);
         }
-
-        let s = node_instr.src[0].unwrap();
-        let d = node_instr.dst.unwrap();
-
-        let (src, dst) = if s.is_web() { (s, d) } else { (d, s) };
-        try_merge(src, dst, graph, &mut merges, &nodes.web_kinds);
     }
     merges
 }
@@ -861,12 +863,25 @@ fn degree(
     physical + words[1..].iter().map(|x| x.count_ones()).sum::<u32>()
 }
 
+pub enum Allocation {
+    Done(RegisterAllocation),
+    Spill(Vec<Spill>),
+}
+
+pub struct Spill {
+    pub instruction: usize,
+    pub reg: VRegId,
+    pub slot: u32,
+    pub store: bool,
+}
+
 fn color(
     graph: &mut InterferenceGraph,
     merges: &mut Vec<Node>,
     nodes: &NodeInfo,
     alloc: &RegisterAllocator,
-) -> Result<(), String> {
+) -> bool {
+    let mut success = true;
     let mut web_order = Vec::new();
 
     // coloring order
@@ -884,7 +899,8 @@ fn color(
         let blocked = graph.rows[node.web().unwrap()].data[0] & pool;
         let free = pool & !blocked;
         if free == 0 {
-            return Err("failed".to_owned());
+            success = false;
+            continue;
         }
         let reg = alloc
             .order(k)
@@ -895,7 +911,7 @@ fn color(
         assert!(assigned);
     }
 
-    Ok(())
+    success
 }
 
 fn web_to_reg(mut web: Node, merges: &mut [Node]) -> HWRegId {
@@ -930,15 +946,63 @@ fn ir_to_final(ir: &IrReg, node: Option<Node>, merges: &mut [Node]) -> Option<ee
 pub fn allocate_registers(
     input: &RegisterAllocationInput,
     alloc: &RegisterAllocator,
-) -> Result<RegisterAllocation, String> {
+    retry: bool,
+) -> Result<Allocation, String> {
     if input.instructions.is_empty() && input.blocks.is_empty() {
-        return Ok(RegisterAllocation::default());
+        return Ok(Allocation::Done(RegisterAllocation::default()));
     }
     let block_flow = block_liveness(input, alloc)?;
     let nodes = build_nodes(input, &block_flow, alloc);
     let mut graph = build_graph(alloc, &nodes, input, &block_flow);
-    let mut merges = coalesce(input, &nodes, &mut graph);
-    color(&mut graph, &mut merges, &nodes, alloc)?;
+    let mut merges = coalesce(input, &nodes, &mut graph, retry);
+    if !color(&mut graph, &mut merges, &nodes, alloc) {
+        // Each uncolored web gets a stack slot, in order of first use.
+        let mut slots = vec![None; merges.len()];
+        let mut count = 0;
+        let mut spills = Vec::new();
+        let slot = |mut n: Node| {
+            while merges[n.index()] != n {
+                n = merges[n.index()];
+            }
+            n.web()
+        };
+        for (i, (op, info)) in input
+            .instructions
+            .iter()
+            .zip(&nodes.instructions)
+            .enumerate()
+        {
+            let dst = info.dst.and_then(slot);
+            let src = info.src[0].and_then(slot);
+            if matches!(op.kind, RaInstructionKind::Move(MovePolicy::Coalesce)) && dst == src {
+                continue;
+            }
+            let mut add = |reg: &IrReg, web: Option<usize>, store| {
+                if let (IrReg::VReg(reg), Some(w)) = (reg, web) {
+                    let slot = *slots[w].get_or_insert_with(|| {
+                        count += 1;
+                        count - 1
+                    });
+                    spills.push(Spill {
+                        instruction: i,
+                        reg: *reg,
+                        slot,
+                        store,
+                    });
+                }
+            };
+            for (index, (reg, node)) in op.src.iter().zip(info.src).enumerate() {
+                if info.src[..index].contains(&node) {
+                    continue;
+                }
+                add(reg, node.and_then(slot), false);
+            }
+            if let Some(reg) = &op.dst {
+                add(reg, dst, true);
+            }
+        }
+        return Ok(Allocation::Spill(spills));
+    }
 
     let mut used = 0;
     let mut output = Vec::with_capacity(input.instructions.len());
@@ -966,8 +1030,8 @@ pub fn allocate_registers(
             eliminated,
         });
     }
-    Ok(RegisterAllocation {
+    Ok(Allocation::Done(RegisterAllocation {
         instructions: output,
         saved: used & alloc.saved,
-    })
+    }))
 }

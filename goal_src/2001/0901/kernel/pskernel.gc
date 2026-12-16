@@ -1,0 +1,280 @@
+;; Interface to the PlayStation 2's Kernel for debugging
+;; This file interfaces with the kernel
+
+(deftype lowmemmap (structure)
+  ((irq-info-stack  uint32)
+   (irq2-info-stack uint32)
+   (kernel-copy-fn  uint32)
+   (kernel-write-fn uint32)
+   (r1-save         uint128)
+   (last-time       uint32)
+   (high-time       uint32)
+   (dma-status      uint32)
+   (dma-qnext       uint32)
+   (dma-qwc         uint32)
+   (dma-tnext       uint32)
+   (dma-stack0      uint32)
+   (dma-stack1      uint32)
+   (kernel-read-fn  uint32)))
+
+(defconstant *lowmem* (the lowmemmap #x80000))
+
+(defun kernel-copy-function (unused (src pointer) (dst pointer) (count int))
+  "Copy count words from src to dst. count must be positive."
+  (declare (asm-func))
+  (label copy-word)
+  (l.w a0 src)
+  (s.w a0 dst)
+  (add src src 4)
+  (add dst dst 4)
+  (sub count count 1)
+  (b.nz count copy-word)
+  (nop)
+  (j ra)
+  (nop))
+
+(set! (-> *lowmem* kernel-copy-fn) (the uint kernel-copy-function))
+
+(defun kernel-copy-to-kernel-ram (unused (src pointer) (dst pointer) (count int))
+  "Copy count words to kernel memory."
+  (m a0 #xe0010000)
+  (m a0 (logior a0 #xfd5a))
+  (m v1 102)
+  (syscall 0)
+  v0)
+
+(defun kernel-write-function (unused (dst pointer) (value uint))
+  (declare (asm-func))
+  (j ra)
+  (s.w value dst))
+
+(set! (-> *lowmem* kernel-write-fn) (the uint kernel-write-function))
+
+(defun kernel-write (unused (dst integer) (value integer))
+  "Write one word to kernel memory."
+  (m a0 #xe0010000)
+  (m a0 (logior a0 #xfd5b))
+  (m v1 102)
+  (syscall 0)
+  v0)
+
+(defun kernel-read-function (unused (src pointer))
+  (declare (asm-func))
+  (j ra)
+  (l.w v0 src))
+
+(set! (-> *lowmem* kernel-read-fn) (the uint kernel-read-function))
+
+(defun kernel-read (unused (src integer))
+  "Read one word from kernel memory."
+  (m a0 #xe0010000)
+  (m a0 (logior a0 #xfd68))
+  (m v1 102)
+  (syscall 0)
+  v0)
+
+(defmacro check-kernel-address (valid? address expected)
+  `(unless (= (logand ,address #xffffffff) ,expected)
+     (set! ,valid? #f)))
+
+(defmacro kernel-version-error (&rest messages)
+  `(begin
+     (format 0 "======================================================================~%")
+     (format 0 "I CANNOT CONTINUE TO LOAD GOAL, BECAUSE THE KERNEL VERSION HAS CHANGED~%")
+     ,@messages
+     (format 0 "======================================================================~%")
+     (format 0 "~%Alternatively, try removing pskernel.gc and debug-handlers.gc from project.cl, do an (lg) and then (:r) again~%")
+     (s.l r0 r0 2)
+     (none)))
+
+(defun kernel-check-hardwired-addresses ()
+  "Check the addresses used by the debug handlers before installing them."
+  (let ((irq-table 0)
+        (exception-table 0)
+        (syscall-table 0))
+    (set! irq-table (kernel-read 0 #x80000248))
+    (set! irq-table (+ #x80010000 (logand irq-table #xffff)))
+    (set! exception-table (kernel-read 0 #x800001a0))
+    (set! exception-table (+ #x80010000 (logand exception-table #xffff)))
+    (set! syscall-table (kernel-read 0 #x800002f8))
+    (set! syscall-table (+ #x80010000 (logand syscall-table #xffff)))
+
+    (let ((handler-2 0)
+          (handler-3 0)
+          (handler-7 0))
+      (set! handler-2 (kernel-read 0 (+ irq-table 8)))
+      (set! handler-3 (kernel-read 0 (+ irq-table 12)))
+      (set! handler-7 (kernel-read 0 (+ irq-table 28)))
+
+      (let ((exception-handler 0)
+            (syscall-102-handler 0)
+            (syscall-102-data 0)
+            (valid? #t))
+        (set! exception-handler (kernel-read 0 exception-table))
+        (set! syscall-102-handler (kernel-read 0 (+ syscall-table (* 102 4))))
+        (let ((hi 0) (lo 0))
+          (set! hi (kernel-read 0 syscall-102-handler))
+          (set! lo (kernel-read 0 (+ syscall-102-handler 16)))
+          (let ((upper (logand hi #xffff))
+                (lower (logand lo #xffff)))
+            (set! syscall-102-data (+ (ash upper 16) lower))))
+
+        ;; These two vectors jump directly to the handler.
+        (let ((level2-vector-1 0)
+              (level2-vector-2 0))
+          (let ((jump1 (kernel-read 0 #x80000088))
+                (jump2 (kernel-read 0 #x80000108)))
+            (let ((offset1 (logand jump1 #xffff))
+                  (offset2 (logand jump2 #xffff)))
+              (set! level2-vector-1 (+ #x80000000 (ash offset1 2)))
+              (set! level2-vector-2 (+ #x80000000 (ash offset2 2)))
+              (none)))
+
+          (format 0 "Read data from kernel~%")
+          (format 0 "IRQ table at       ~8X~%" irq-table)
+          (format 0 "  Handler 2        ~8X~%" handler-2)
+          (format 0 "  Handler 3        ~8X~%" handler-3)
+          (format 0 "  Handler 7        ~8X~%" handler-7)
+          (format 0 "Exception table at ~8X~%" exception-table)
+          (format 0 "  Handler          ~8X~%" exception-handler)
+          (format 0 "L2 exception #1    ~8X~%" level2-vector-1)
+          (format 0 "L2 exception #2    ~8X~%" level2-vector-2)
+          (format 0 "SYSCALL table at   ~8X~%" syscall-table)
+          (format 0 "  SYSCALL 102      ~8X~%" syscall-102-handler)
+          (format 0 "  SYSCALL 102 data ~8X~%" syscall-102-data)
+
+          (check-kernel-address valid? irq-table #x80014180)
+          (check-kernel-address valid? handler-2 #x80000380)
+          (check-kernel-address valid? handler-3 #x800004c0)
+          (check-kernel-address valid? handler-7 #x80000600)
+          (check-kernel-address valid? exception-table #x80014140)
+          (check-kernel-address valid? exception-handler #x80012ec8)
+          (check-kernel-address valid? level2-vector-1 #x80012f64)
+          (check-kernel-address valid? level2-vector-2 #x80012f64)
+          (check-kernel-address valid? syscall-table #x80013d40)
+          (check-kernel-address valid? syscall-102-handler #x80000a80)
+          (check-kernel-address valid? syscall-102-data #x80000aa0)
+          (unless valid?
+            (kernel-version-error))
+
+          ;; Also check that the area used by the debug code is still free.
+          (dotimes (i 128)
+            (let ((word (kernel-read 0 (+ #x80030000 (ash i 2)))))
+              (unless (zero? (logand word #xffffffff))
+                (set! valid? #f))))
+          (unless valid?
+            (kernel-version-error
+              (format 0 "                (Previously unused area now has data)                 ~%")))
+          (format 0 "Unused area OK~%")))))
+  (none))
+
+;;;;; Exception handlers
+
+(defmacro do-debug-exceptions (func &rest args)
+  "Call func for each exception handled by the debugger."
+  `(begin
+     ,@(map (lambda (code) `(,func ,code ,@args))
+            '(1 2 3 4 5 6 7 10 11 12 13))))
+
+(defun-extern install-debug-handler ((exception int) handler) none)
+
+(defun install-default-debug-handler (handler)
+  "Use handler for all exceptions handled by the debugger."
+  (do-debug-exceptions install-debug-handler handler)
+  #f)
+
+(defun return-from-exception ((regs (pointer uint128)))
+  "Restore the general purpose registers and return to the interrupted code."
+  (declare (asm-func))
+
+  ;; a0 points to the saved registers, so restore it last.
+  ;; Skip the two kernel temporaries (r26 and r27).
+  (l.q r0 a0 0)
+  (l.q at a0 16)
+  (l.q v0 a0 32)
+  (l.q v1 a0 48)
+  (l.q a1 a0 80)
+  (l.q a2 a0 96)
+  (l.q a3 a0 112)
+  (l.q a4 a0 128)
+  (l.q a5 a0 144)
+  (l.q a6 a0 160)
+  (l.q a7 a0 176)
+  (l.q t0 a0 192)
+  (l.q t1 a0 208)
+  (l.q t2 a0 224)
+  (l.q t3 a0 240)
+  (l.q s0 a0 256)
+  (l.q s1 a0 272)
+  (l.q s2 a0 288)
+  (l.q s3 a0 304)
+  (l.q s4 a0 320)
+  (l.q s5 a0 336)
+  (l.q pp a0 352)
+  (l.q st a0 368)
+  (l.q t4 a0 384)
+  (l.q fp a0 400)
+  (l.q cgp a0 448)
+  (l.q sp a0 464)
+  (l.q gp a0 480)
+  (l.q ra a0 496)
+  (l.q a0 a0 64)
+  (sync.l)
+  (sync.p)
+  (eret)
+  (nop)
+  (nop)
+  (nop))
+
+(defun kernel-set-exception-vector ((exception int) handler)
+  "Install a TLB handler for exceptions 0 through 3, or a common handler otherwise."
+  (if (< (the uint exception) 4)
+      (begin
+        (m v1 13)
+        (syscall 0)
+        (none))
+      (begin
+        (m v1 14)
+        (syscall 0)
+        (none))))
+
+(defun kernel-set-interrupt-vector ((interrupt int) handler)
+  "Set the handler for an interrupt."
+  (m v1 15)
+  (syscall 0)
+  (none))
+
+(defun kernel-set-level2-vector ((vector int) (handler uint))
+  "Set the jump at the level 2 exception vector to point to handler."
+  (unless (= (logand handler #xf0000000) #x80000000)
+    (format 0 "CANNOT SET LEVEL2 HANDLER IF IT IS NOT IN KSEG0 MEMORY (#x8xxxxxxx)~%")
+    (return #f))
+  (when (= vector 1)
+    (kernel-write 0 #x80000088 (logior #x8000000 (ash (logand handler #xfffffff) -2))))
+  (when (= vector 2)
+    (kernel-write 0 #x80000108 (logior #x8000000 (ash (logand handler #xfffffff) -2))))
+  #t)
+
+(defconstant *default-exception-handler* #x80012ec8)
+
+(defun deinstall-debug-handler ((exception int))
+  "Restore the kernel's original handler for one exception."
+  (kernel-set-exception-vector exception *default-exception-handler*)
+  #f)
+
+(defun deinstall-debug-handlers ()
+  "Restore the kernel's original handlers."
+  (do-debug-exceptions kernel-set-exception-vector *default-exception-handler*)
+  #f)
+
+(defun resend-exception ((status uint) (cause uint) (epc uint)
+                         (bad-vaddr uint) (bad-paddr uint) (regs (pointer uint128)))
+  "Remove the debugger and let the kernel handle the exception."
+  (deinstall-debug-handlers)
+  (m.c0 Status status)
+  (m.c0 Cause cause)
+  (m.c0 EPC epc)
+  (m.c0 BadVAddr bad-vaddr)
+  (m.c0 BadPAddr bad-paddr)
+  (return-from-exception regs)
+  #f)
