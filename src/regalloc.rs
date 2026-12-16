@@ -131,7 +131,7 @@ fn hw(reg: &ee::Register) -> Option<HWRegId> {
 impl RegisterAllocator {
     /// Create an allocator for the given register selection.
     pub fn new(bank: &RegBank) -> Self {
-        fn to_hw(a: &Vec<ee::Register>) -> Vec<HWRegId> {
+        fn to_hw(a: &[ee::Register]) -> Vec<HWRegId> {
             a.iter().map(|x| hw(x).unwrap()).collect()
         }
 
@@ -191,46 +191,35 @@ impl HWRegId {
     }
 }
 
-/// Get the mask of call clobbers.
-fn default_call_clobbers() -> u64 {
+// GOAL uses the argument registers as temporaries between calls.
+fn gpr_temps() -> impl Iterator<Item = ee::Gpr> {
     use ee::Gpr as G;
-
-    // TODO: missing at??
-    #[rustfmt::skip]
-    const GPR_CLOBBER: [G; 9] = [
-        G::V0, G::V1,
-        G::T4, G::T5, G::T6, G::T7, G::T8, G::T9, G::RA,
-    ];
-
-    let gpr_clobber = GPR_CLOBBER
+    [G::V1]
         .into_iter()
         .chain(ir::ARG_REGS)
+        .chain([G::T4, G::T5, G::T6, G::T7, G::T8, G::T9, G::V0])
+}
+
+fn default_call_clobbers() -> u64 {
+    let gprs = gpr_temps()
+        .chain([ee::Gpr::RA])
         .fold(0u64, |mask, reg| mask | hwgpr(reg).mask());
-    let fpr_clobber = ![20, 22, 24, 26, 28, 30]
+    let saved = ir::SAVED_FPRS
         .into_iter()
         .fold(0u32, |mask, i| mask | (1u32 << i));
-
-    gpr_clobber | ((fpr_clobber as u64) << 32)
+    gprs | (u64::from(!saved) << 32)
 }
 
 /// Get the default allocation preferences.
 pub fn default_regmap() -> RegBank {
     use ee::Gpr as G;
-
-    #[rustfmt::skip]
-    const GPR_TEMP: [G; 16] = [
-        G::V1,
-        G::A0, G::A1, G::A2, G::A3, G::T0, G::T1, G::T2, G::T3,
-        G::T4, G::T5, G::T6, G::T7, G::T8, G::T9, G::V0,
-    ];
-
     const GPR_SAVED: [G; 7] = [G::GP, G::S5, G::S4, G::S3, G::S2, G::S1, G::S0];
 
     RegBank {
-        gpr_temp: GPR_TEMP.map(gprr).to_vec(),
+        gpr_temp: gpr_temps().map(gprr).collect(),
         gpr_saved: GPR_SAVED.map(gprr).to_vec(),
         fpr_temp: (0..20).map(|x| fprr(x as u8)).collect(),
-        fpr_saved: (20..=30).rev().step_by(2).map(|x| fprr(x as u8)).collect(),
+        fpr_saved: ir::SAVED_FPRS.into_iter().rev().map(fprr).collect(),
     }
 }
 
@@ -273,7 +262,7 @@ impl From<VRegId> for RegIndex {
 
 impl Idx for RegIndex {
     fn index(self) -> usize {
-        self.0 as usize
+        self.0
     }
 
     fn new(index: usize) -> Self {
@@ -348,13 +337,9 @@ fn block_liveness(
                 }
             }
 
-            match instr.kind {
-                RaInstructionKind::Call { args } => {
-                    // use args, define clobbers
-                    flow.uses.data[0] |= alloc.call_inputs[args as usize] & !flow.defs.data[0];
-                    flow.defs.data[0] |= alloc.call_clobbers;
-                }
-                _ => (),
+            if let RaInstructionKind::Call { args } = instr.kind {
+                flow.uses.data[0] |= alloc.call_inputs[args as usize] & !flow.defs.data[0];
+                flow.defs.data[0] |= alloc.call_clobbers;
             }
 
             // define the destination, after checking reads.
@@ -393,9 +378,9 @@ fn block_liveness(
     }
 
     // later code doesn't handle undefined vregs correctly.
-    for (i, vreg) in input.vregs.iter().enumerate() {
+    for i in 0..input.vregs.len() {
         if result[0].input.get(RegIndex::from(VRegId(i as u32))) {
-            return Err(format!("Use of unitialized variable {} - {}", i, vreg.debug_name));
+            return Err(format!("use of uninitialized virtual register {i}"));
         }
     }
 
@@ -416,12 +401,19 @@ fn block_liveness(
 struct Node(u32);
 
 impl Node {
+    fn representative(mut self, merges: &[Node]) -> Node {
+        while merges[self.index()] != self {
+            self = merges[self.index()];
+        }
+        self
+    }
+
     fn index(&self) -> usize {
         self.0 as usize
     }
 
     fn is_web(&self) -> bool {
-        return self.0 as usize >= HW_REG_COUNT;
+        self.index() >= HW_REG_COUNT
     }
 
     fn from_web(id: usize) -> Self {
@@ -700,12 +692,12 @@ impl InterferenceGraph {
             self.rows[w].data[0] |= live.data[0] & !fixed_source;
         }
         for other in live.iter_ones() {
-            if let Some(w) = other.web() {
-                if other != dst {
-                    self.rows[w].set(dst);
-                    if let Some(d) = dst.web() {
-                        self.rows[d].set(other);
-                    }
+            if let Some(w) = other.web()
+                && other != dst
+            {
+                self.rows[w].set(dst);
+                if let Some(d) = dst.web() {
+                    self.rows[d].set(other);
                 }
             }
         }
@@ -755,17 +747,11 @@ fn build_graph(
                 live.clear(dst);
             }
 
-            for src in instr.src {
-                if let Some(src) = src {
-                    live.set(src);
-                }
+            for src in instr.src.into_iter().flatten() {
+                live.set(src);
             }
-
-            match input.instructions[instr_idx].kind {
-                RaInstructionKind::Call { args } => {
-                    live.data[0] |= alloc.call_inputs[args as usize];
-                }
-                _ => (),
+            if let RaInstructionKind::Call { args } = input.instructions[instr_idx].kind {
+                live.data[0] |= alloc.call_inputs[args as usize];
             }
         }
     }
@@ -773,11 +759,11 @@ fn build_graph(
     graph
 }
 
-fn active_web(node: Node, merges: &Vec<Node>) -> bool {
+fn active_web(node: Node, merges: &[Node]) -> bool {
     node.is_web() && merges[node.index()] == node
 }
 
-fn kind(node: Node, web_kinds: &Vec<ir::RegKind>) -> ir::RegKind {
+fn kind(node: Node, web_kinds: &[ir::RegKind]) -> ir::RegKind {
     if let Some(web) = node.web() {
         web_kinds[web]
     } else {
@@ -794,8 +780,8 @@ fn try_merge(
     src: Node,
     dst: Node,
     graph: &mut InterferenceGraph,
-    merges: &mut Vec<Node>,
-    web_kinds: &Vec<ir::RegKind>,
+    merges: &mut [Node],
+    web_kinds: &[ir::RegKind],
 ) -> bool {
     if !active_web(src, merges)
         || dst == Node::from_reg(hwgpr(ee::Gpr::R0))
@@ -834,8 +820,9 @@ fn coalesce(
 ) -> Vec<Node> {
     let mut merges: Vec<_> = (0..graph.len()).map(Node::new).collect();
     // After spilling, give moves simplified by the first pass another chance.
-    for pass in 0..=usize::from(retry) {
-        let previous = (pass != 0).then(|| merges.clone());
+    let passes = if retry { 2 } else { 1 };
+    for pass in 0..passes {
+        let previous = (pass > 0).then(|| merges.clone());
         let resolve = |n: Node| previous.as_ref().map_or(n, |m| m[n.index()]);
         for (instr, node_instr) in input.instructions.iter().zip(nodes.instructions.iter()) {
             if !matches!(instr.kind, RaInstructionKind::Move(MovePolicy::Coalesce)) {
@@ -868,16 +855,55 @@ pub enum Allocation {
     Spill(Vec<Spill>),
 }
 
+/// Stack accesses for one instruction, in operand order.
+#[derive(Default)]
 pub struct Spill {
-    pub instruction: usize,
-    pub reg: VRegId,
-    pub slot: u32,
-    pub store: bool,
+    pub loads: Vec<(VRegId, u32)>,
+    pub store: Option<(VRegId, u32)>,
+    pub eliminate: bool,
+}
+
+fn plan_spills(input: &RegisterAllocationInput, nodes: &NodeInfo, merges: &[Node]) -> Vec<Spill> {
+    // Assign slots to uncolored webs in order of first use.
+    let mut slots = vec![None; nodes.web_kinds.len()];
+    let mut next_slot = 0;
+    let mut access = |reg: &IrReg, node: Option<Node>| {
+        let IrReg::VReg(id) = reg else { return None };
+        let web = node?.representative(merges).web()?;
+        let slot = slots[web].get_or_insert_with(|| {
+            let slot = next_slot;
+            next_slot += 1;
+            slot
+        });
+        Some((*id, *slot))
+    };
+
+    let mut plan = Vec::with_capacity(input.instructions.len());
+    for (op, info) in input.instructions.iter().zip(&nodes.instructions) {
+        let mut spill = Spill::default();
+        for (src, node) in op.src.iter().zip(info.src) {
+            if let Some(load) = access(src, node)
+                && !spill.loads.contains(&load)
+            {
+                spill.loads.push(load);
+            }
+        }
+        spill.store = op.dst.as_ref().and_then(|dst| access(dst, info.dst));
+        // A coalesced copy within a spilled web already shares its stack slot.
+        if matches!(op.kind, RaInstructionKind::Move(MovePolicy::Coalesce))
+            && let Some((_, dst)) = spill.store
+            && spill.loads.first().is_some_and(|&(_, src)| src == dst)
+        {
+            spill.eliminate = true;
+        }
+        plan.push(spill);
+    }
+    plan
 }
 
 fn color(
     graph: &mut InterferenceGraph,
-    merges: &mut Vec<Node>,
+    merges: &mut [Node],
     nodes: &NodeInfo,
     alloc: &RegisterAllocator,
 ) -> bool {
@@ -887,7 +913,7 @@ fn color(
     // coloring order
     for w in HW_REG_COUNT..graph.len() {
         let node = Node(w as u32);
-        if active_web(node, &merges) {
+        if active_web(node, merges) {
             web_order.push((std::cmp::Reverse(degree(node, graph, nodes, alloc)), node));
         }
     }
@@ -915,16 +941,8 @@ fn color(
 }
 
 fn web_to_reg(mut web: Node, merges: &mut [Node]) -> HWRegId {
-    let mut p = web;
-    let reg = loop {
-        match p.hw() {
-            Some(reg) => break reg,
-            None => (),
-        }
-        let next = merges[p.index()];
-        assert!(next != p);
-        p = next;
-    };
+    let p = web.representative(merges);
+    let reg = p.hw().expect("uncolored web");
 
     while web.is_web() {
         let old = merges[web.index()];
@@ -956,52 +974,7 @@ pub fn allocate_registers(
     let mut graph = build_graph(alloc, &nodes, input, &block_flow);
     let mut merges = coalesce(input, &nodes, &mut graph, retry);
     if !color(&mut graph, &mut merges, &nodes, alloc) {
-        // Each uncolored web gets a stack slot, in order of first use.
-        let mut slots = vec![None; merges.len()];
-        let mut count = 0;
-        let mut spills = Vec::new();
-        let slot = |mut n: Node| {
-            while merges[n.index()] != n {
-                n = merges[n.index()];
-            }
-            n.web()
-        };
-        for (i, (op, info)) in input
-            .instructions
-            .iter()
-            .zip(&nodes.instructions)
-            .enumerate()
-        {
-            let dst = info.dst.and_then(slot);
-            let src = info.src[0].and_then(slot);
-            if matches!(op.kind, RaInstructionKind::Move(MovePolicy::Coalesce)) && dst == src {
-                continue;
-            }
-            let mut add = |reg: &IrReg, web: Option<usize>, store| {
-                if let (IrReg::VReg(reg), Some(w)) = (reg, web) {
-                    let slot = *slots[w].get_or_insert_with(|| {
-                        count += 1;
-                        count - 1
-                    });
-                    spills.push(Spill {
-                        instruction: i,
-                        reg: *reg,
-                        slot,
-                        store,
-                    });
-                }
-            };
-            for (index, (reg, node)) in op.src.iter().zip(info.src).enumerate() {
-                if info.src[..index].contains(&node) {
-                    continue;
-                }
-                add(reg, node.and_then(slot), false);
-            }
-            if let Some(reg) = &op.dst {
-                add(reg, dst, true);
-            }
-        }
-        return Ok(Allocation::Spill(spills));
+        return Ok(Allocation::Spill(plan_spills(input, &nodes, &merges)));
     }
 
     let mut used = 0;

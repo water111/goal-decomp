@@ -55,15 +55,11 @@ pub(super) fn gpr_by_name(name: &str) -> Option<Gpr> {
 }
 
 pub(super) fn fpr_by_name(name: &str) -> Option<Fpr> {
-    Fpr::from_name(match name {
-        "fs0" => "f20",
-        "fs1" => "f22",
-        "fs2" => "f24",
-        "fs3" => "f26",
-        "fs4" => "f28",
-        "fs5" => "f30",
-        _ => name,
-    })
+    const ALIASES: [&str; 6] = ["fs0", "fs1", "fs2", "fs3", "fs4", "fs5"];
+    if let Some(i) = ALIASES.iter().position(|alias| *alias == name) {
+        return Fpr::from_index(crate::ir::SAVED_FPRS[i] as usize).ok();
+    }
+    Fpr::from_name(name)
 }
 
 impl Asm {

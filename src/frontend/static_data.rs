@@ -682,8 +682,10 @@ impl FileCompiler<'_> {
     ) -> Result<VRegId, Error> {
         let lo = self.bit_half(bits as u64, regs[0], form)?;
         let hi = self.bit_half((bits >> 64) as u64, regs[1], form)?;
-        let dst = self.new_gpr();
-        self.current.function.regs[dst.index()].wide = true;
+        let dst = self.current.function.new_reg(VRegDef {
+            wide: true,
+            ..VRegDef::new(RegKind::Gpr)
+        });
         self.emit(Ir::Asm(Opcode::Pcpyld, [VReg(dst), VReg(hi), VReg(lo)].into()), form)?;
         Ok(dst)
     }

@@ -8,7 +8,7 @@ use crate::ee::{
 use crate::intern::{SymId, SymbolTable};
 use crate::ir::{
     Address, AsmOperand, BranchCondition, DataLink, Function, Ir, IrReg, MovePolicy, MoveWidth,
-    STACK_ALIGNMENT, STACK_HEADER_SIZE, StaticData, VRegDef, VRegId,
+    RegKind, STACK_ALIGNMENT, STACK_HEADER_SIZE, StaticData, VRegId, gpr,
 };
 use crate::objectfile::*;
 use crate::regalloc::*;
@@ -16,6 +16,60 @@ use crate::type_system::{BASIC_ALIGNMENT, OBJECT_METHOD_COUNT, PAIR_TAG_OFFSET};
 use std::collections::BTreeMap;
 
 impl Ir {
+    fn replace_read(&mut self, ops: &OpcodeTable, from: VRegId, to: VRegId) -> Result<(), String> {
+        use BranchCondition::*;
+        let replace = |v: &mut VRegId| {
+            if *v == from {
+                *v = to;
+            }
+        };
+        let replace_reg = |reg: &mut IrReg| {
+            if let IrReg::VReg(id) = reg {
+                replace(id);
+            }
+        };
+        match self {
+            Ir::Move { src, .. } | Ir::StoreGlobal(_, src) => replace_reg(src),
+            Ir::AddressLo(_, hi) => replace(hi),
+            Ir::Branch { condition, .. } => match condition {
+                Truthy(r) | Falsy(r) | Zero(r) | Nonzero(r) | GtZero(r) | GeZero(r) | LtZero(r) => {
+                    replace_reg(r)
+                }
+                Eq(a, b) | Ne(a, b) => {
+                    replace(a);
+                    replace(b);
+                }
+                Always | Cop1(_) => return Err("branch has no register read".into()),
+            },
+            Ir::Asm(op, args) => {
+                for (arg, spec) in args.iter_mut().zip(&ops.info(*op).operands) {
+                    let OperandKind::Register { access, .. } = &spec.kind else {
+                        continue;
+                    };
+                    if matches!(access, RegAccess::ReadWrite) {
+                        return Err("cannot spill a read-write instruction".into());
+                    }
+                    if matches!(access, RegAccess::Read)
+                        && let AsmOperand::VReg(v) = arg
+                    {
+                        replace(v);
+                    }
+                }
+            }
+            Ir::Align(_)
+            | Ir::Call(_)
+            | Ir::Integer(..)
+            | Ir::Float(..)
+            | Ir::Symbol(..)
+            | Ir::Static(..)
+            | Ir::LoadGlobal(..)
+            | Ir::AddressHi(..) => {
+                return Err("expected a virtual register read for spill".into());
+            }
+        }
+        Ok(())
+    }
+
     fn reg_info(&self, ops: &OpcodeTable, in_delay_slot: bool) -> Result<RaInstruction, String> {
         use IrReg::VReg;
         let mut src = ArrayVec::new();
@@ -58,7 +112,9 @@ impl Ir {
                     };
                     match access {
                         // A conditional move updates its first source in place.
-                        RegAccess::Read | RegAccess::ReadWrite if src.iter().len() < 3 => src.push(reg),
+                        RegAccess::Read | RegAccess::ReadWrite if src.iter().len() < 3 => {
+                            src.push(reg)
+                        }
                         RegAccess::Write if dst.is_none() => dst = Some(reg),
                         _ => {
                             return Err(format!(
@@ -122,6 +178,34 @@ impl Ir {
             }
         };
         Ok(RaInstruction { src, dst, kind })
+    }
+}
+
+impl Function {
+    fn spill_access(
+        &mut self,
+        base: u32,
+        slot: u32,
+        reg: VRegId,
+        gpr_op: Opcode,
+        fpr_op: Opcode,
+    ) -> Result<(), String> {
+        let info = &self.regs[reg.index()];
+        if info.single_web {
+            return Err("cannot spill a fixed web".into());
+        }
+        let offset = base + StackFrame::GPR_SIZE * slot;
+        let addr =
+            i16::try_from(STACK_HEADER_SIZE + offset).map_err(|_| "spill offset out of range")?;
+        self.local_bytes = self.local_bytes.max(offset + StackFrame::GPR_SIZE);
+        let op = match info.kind {
+            RegKind::Gpr => gpr_op,
+            RegKind::Fpr => fpr_op,
+        };
+        let offset = AsmOperand::Ee(Operand::Immediate(Immediate::AddrOffsetI16(addr)));
+        self.code
+            .push(Ir::Asm(op, [AsmOperand::VReg(reg), offset, gpr(Gpr::SP)].into()));
+        Ok(())
     }
 }
 
@@ -351,7 +435,7 @@ impl<'a> SegmentBuilder<'a> {
 
         for &(offset, ref link) in &obj.links {
             let pos = start as u32 + offset;
-            if pos % 4 != 0 {
+            if !pos.is_multiple_of(4) {
                 return Err("unaligned static object link".into());
             }
             match *link {
@@ -589,7 +673,19 @@ impl Codegen {
         Ok(())
     }
 
-    fn allocate(&self, function: &Function, retry: bool) -> Result<Allocation, String> {
+    fn allocate(&self, function: &mut Function) -> Result<RegisterAllocation, String> {
+        const MAX_SPILL_PASSES: usize = 3;
+        for pass in 0..=MAX_SPILL_PASSES {
+            match self.try_allocate(function, pass > 0)? {
+                Allocation::Done(alloc) => return Ok(alloc),
+                Allocation::Spill(_) if pass == MAX_SPILL_PASSES => break,
+                Allocation::Spill(spills) => self.spill(function, spills)?,
+            }
+        }
+        Err("failed to allocate after spilling".into())
+    }
+
+    fn try_allocate(&self, function: &Function, retry: bool) -> Result<Allocation, String> {
         let mut instructions = Vec::with_capacity(function.code.len());
         let mut in_delay_slot = false;
         for ir in &function.code {
@@ -612,109 +708,32 @@ impl Codegen {
         allocate_registers(&input, &self.alloc, retry)
     }
 
-    fn replace_read(&self, ir: &mut Ir, from: VRegId, to: VRegId) {
-        use BranchCondition::*;
-        let replace = |v: &mut VRegId| {
-            if v.index() == from.index() {
-                *v = to;
-            }
-        };
-        let replace_reg = |r: &mut IrReg| {
-            if let IrReg::VReg(v) = r {
-                replace(v);
-            }
-        };
-        match ir {
-            Ir::Move { src, .. } | Ir::StoreGlobal(_, src) => replace_reg(src),
-            Ir::AddressLo(_, hi) => replace(hi),
-            Ir::Branch { condition, .. } => match condition {
-                Truthy(r) | Falsy(r) | Zero(r) | Nonzero(r) | GtZero(r) | GeZero(r) | LtZero(r) => {
-                    replace_reg(r)
-                }
-                Eq(a, b) | Ne(a, b) => {
-                    replace(a);
-                    replace(b);
-                }
-                _ => unreachable!(),
-            },
-            Ir::Asm(op, args) => {
-                for (arg, spec) in args.iter_mut().zip(&self.ops.info(*op).operands) {
-                    if let AsmOperand::VReg(v) = arg
-                        && matches!(
-                            spec.kind,
-                            OperandKind::Register {
-                                access: RegAccess::Read,
-                                ..
-                            }
-                        )
-                    {
-                        replace(v);
-                    }
-                }
-            }
-            _ => unreachable!(),
-        }
-    }
-
     fn spill(&self, function: &mut Function, spills: Vec<Spill>) -> Result<(), String> {
-        use crate::ir::{RegKind, gpr};
-        use AsmOperand::{Ee, VReg};
         if function.asm {
             return Err("cannot spill registers in an asm-func".into());
         }
         let base = function.local_bytes.next_multiple_of(STACK_ALIGNMENT);
-        let mut positions = Vec::new();
-        let mut spills = spills.into_iter().peekable();
+        let mut positions = Vec::with_capacity(function.code.len() + 1);
         let mut in_slot = false;
-        for (i, mut ir) in std::mem::take(&mut function.code).into_iter().enumerate() {
+        let code = std::mem::take(&mut function.code);
+        assert_eq!(code.len(), spills.len());
+        for (mut ir, spill) in code.into_iter().zip(spills) {
             positions.push(function.code.len());
-            let mut store = None;
-            while spills.peek().is_some_and(|s| s.instruction == i) {
-                let s = spills.next().unwrap();
-                let info = &function.regs[s.reg.index()];
-                if in_slot
-                    || info.single_web
-                    || matches!(ir, Ir::Asm(Opcode::Movn | Opcode::Movz, _))
-                {
-                    return Err(
-                        "unsupported spill in delay slot, conditional move or fixed web".into()
-                    );
-                }
-                let offset = base + 16 * s.slot;
-                let addr = i16::try_from(STACK_HEADER_SIZE + offset)
-                    .map_err(|_| "spill offset out of range")?;
-                function.local_bytes = function.local_bytes.max(offset + 16);
-                let op = match (info.kind, s.store) {
-                    (RegKind::Gpr, false) => Opcode::Lq,
-                    (RegKind::Gpr, true) => Opcode::Sq,
-                    (RegKind::Fpr, false) => Opcode::Lwc1,
-                    (RegKind::Fpr, true) => Opcode::Swc1,
-                };
-                let offset = Ee(Operand::Immediate(Immediate::AddrOffsetI16(addr)));
-                let reg = if s.store {
-                    s.reg
-                } else {
-                    let id = VRegId(function.regs.len() as u32);
-                    function.regs.push(VRegDef {
-                        kind: info.kind,
-                        wide: info.wide,
-                        single_web: false,
-                        debug_name: String::new(),
-                    });
-                    self.replace_read(&mut ir, s.reg, id);
-                    id
-                };
-                let access = Ir::Asm(op, [VReg(reg), offset, gpr(Gpr::SP)].into());
-                if s.store {
-                    store = Some(access)
-                } else {
-                    function.code.push(access);
-                }
+            if spill.eliminate {
+                continue;
+            }
+            if in_slot && (!spill.loads.is_empty() || spill.store.is_some()) {
+                return Err("cannot spill in a delay slot".into());
             }
             in_slot = ir.has_delay_slot();
+            for (src, slot) in spill.loads {
+                let reg = function.new_reg(function.regs[src.index()]);
+                ir.replace_read(&self.ops, src, reg)?;
+                function.spill_access(base, slot, reg, Opcode::Lq, Opcode::Lwc1)?;
+            }
             function.code.push(ir);
-            if let Some(store) = store {
-                function.code.push(store);
+            if let Some((dst, slot)) = spill.store {
+                function.spill_access(base, slot, dst, Opcode::Sq, Opcode::Swc1)?;
             }
         }
         positions.push(function.code.len());
@@ -725,19 +744,7 @@ impl Codegen {
     /// Return the byte offset of the function's first instruction in its segment.
     fn function(&self, seg: &mut SegmentBuilder, function: &mut Function) -> Result<u32, String> {
         use Operand::Immediate as Imm;
-        let mut attempts = 0;
-        let allocated = loop {
-            match self.allocate(function, attempts > 0)? {
-                Allocation::Done(alloc) => break alloc,
-                Allocation::Spill(spills) => {
-                    if attempts >= 3 {
-                        return Err("failed to allocate after spilling".into());
-                    }
-                    self.spill(function, spills)?;
-                    attempts += 1;
-                }
-            }
-        };
+        let allocated = self.allocate(function)?;
         let frame = StackFrame::new(function, allocated.saved)?;
 
         // GOAL gp is the MIPS fp register.

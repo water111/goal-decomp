@@ -7,8 +7,10 @@ pub const ARG_REGS: [Gpr; 8] = [
     Gpr::A0, Gpr::A1, Gpr::A2, Gpr::A3, Gpr::T0, Gpr::T1, Gpr::T2, Gpr::T3,
 ];
 
+pub const SAVED_FPRS: [u8; 6] = [20, 22, 24, 26, 28, 30];
+
 /// Virtual register ID used in the IR.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct VRegId(pub u32);
 
 impl VRegId {
@@ -27,14 +29,12 @@ pub enum RegKind {
 
 impl RegKind {
     pub fn matches(self, reg: &ee::Register) -> bool {
-        matches!(
-            (self, reg),
-            (Self::Gpr, ee::Register::Gpr(_)) | (Self::Fpr, ee::Register::Fpr(_))
-        )
+        matches!((self, reg), (Self::Gpr, ee::Register::Gpr(_)) | (Self::Fpr, ee::Register::Fpr(_)))
     }
 }
 
 /// Definition of a virtual register.
+#[derive(Clone, Copy)]
 pub struct VRegDef {
     pub kind: RegKind,
     pub wide: bool,
@@ -42,7 +42,16 @@ pub struct VRegDef {
     /// registers to the same vreg, but the user can
     /// disable this feature if desired.
     pub single_web: bool,
-    pub debug_name: String,
+}
+
+impl VRegDef {
+    pub fn new(kind: RegKind) -> Self {
+        Self {
+            kind,
+            wide: false,
+            single_web: false,
+        }
+    }
 }
 
 /// Register identifier for IR.
@@ -88,6 +97,12 @@ pub struct Function {
 }
 
 impl Function {
+    pub fn new_reg(&mut self, def: VRegDef) -> VRegId {
+        let id = VRegId(self.regs.len() as u32);
+        self.regs.push(def);
+        id
+    }
+
     pub fn remap_labels(&mut self, positions: &[usize]) {
         for pos in self.labels.iter_mut().flatten() {
             *pos = positions[*pos];

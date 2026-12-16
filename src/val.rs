@@ -140,12 +140,4 @@ impl Val {
             _ => None,
         }
     }
-
-    pub fn is_settable(&self) -> bool {
-        match self.kind {
-            ValKind::Global(_) | ValKind::Deref { .. } => true,
-            ValKind::Reg { settable, .. } => settable,
-            _ => false,
-        }
-    }
 }
