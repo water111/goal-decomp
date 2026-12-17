@@ -115,8 +115,11 @@ impl FileCompiler<'_> {
         while let Some(parent) = args.next(&self.goos.heap) {
             let parent = parent?;
             self.define_type_global(parent)?;
-            self.defs
-                .declare_type(child.symi_e()?, parent.symi_e()?, child.span_e()?)?;
+            let id = parent.symi_e()?;
+            if self.defs.try_lookup_type(id, parent.span).is_some_and(Type::is_final) {
+                return Err(parent.err("cannot inherit from a final type"));
+            }
+            self.defs.declare_type(child.symi_e()?, id, child.span_e()?)?;
             child = parent;
         }
 
@@ -256,6 +259,9 @@ impl FileCompiler<'_> {
         } else {
             let parent = parents.next_e(&self.goos.heap)?;
             let parent = self.defs.lookup_type(&self.goos.st, parent.symi_e()?, parent.span_e()?)?;
+            if parent.is_final() {
+                return Err(name.err("cannot inherit from a final type"));
+            }
             Type::new_child(id, parent, fields.is_some())
                 .ok_or_else(|| name.err("invalid bit-field parent"))?
         };
@@ -354,7 +360,7 @@ impl FileCompiler<'_> {
                 let info = if base == ty.name {
                     Some(ty)
                 } else {
-                    self.defs.try_lookup_type_or_parent(base, at)?
+                    self.defs.try_lookup_type_or_parent(base, None)?
                 };
                 let value = info.and_then(|t| t.kind.value_type());
                 let directive = match print_as {
@@ -493,6 +499,12 @@ impl FileCompiler<'_> {
                     }
                     sym!(":c-type") => opts.c_type = rest.next_e(&self.goos.heap)?.bool_e()?,
                     sym!(":runtime-type") => ty.runtime = rest.next_e(&self.goos.heap)?.bool_e()?,
+                    sym!(":final") => {
+                        let TypeKind::Structure(s) = &mut ty.kind else {
+                            return Err(opt.err("expected a structure"));
+                        };
+                        s.final_type = rest.next_e(&self.goos.heap)?.bool_e()?;
+                    }
                     sym!(":dynamic-size") => {
                         let TypeKind::Structure(s) = &mut ty.kind else {
                             return Err(opt.err("expected a structure"));
@@ -699,7 +711,7 @@ impl FileCompiler<'_> {
             });
         }
 
-        if let Some(t) = self.defs.try_lookup_type_or_parent(name, at)? {
+        if let Some(t) = self.defs.try_lookup_type_or_parent(name, None)? {
             if let Some(v) = t.kind.value_type() {
                 return Ok(FieldLayout::scalar(v.size));
             }

@@ -1097,6 +1097,18 @@ mod tests {
     }
 
     #[test]
+    fn character_literals() {
+        let mut g = g();
+        assert_eq!(e(&mut g, r"(type-of #\A)"), "uinteger");
+        assert_eq!(e(&mut g, r"(eq? #\A #x41)"), "#t");
+        assert_eq!(e(&mut g, r"'(#\space #\tab #\return #\newline)"), "(32u 9u 13u 10u)");
+        assert_eq!(e(&mut g, r#"'(#\) #\; #\( #\\ #\")"#), "(41u 59u 40u 92u 34u)");
+        for invalid in [r"#\", r"#\unknown", r"#\é"] {
+            assert!(g.read_eval_print(invalid.into()).is_err());
+        }
+    }
+
+    #[test]
     fn read() {
         let mut g = g();
         assert_eq!(e(&mut g, "(define x (read \"1 12\"))"), "(1 12)");

@@ -1,7 +1,7 @@
 //! Values produced by the GOAL frontend.
 use crate::ee::Register;
 use crate::intern::SymId;
-use crate::ir::{StaticData, VRegId};
+use crate::ir::{IrReg, StaticData, VRegId};
 use crate::scheme_object::{KeywordParam, Object, StringId, Symbol};
 use crate::type_system::TypeSpecId;
 
@@ -13,13 +13,18 @@ pub struct Val {
 pub enum ValKind {
     None,
     Constant(Constant),
-    Reg { reg: VRegId, settable: bool },
+    /// A lexical place, assignable with set!. A temporary is just a value.
+    Local(VRegId),
+    Reg(VRegId),
     Hreg(Register),
     EmptyList,
     Symbol(SymId),
     String(StringId),
     Global(SymId),
+    /// A lambda that has not been compiled yet: it is either applied in place or lowered.
     Lambda(Box<Lambda>),
+    /// A compiled function, with the keyword parameters its callers need.
+    Function { id: usize, keywords: Vec<KeywordParam> },
     Method(Box<Val>, Vec<KeywordParam>),
     Offset {
         base: Option<Box<Val>>,
@@ -33,9 +38,10 @@ pub enum ValKind {
     Quadword(u128),
 }
 
+/// A compile-time number. Integers are 64-bit patterns: the type says if they are signed.
+#[derive(Clone, Copy)]
 pub enum Constant {
-    Integer(i64),
-    Unsigned(u64),
+    Int(i64),
     Float(f32),
 }
 
@@ -68,10 +74,22 @@ impl Val {
         Self { ty, kind }
     }
 
-    pub fn reg(ty: TypeSpecId, reg: VRegId, settable: bool) -> Self {
-        Self {
-            ty,
-            kind: ValKind::Reg { reg, settable },
+    pub fn reg(ty: TypeSpecId, reg: VRegId) -> Self {
+        Self::new(ty, ValKind::Reg(reg))
+    }
+
+    pub fn is_settable(&self) -> bool {
+        matches!(
+            self.kind,
+            ValKind::Local(_) | ValKind::Hreg(_) | ValKind::Global(_) | ValKind::Deref { .. }
+        )
+    }
+
+    pub fn in_reg(ty: TypeSpecId, reg: IrReg) -> Self {
+        match reg {
+            IrReg::VReg(reg) => Self::reg(ty, reg),
+            IrReg::Hreg(reg) => Self::new(ty, ValKind::Hreg(reg)),
+            IrReg::None => unreachable!(),
         }
     }
 
@@ -135,8 +153,7 @@ impl Val {
 
     pub fn integer(&self) -> Option<i64> {
         match self.kind {
-            ValKind::Constant(Constant::Integer(n)) => Some(n),
-            ValKind::Constant(Constant::Unsigned(n)) => Some(n as i64),
+            ValKind::Constant(Constant::Int(n)) => Some(n),
             _ => None,
         }
     }

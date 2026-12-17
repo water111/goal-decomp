@@ -587,6 +587,10 @@ impl Codegen {
         }
     }
 
+    pub fn ops(&self) -> &OpcodeTable {
+        &self.ops
+    }
+
     fn emit(&self, seg: &mut SegmentBuilder, op: Opcode, args: &[Operand]) -> Result<(), String> {
         let word = self.ops.encode(op, args)?;
         seg.segment.data.extend_from_slice(&word.to_le_bytes());

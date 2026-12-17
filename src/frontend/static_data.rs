@@ -93,7 +93,7 @@ impl FileCompiler<'_> {
         form: Object,
     ) -> Result<Val, Error> {
         // A bit-field constructor in ordinary code can have runtime operands.
-        if let Some(ty) = self.defs.try_lookup_type(name, form.span_e()?)
+        if let Some(ty) = self.defs.try_lookup_type(name, form.span)
             && let TypeKind::BitField(bits) = &ty.kind
         {
             let bits = bits.clone();
@@ -116,14 +116,14 @@ impl FileCompiler<'_> {
             sym!("pair") => {
                 let [car, cdr] = args.collect_exact(&self.goos.heap)?;
                 let mut data = StaticData::new(segment, PAIR_TAG_OFFSET, 8, form)?;
-                let object = self.specs.simple(self.goos.st.intern("object"));
+                let object = self.ty("object");
                 self.compile_static(&mut data, Destination::scalar(object, 0), car)?;
                 self.compile_static(&mut data, Destination::scalar(object, 4), cdr)?;
                 data
             }
             sym!("string") => {
                 let [arg] = args.collect_exact(&self.goos.heap)?;
-                self.expand_static(arg, |this, arg| this.string_data(arg.str_e()?, arg))?
+                self.with_expanded_form(arg, |this, arg| this.string_data(arg.str_e()?, arg))?
             }
             _ => {
                 let info = self.defs.lookup_type(&self.goos.st, name, form.span_e()?)?;
@@ -188,22 +188,6 @@ impl FileCompiler<'_> {
         Ok(size)
     }
 
-    fn expand_static<T>(
-        &mut self,
-        form: Object,
-        compile: impl FnOnce(&mut Self, Object) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        self.with_expanded_form(form, |this, form| {
-            if let Value::Symbol(Symbol::Interned(name)) = form.value
-                && !matches!(name, sym!("#t") | sym!("#f"))
-                && let Some(value) = this.defs.try_lookup_constant(name, form.span_e()?)
-            {
-                return this.expand_static(value, compile);
-            }
-            compile(this, form)
-        })
-    }
-
     /// Write one initializer and return the space occupied by its destination.
     fn compile_static(
         &mut self,
@@ -213,15 +197,16 @@ impl FileCompiler<'_> {
     ) -> Result<u32, Error> {
         if dest.array.is_none()
             && !dest.inline
-            && let Some(v) = self.value_type(dest.ty, form)?
+            && let Some(v) = self.value_type(dest.ty)?
             && (v.integer || v.fpr)
         {
             let value = self.constant_value(form)?;
-            let bits = constant_bits(&value, v, 8 * u32::from(v.size), form)?;
+            let unsigned = self.is_unsigned(value.ty)?;
+            let bits = constant_bits(&value, unsigned, v, 8 * u32::from(v.size), form)?;
             data.write(dest.offset, &bits.to_le_bytes()[..v.size as usize], form)?;
             return Ok(v.size.into());
         }
-        self.expand_static(form, |this, form| {
+        self.with_expanded_form(form, |this, form| {
             if dest.inline || dest.array.is_some() {
                 return this.compile_inline(data, dest, form);
             }
@@ -308,11 +293,14 @@ impl FileCompiler<'_> {
                         self.new_static_reference(name, args, form)
                     }
                     sym!("quote") => self.compile_quote(args),
-                    sym!("lambda") => self.compile_lambda(args),
+                    sym!("lambda") => {
+                        let lambda = self.compile_lambda(args)?;
+                        self.lower(lambda, form)
+                    }
                     sym!("the") => {
                         let [spec, arg] = args.collect_exact(&self.goos.heap)?;
                         let ty = self.parse_typespec(spec)?;
-                        let value = self.expand_static(arg, Self::static_reference)?;
+                        let value = self.with_expanded_form(arg, Self::static_reference)?;
                         Ok(Val::new(ty, value.kind))
                     }
                     _ => Err(head.err("unsupported static initializer")),
@@ -331,13 +319,9 @@ impl FileCompiler<'_> {
         form: Object,
     ) -> Result<(), Error> {
         let at = form.span_e()?;
-        let mut actual = value.ty;
+        let actual = value.ty;
         let link = match value.kind {
-            ValKind::Lambda(lambda) => {
-                let (id, signature) = self.lower_lambda(*lambda, form)?;
-                actual = signature;
-                DataLink::Pointer(Address::Function(id))
-            }
+            ValKind::Function { id, .. } => DataLink::Pointer(Address::Function(id)),
             ValKind::Symbol(id) => DataLink::Symbol(id),
             ValKind::EmptyList => DataLink::Symbol(self.goos.st.intern("_empty_")),
             ValKind::Global(id) if self.specs.get(actual).base == sym!("type") => {
@@ -350,7 +334,7 @@ impl FileCompiler<'_> {
             _ => return Err(form.err("expected a static reference")),
         };
         if !matches!(link, DataLink::Symbol(sym!("#f")))
-            && !self.typespec_matches(expected, actual, at)?
+            && !self.typespec_matches(expected, actual)?
         {
             return Err(form.err(format!(
                 "expected {}, got {}",
@@ -504,7 +488,7 @@ impl FileCompiler<'_> {
 
     fn static_pair(&mut self, first: Val, rest: Val, form: Object) -> Result<Val, Error> {
         let mut data = StaticData::new(self.data_segment(), PAIR_TAG_OFFSET, 8, form)?;
-        let object = self.specs.simple(self.goos.st.intern("object"));
+        let object = self.ty("object");
         self.write_reference(&mut data, 0, object, first, form)?;
         self.write_reference(&mut data, 4, object, rest, form)?;
         Ok(self.simple_val("pair", ValKind::Static(Box::new(data))))
@@ -541,14 +525,20 @@ impl FileCompiler<'_> {
     }
 }
 
-fn constant_bits(value: &Val, ty: ValueType, width: u32, form: Object) -> Result<u128, Error> {
+fn constant_bits(
+    value: &Val,
+    unsigned: bool,
+    ty: ValueType,
+    width: u32,
+    form: Object,
+) -> Result<u128, Error> {
     let mask = u128::MAX >> (128 - width);
     let n = match value.kind {
         ValKind::Constant(Constant::Float(x)) if ty.fpr && width == 32 => {
             return Ok(x.to_bits().into());
         }
-        ValKind::Constant(Constant::Integer(n)) if ty.integer => i128::from(n),
-        ValKind::Constant(Constant::Unsigned(n)) if ty.integer => i128::from(n),
+        ValKind::Constant(Constant::Int(n)) if ty.integer && unsigned => i128::from(n as u64),
+        ValKind::Constant(Constant::Int(n)) if ty.integer => i128::from(n),
         ValKind::Quadword(bits) if width == 128 && ty.integer => return Ok(bits),
         _ if ty.fpr => return Err(form.err("expected a constant float")),
         _ => return Err(form.err("expected a constant integer")),
@@ -594,28 +584,29 @@ impl FileCompiler<'_> {
             let mut arg = args.next_e(&self.goos.heap)?;
             arg.span = arg.span.or(form.span);
             let value = self.compile_form(arg, false)?;
-            let expected = self.value_type(f.ty, arg)?;
+            let expected = self.value_type(f.ty)?;
             if let Some(v) = expected
                 && (v.integer || v.fpr)
                 && matches!(value.kind, ValKind::Constant(_) | ValKind::Quadword(_))
             {
-                constant |= constant_bits(&value, v, f.size, arg)? << f.offset;
+                let unsigned = self.is_unsigned(value.ty)?;
+                constant |= constant_bits(&value, unsigned, v, f.size, arg)? << f.offset;
                 continue;
             }
-            let actual = self.value_type(value.ty, arg)?;
+            let actual = self.value_type(value.ty)?;
             let numeric = expected
                 .zip(actual)
                 .is_some_and(|(a, b)| (a.integer && b.integer) || (a.fpr && b.fpr));
             let null = matches!(value.kind, ValKind::Symbol(sym!("#f")))
                 && !expected.is_some_and(|v| v.integer || v.fpr);
-            if !numeric && !null && !self.typespec_matches(f.ty, value.ty, arg.span_e()?)? {
+            if !numeric && !null && !self.typespec_matches(f.ty, value.ty)? {
                 return Err(arg.err("incompatible bit-field initializer"));
             }
             let shift = f.offset % 64;
             if shift + f.size > 64 {
                 return Err(arg.err("runtime bit-field crosses a 64-bit boundary"));
             }
-            let mut src = self.to_reg_kind(value, RegKind::Gpr, arg)?;
+            let mut src = self.to_vreg(value, RegKind::Gpr, arg)?;
             // Shift out unwanted high bits, then place the field in its half.
             if f.size < 64 {
                 src = self.shift_gpr(src, Opcode::Dsll, (64 - f.size) as u8, arg)?;
@@ -631,7 +622,7 @@ impl FileCompiler<'_> {
                 return Ok(Val::new(ty, ValKind::Quadword(constant)));
             }
             let reg = self.pack_quadword(constant, regs, form)?;
-            return Ok(Val::reg(ty, reg, false));
+            return Ok(Val::reg(ty, reg));
         }
         if regs[0].is_some() {
             let mut reg = self.bit_half(constant as u64, regs[0], form)?;
@@ -640,15 +631,15 @@ impl FileCompiler<'_> {
                 reg = self.shift_gpr(reg, Opcode::Dsll, shift, form)?;
                 reg = self.shift_gpr(reg, Opcode::Dsra, shift, form)?;
             }
-            return Ok(Val::reg(ty, reg, false));
+            return Ok(Val::reg(ty, reg));
         }
         let value = if bits.base.sign_extend {
             let shift = 64 - bits.base.size * 8;
-            Constant::Integer(((constant as i64) << shift) >> shift)
+            ((constant as i64) << shift) >> shift
         } else {
-            Constant::Unsigned(constant as u64)
+            constant as i64
         };
-        Ok(Val::new(ty, ValKind::Constant(value)))
+        Ok(Val::new(ty, ValKind::Constant(Constant::Int(value))))
     }
 
     fn merge_bits(
@@ -658,9 +649,7 @@ impl FileCompiler<'_> {
         form: Object,
     ) -> Result<VRegId, Error> {
         let Some(prev) = prev else { return Ok(src) };
-        let dst = self.new_gpr();
-        self.emit(Ir::Asm(Opcode::Or, [VReg(dst), VReg(prev), VReg(src)].into()), form)?;
-        Ok(dst)
+        self.gpr_op(Opcode::Or, [VReg(prev), VReg(src)], form)
     }
 
     fn bit_half(&mut self, bits: u64, reg: Option<VRegId>, form: Object) -> Result<VRegId, Error> {
@@ -669,8 +658,7 @@ impl FileCompiler<'_> {
         {
             return Ok(reg);
         }
-        let constant = self.new_gpr();
-        self.load_integer(constant, bits as i64, form)?;
+        let constant = self.new_integer(bits as i64, form)?;
         self.merge_bits(reg, constant, form)
     }
 
@@ -686,7 +674,7 @@ impl FileCompiler<'_> {
             wide: true,
             ..VRegDef::new(RegKind::Gpr)
         });
-        self.emit(Ir::Asm(Opcode::Pcpyld, [VReg(dst), VReg(hi), VReg(lo)].into()), form)?;
+        self.asm(Opcode::Pcpyld, [VReg(dst), VReg(hi), VReg(lo)], form)?;
         Ok(dst)
     }
 }

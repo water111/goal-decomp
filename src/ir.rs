@@ -80,6 +80,30 @@ pub enum BranchCondition {
     Cop1(bool),
 }
 
+impl BranchCondition {
+    /// Branch if `reg` is zero, or nonzero.
+    pub fn zero(reg: IrReg, zero: bool) -> Self {
+        if zero { Self::Zero(reg) } else { Self::Nonzero(reg) }
+    }
+
+    pub fn inverted_if(self, invert: bool) -> Self {
+        use BranchCondition::*;
+        if !invert {
+            return self;
+        }
+        match self {
+            Truthy(reg) => Falsy(reg),
+            Falsy(reg) => Truthy(reg),
+            Zero(reg) => Nonzero(reg),
+            Nonzero(reg) => Zero(reg),
+            Eq(a, b) => Ne(a, b),
+            Ne(a, b) => Eq(a, b),
+            Cop1(test) => Cop1(!test),
+            _ => unreachable!(),
+        }
+    }
+}
+
 /// Space for ra and gp below the function's stack locals.
 pub const STACK_HEADER_SIZE: u32 = 16;
 pub const STACK_ALIGNMENT: u32 = 16;
@@ -142,6 +166,10 @@ impl IrReg {
             Self::None => unreachable!(),
         }
     }
+}
+
+pub fn imm(x: ee::Immediate) -> AsmOperand {
+    AsmOperand::Ee(ee::Operand::Immediate(x))
 }
 
 pub fn gpr(reg: Gpr) -> AsmOperand {
@@ -230,8 +258,12 @@ impl Ir {
         }
     }
 
+    pub fn branch(condition: BranchCondition, target: LabelId, likely: bool) -> Self {
+        Ir::Branch { condition, target, likely }
+    }
+
     pub fn nop() -> Self {
-        let zero = AsmOperand::Ee(ee::Operand::Immediate(ee::Immediate::ShiftAmount(0)));
+        let zero = imm(ee::Immediate::ShiftAmount(0));
         Ir::Asm(ee::Opcode::Sll, [gpr(Gpr::R0), gpr(Gpr::R0), zero].into())
     }
 }

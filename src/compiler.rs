@@ -205,8 +205,8 @@ impl Compiler {
         )?;
 
         let defs = self.defs.begin_file(file, build_id, self.project.visibility(file));
-        let mut fc = FileCompiler::new(&mut self.goos, &mut self.specs, defs);
-        let bytes = fc.compile_file(read_result.code, &name, &self.codegen)?;
+        let mut fc = FileCompiler::new(&mut self.goos, &mut self.specs, defs, &self.codegen);
+        let bytes = fc.compile_file(read_result.code, &name)?;
 
         std::fs::create_dir_all(&self.obj_dir)
             .and_then(|_| std::fs::write(&path, bytes))

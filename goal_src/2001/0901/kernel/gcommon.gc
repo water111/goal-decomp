@@ -185,6 +185,7 @@
   ((allocated-length int32)
    (data             uint8 0))
   (:dynamic-size #t)
+  (:final #t)
   (:documentation
    "String. The string itself is null-terminated like C.
     Allocated-length stores the size of the data array, which
@@ -1296,6 +1297,12 @@
 ;; symbol table is centered around the s7 register, which stores #f.
 (defconstant SYMBOL_TABLE_START_OFFSET -32768)
 (defconstant SYMBOL_TABLE_END_OFFSET 32768)
+
+(defconstant SYM_TO_STRING_OFFSET #xff38)
+
+(defmacro symbol->string (sym)
+  "Look up the name of a symbol in the string table."
+  `(-> (the (pointer string) (+ SYM_TO_STRING_OFFSET (the int ,sym)))))
 
 (defmacro start-of-symbol-table ()
   "Return the address at the start of the symbol table"

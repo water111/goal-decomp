@@ -1,19 +1,19 @@
 use super::*;
-use crate::ee::{Cop0Reg, Fpr};
+use crate::ee::{Cop0Reg, Fpr, ImmediateKind, OperandInfo, OperandKind, RegAccess};
 
 pub(super) enum Asm {
+    /// An instruction with its operands written in MIPS order.
+    Generic(Opcode),
+    /// `(add dst a b)`: an immediate form when `b` is a constant.
+    Add(Opcode),
+    /// `(l.w dst base [offset])` and `(s.w src base [offset])`.
+    Memory(Opcode),
+    /// `(m.c0 reg src)`.
+    MoveToCop0,
     Move,
-    Jump,
     MoveQuad,
-    Binary(Opcode),
-    RegisterBinary(Opcode),
-    Load(Opcode),
-    Store(Opcode),
-    NoArgs(Opcode),
-    Syscall,
     BranchZero(fn(IrReg) -> BranchCondition),
     BranchSign(fn(IrReg) -> BranchCondition),
-    MoveToCop0,
 }
 
 pub(super) fn gpr_by_name(name: &str) -> Option<Gpr> {
@@ -65,30 +65,30 @@ pub(super) fn fpr_by_name(name: &str) -> Option<Fpr> {
 impl Asm {
     pub(super) fn lookup(name: SymId) -> Option<Self> {
         Some(match name {
-            sym!("j") => Self::Jump,
-            sym!("m.q") => Self::MoveQuad,
+            sym!("j") => Self::Generic(Opcode::Jr),
+            sym!("sub.w") => Self::Generic(Opcode::Subu),
+            sym!("sl.w") => Self::Generic(Opcode::Sllv),
+            sym!("sync.l") => Self::Generic(Opcode::Syncl),
+            sym!("sync.p") => Self::Generic(Opcode::Syncp),
+            sym!("eret") => Self::Generic(Opcode::Eret),
+            sym!("syscall") => Self::Generic(Opcode::Syscall),
+            sym!("add") => Self::Add(Opcode::Daddu),
+            sym!("sub") => Self::Add(Opcode::Dsubu),
+            sym!("l.b") => Self::Memory(Opcode::Lb),
+            sym!("l.bu") => Self::Memory(Opcode::Lbu),
+            sym!("l.h") => Self::Memory(Opcode::Lh),
+            sym!("l.hu") => Self::Memory(Opcode::Lhu),
+            sym!("l.w") => Self::Memory(Opcode::Lw),
+            sym!("l.wu") => Self::Memory(Opcode::Lwu),
+            sym!("l.l") => Self::Memory(Opcode::Ld),
+            sym!("l.q") => Self::Memory(Opcode::Lq),
+            sym!("s.b") => Self::Memory(Opcode::Sb),
+            sym!("s.h") => Self::Memory(Opcode::Sh),
+            sym!("s.w") => Self::Memory(Opcode::Sw),
+            sym!("s.l") => Self::Memory(Opcode::Sd),
+            sym!("s.q") => Self::Memory(Opcode::Sq),
             sym!("m") => Self::Move,
-            sym!("add") => Self::Binary(Opcode::Daddu),
-            sym!("sub") => Self::Binary(Opcode::Dsubu),
-            sym!("sub.w") => Self::RegisterBinary(Opcode::Subu),
-            sym!("sl.w") => Self::RegisterBinary(Opcode::Sllv),
-            sym!("l.b") => Self::Load(Opcode::Lb),
-            sym!("l.bu") => Self::Load(Opcode::Lbu),
-            sym!("l.h") => Self::Load(Opcode::Lh),
-            sym!("l.hu") => Self::Load(Opcode::Lhu),
-            sym!("l.w") => Self::Load(Opcode::Lw),
-            sym!("l.wu") => Self::Load(Opcode::Lwu),
-            sym!("l.l") => Self::Load(Opcode::Ld),
-            sym!("l.q") => Self::Load(Opcode::Lq),
-            sym!("s.b") => Self::Store(Opcode::Sb),
-            sym!("s.h") => Self::Store(Opcode::Sh),
-            sym!("s.w") => Self::Store(Opcode::Sw),
-            sym!("s.l") => Self::Store(Opcode::Sd),
-            sym!("s.q") => Self::Store(Opcode::Sq),
-            sym!("sync.l") => Self::NoArgs(Opcode::Syncl),
-            sym!("sync.p") => Self::NoArgs(Opcode::Syncp),
-            sym!("eret") => Self::NoArgs(Opcode::Eret),
-            sym!("syscall") => Self::Syscall,
+            sym!("m.q") => Self::MoveQuad,
             sym!("b.z") => Self::BranchZero(BranchCondition::Zero),
             sym!("b.nz") => Self::BranchZero(BranchCondition::Nonzero),
             sym!("b.lt") => Self::BranchSign(BranchCondition::LtZero),
@@ -130,7 +130,7 @@ impl FileCompiler<'_> {
                     sym!(":reg") if alias.is_none() => {
                         let value = self.compile_form(val, false)?;
                         let reg = match value.kind {
-                            ValKind::Reg { reg, .. } => IrReg::VReg(reg),
+                            ValKind::Local(reg) | ValKind::Reg(reg) => IrReg::VReg(reg),
                             ValKind::Hreg(reg @ Register::Gpr(_)) => IrReg::Hreg(reg),
                             _ => return Err(val.err("expected a register variable")),
                         };
@@ -142,12 +142,12 @@ impl FileCompiler<'_> {
             let (reg, ty) = if let Some((reg, old_ty)) = alias {
                 (reg, ty.unwrap_or(old_ty))
             } else {
-                let ty = ty.unwrap_or_else(|| self.specs.simple(self.goos.st.intern("int")));
-                let reg = self.new_gpr_for_type(ty, name)?;
+                let ty = ty.unwrap_or_else(|| self.ty("int"));
+                let reg = self.new_gpr_for_type(ty)?;
                 self.current.function.regs[reg.index()].single_web = true;
                 (IrReg::VReg(reg), ty)
             };
-            if self.value_type(ty, name)?.is_some_and(|v| v.fpr) {
+            if self.value_type(ty)?.is_some_and(|v| v.fpr) {
                 return Err(name.err("rlet only supports general-purpose registers"));
             }
             if scope
@@ -165,7 +165,7 @@ impl FileCompiler<'_> {
 
     fn asm_gpr_src(&mut self, arg: Object) -> Result<IrReg, Error> {
         let value = self.compile_form(arg, false)?;
-        Ok(self.to_gpr(value, arg)?.0)
+        Ok(self.to_gpr(value, arg)?)
     }
 
     fn asm_gpr_dst(&mut self, arg: Object) -> Result<(IrReg, Val), Error> {
@@ -177,9 +177,7 @@ impl FileCompiler<'_> {
         let error = || arg.err("expected a register variable or GPR name");
         let value = value.ok_or_else(error)?;
         let reg = match &value.kind {
-            ValKind::Reg { reg, .. }
-                if self.current.function.regs[reg.index()].kind == RegKind::Gpr =>
-            {
+            ValKind::Local(reg) if self.current.function.regs[reg.index()].kind == RegKind::Gpr => {
                 IrReg::VReg(*reg)
             }
             ValKind::Hreg(reg @ Register::Gpr(_)) => IrReg::Hreg(reg.clone()),
@@ -188,44 +186,121 @@ impl FileCompiler<'_> {
         Ok((reg, value))
     }
 
+    /// Compile an immediate operand: a constant that must fit `kind`.
+    fn asm_immediate(&mut self, kind: &ImmediateKind, arg: Object) -> Result<Immediate, Error> {
+        let n = self.constant_i64(arg)?;
+        let range = || arg.err("immediate out of range");
+        Ok(match kind {
+            ImmediateKind::I16 => Immediate::I16(n.try_into().map_err(|_| range())?),
+            ImmediateKind::AddrOffsetI16 => Immediate::AddrOffsetI16(n.try_into().map_err(|_| range())?),
+            ImmediateKind::U16 => Immediate::U16(n.try_into().map_err(|_| range())?),
+            ImmediateKind::U20 if (0..1 << 20).contains(&n) => Immediate::U20(n as u32),
+            ImmediateKind::ShiftAmount if (0..32).contains(&n) => Immediate::ShiftAmount(n as u8),
+            ImmediateKind::U20 | ImmediateKind::ShiftAmount => return Err(range()),
+            _ => return Err(arg.err("unsupported immediate operand")),
+        })
+    }
+
+    /// Compile one operand of an instruction in the form `spec` requires.
+    fn asm_operand(&mut self, spec: &OperandInfo, arg: Object) -> Result<AsmOperand, Error> {
+        use crate::ee::RegKind as Kind;
+        Ok(match &spec.kind {
+            OperandKind::Register { kind: Kind::Gpr, access: RegAccess::Read } => self.asm_gpr_src(arg)?.operand(),
+            OperandKind::Register { kind: Kind::Gpr, .. } => self.asm_gpr_dst(arg)?.0.operand(),
+            OperandKind::Register { kind: Kind::Cop0, .. } => {
+                let reg = Cop0Reg::from_name(self.goos.st.lookup(arg.symi_e()?))
+                    .ok_or_else(|| arg.err("unknown cop0 register"))?;
+                Ee(Operand::Register(Register::Cop0(reg)))
+            }
+            OperandKind::Immediate(kind) => imm(self.asm_immediate(kind, arg)?),
+            OperandKind::Fixed(_) | OperandKind::Register { .. } => {
+                return Err(arg.err("unsupported operand"));
+            }
+        })
+    }
+
+    /// An instruction whose operands are `args`, in MIPS order.
+    fn generic_asm(&mut self, opcode: Opcode, args: &[Object], form: Object) -> Result<Ir, Error> {
+        let info = self.codegen.ops().info(opcode);
+        let explicit = info.operands.iter().filter(|o| !matches!(o.kind, OperandKind::Fixed(_)));
+        if explicit.count() != args.len() {
+            return Err(form.err(format!("wrong number of operands for {}", info.mips_name)));
+        }
+        let mut args = args.iter();
+        let mut operands = Vec::with_capacity(info.operands.len());
+        for spec in &info.operands {
+            operands.push(match spec.kind {
+                OperandKind::Fixed(f) => Ee(Operand::Fixed(f)),
+                _ => self.asm_operand(spec, *args.next().unwrap())?,
+            });
+        }
+        Ok(Ir::Asm(opcode, operands.into()))
+    }
+
     pub(super) fn compile_asm(
         &mut self,
         op: Asm,
         mut args: ListIterator,
         form: Object,
     ) -> Result<Val, Error> {
-        if let Asm::NoArgs(opcode) = op {
-            args.ended_e()?;
-            self.emit(Ir::Asm(opcode, [].into()), form)?;
-            return Ok(self.none());
-        }
-        let first = args.next_e(&self.goos.heap)?;
         let ir = match op {
-            Asm::NoArgs(_) => unreachable!(),
-            Asm::Syscall => {
-                args.ended_e()?;
-                let code = self.constant_u32(first)?;
-                if code >= 1 << 20 {
-                    return Err(first.err("syscall code out of range"));
+            Asm::Generic(opcode) => self.generic_asm(opcode, &args.collect_vec(&self.goos.heap)?, form)?,
+            Asm::Add(opcode) => {
+                let [dst, a, b] = args.collect_exact(&self.goos.heap)?;
+                let (b, constant) = self.fold(b)?;
+                match constant.and_then(|c| c.into_val().integer()) {
+                    None => self.generic_asm(opcode, &[dst, a, b], form)?,
+                    Some(n) => {
+                        // A constant operand uses daddiu, negated for subtraction.
+                        let n = if matches!(opcode, Opcode::Dsubu) { n.wrapping_neg() } else { n };
+                        let n = i16::try_from(n).map_err(|_| b.err("immediate out of range"))?;
+                        let dst = self.asm_gpr_dst(dst)?.0.operand();
+                        let lhs = self.asm_gpr_src(a)?.operand();
+                        Ir::Asm(Opcode::Daddiu, [dst, lhs, imm(Immediate::I16(n))].into())
+                    }
                 }
-                Ir::Asm(Opcode::Syscall, [Ee(Operand::Immediate(Immediate::U20(code)))].into())
             }
-            Asm::Jump => {
-                args.ended_e()?;
-                Ir::Asm(Opcode::Jr, [self.asm_gpr_src(first)?.operand()].into())
+            Asm::Memory(opcode) => {
+                // The operands of `lw reg offset(base)`, written as (l.w reg base [offset]).
+                let [reg, offset, base] = &self.codegen.ops().info(opcode).operands[..] else {
+                    unreachable!()
+                };
+                let args = args.collect_vec(&self.goos.heap)?;
+                let (r, b, o) = match args[..] {
+                    [r, b] => (r, b, None),
+                    [r, b, o] => (r, b, Some(o)),
+                    _ => return Err(form.err("expected a register, a base and an optional offset")),
+                };
+                let r = self.asm_operand(reg, r)?;
+                let b = self.asm_operand(base, b)?;
+                let o = match o {
+                    Some(o) => self.asm_operand(offset, o)?,
+                    None => imm(Immediate::AddrOffsetI16(0)),
+                };
+                Ir::Asm(opcode, [r, o, b].into())
+            }
+            Asm::MoveToCop0 => {
+                // Written destination first, unlike mtc0.
+                let [reg, src] = args.collect_exact(&self.goos.heap)?;
+                match reg.symi_e()? {
+                    sym!("cop0") => self.generic_asm(Opcode::Mtbpc, &[src], form)?,
+                    sym!("dab") => self.generic_asm(Opcode::Mtdab, &[src], form)?,
+                    sym!("dabm") => self.generic_asm(Opcode::Mtdabm, &[src], form)?,
+                    _ => self.generic_asm(Opcode::Mtc0, &[src, reg], form)?,
+                }
             }
             Asm::MoveQuad => {
-                let [src] = args.collect_exact(&self.goos.heap)?;
+                let [dst, src] = args.collect_exact(&self.goos.heap)?;
                 Ir::Move {
-                    dst: self.asm_gpr_dst(first)?.0,
+                    dst: self.asm_gpr_dst(dst)?.0,
                     src: self.asm_gpr_src(src)?,
                     width: MoveWidth::Quad,
                     policy: MovePolicy::Coalesce,
                 }
             }
             Asm::Move => {
-                let [src] = args.collect_exact(&self.goos.heap)?;
-                let (dst, result) = self.asm_gpr_dst(first)?;
+                let [dst, src] = args.collect_exact(&self.goos.heap)?;
+                let (dst, result) = self.asm_gpr_dst(dst)?;
                 let value = self.compile_form(src, false)?;
                 let policy = if matches!(dst, IrReg::Hreg(_)) {
                     MovePolicy::Coalesce
@@ -235,70 +310,8 @@ impl FileCompiler<'_> {
                 self.move_to(dst, value, policy, form)?;
                 return Ok(result);
             }
-            Asm::RegisterBinary(op) => {
-                let [a, b] = args.collect_exact(&self.goos.heap)?;
-                let dst = self.asm_gpr_dst(first)?.0.operand();
-                let lhs = self.asm_gpr_src(a)?.operand();
-                let rhs = self.asm_gpr_src(b)?.operand();
-                Ir::Asm(op, [dst, lhs, rhs].into())
-            }
-            Asm::Binary(op) => {
-                let [a, b] = args.collect_exact(&self.goos.heap)?;
-                let dst = self.asm_gpr_dst(first)?.0.operand();
-                let lhs = self.asm_gpr_src(a)?.operand();
-                let rhs = self.compile_form(b, false)?;
-                if let Some(n) = rhs.integer() {
-                    let n = if matches!(op, Opcode::Dsubu) {
-                        n.wrapping_neg()
-                    } else {
-                        n
-                    };
-                    let imm = i16::try_from(n).map_err(|_| b.err("immediate out of range"))?;
-                    Ir::Asm(
-                        Opcode::Daddiu,
-                        [dst, lhs, Ee(Operand::Immediate(Immediate::I16(imm)))].into(),
-                    )
-                } else {
-                    let rhs = self.to_gpr(rhs, b)?.0.operand();
-                    Ir::Asm(op, [dst, lhs, rhs].into())
-                }
-            }
-            Asm::Load(opcode) | Asm::Store(opcode) => {
-                let reg = if matches!(op, Asm::Load(_)) {
-                    self.asm_gpr_dst(first)?.0
-                } else {
-                    self.asm_gpr_src(first)?
-                };
-                let base = self.asm_gpr_src(args.next_e(&self.goos.heap)?)?;
-                let offset = if args.ended() {
-                    0
-                } else {
-                    let [arg] = args.collect_exact(&self.goos.heap)?;
-                    self.constant_i64(arg)?
-                        .try_into()
-                        .map_err(|_| arg.err("offset out of range"))?
-                };
-                let imm = Ee(Operand::Immediate(Immediate::AddrOffsetI16(offset)));
-                Ir::Asm(opcode, [reg.operand(), imm, base.operand()].into())
-            }
-            Asm::MoveToCop0 => {
-                let [src] = args.collect_exact(&self.goos.heap)?;
-                let src = self.asm_gpr_src(src)?.operand();
-                match first.symi_e()? {
-                    sym!("cop0") => Ir::Asm(Opcode::Mtbpc, [src].into()),
-                    sym!("dab") => Ir::Asm(Opcode::Mtdab, [src].into()),
-                    sym!("dabm") => Ir::Asm(Opcode::Mtdabm, [src].into()),
-                    name => {
-                        let name = self.goos.st.lookup(name);
-                        let reg = Cop0Reg::from_name(name)
-                            .ok_or_else(|| first.err("unknown cop0 register"))?;
-                        let dst = Ee(Operand::Register(Register::Cop0(reg)));
-                        Ir::Asm(Opcode::Mtc0, [src, dst].into())
-                    }
-                }
-            }
             Asm::BranchZero(condition) | Asm::BranchSign(condition) => {
-                let reg = self.asm_gpr_src(first)?;
+                let reg = self.asm_gpr_src(args.next_e(&self.goos.heap)?)?;
                 if matches!(op, Asm::BranchSign(_)) {
                     let rhs = args.next_e(&self.goos.heap)?;
                     if self.constant_i64(rhs)? != 0 {
@@ -308,11 +321,7 @@ impl FileCompiler<'_> {
                 let condition = condition(reg);
                 let [name] = args.collect_exact(&self.goos.heap)?;
                 let target = self.label_reference(name, form.span_e()?)?;
-                Ir::Branch {
-                    condition,
-                    target,
-                    likely: false,
-                }
+                Ir::branch(condition, target, false)
             }
         };
         self.emit(ir, form)?;

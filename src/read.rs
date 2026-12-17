@@ -234,6 +234,10 @@ fn next_token(source: &str, mut pos: usize) -> Result<Token, ParseError> {
     let next = source.as_bytes().get(pos + 1).copied();
 
     match (c, next) {
+        // A delimiter immediately after #\ is itself the character.
+        (b'#', Some(b'\\')) if source.as_bytes().get(pos + 2).is_some_and(|&c| ends_token(c)) => {
+            tok(TokenKind::Atom, 3)
+        }
         (b'(', _) => tok(TokenKind::OpenParen, 1),
         (b')', _) => tok(TokenKind::CloseParen, 1),
         (b'\'', _) => tok(TokenKind::Quote, 1),
@@ -470,6 +474,18 @@ fn atom_to_object(
         file,
         revision,
     };
+
+    if let Some(name) = atom_str.strip_prefix(r"#\") {
+        let c = match name.as_bytes() {
+            b"space" => b' ',
+            b"tab" => b'\t',
+            b"return" => b'\r',
+            b"newline" => b'\n',
+            [c] => *c,
+            _ => return Err("expected a single ASCII character or a named character"),
+        };
+        return Ok(Object::make_uinteger(u64::from(c), span_ref));
+    }
 
     // integer
     if let Some(i) = atom_to_int(atom_str.as_bytes()) {

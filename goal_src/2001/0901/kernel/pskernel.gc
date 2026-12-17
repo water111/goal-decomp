@@ -1,6 +1,14 @@
-;; Interface to the PlayStation 2's Kernel for debugging
-;; This file interfaces with the kernel
+;; Interface to the PS2's kernel for GOAL's debugger.
+;; This is a bit of a hack and depends on a specific kernel memory layout.
+;; GOAL implements its own debugger directly, seemingly bypassing the standard
+;; EE DECI2 debugging protocol. It does so by patching kernel memory to use
+;; handlers written in GOAL.
+;; This file just implements the patching, letting you install your
+;; own debug, exception, interrupt, and level2 handlers.
+;; There is also a helper to continue executing from an exception.
+;; None of this is used, even in debug mode.
 
+;; The generated inspector prints the three function addresses as decimal integers.
 (deftype lowmemmap (structure)
   ((irq-info-stack  uint32)
    (irq2-info-stack uint32)
@@ -15,9 +23,18 @@
    (dma-tnext       uint32)
    (dma-stack0      uint32)
    (dma-stack1      uint32)
-   (kernel-read-fn  uint32)))
+   (kernel-read-fn  uint32))
+  (:documentation
+    "Kernel memory at #x80000 repurposed by GOAL.
+     This is within the low 1 MB owned by the EE kernel,
+     but user-mode can write to it. Very secure."))
 
 (defconstant *lowmem* (the lowmemmap #x80000))
+
+;; the pairs of functions below allow copy, read, and write to kernel memory.
+;; they work by abusing syscall 102. This syscall runs a function in kernel mode
+;; from table[a0], where &table[0] = 0x0aa0. By selecting `a0` correctly,
+;; we can make it load functions from lowmemmap and run those instead.
 
 (defun kernel-copy-function (unused (src pointer) (dst pointer) (count int))
   "Copy count words from src to dst. count must be positive."
@@ -33,10 +50,12 @@
   (j ra)
   (nop))
 
+;; install function pointer in kernel memory
 (set! (-> *lowmem* kernel-copy-fn) (the uint kernel-copy-function))
 
 (defun kernel-copy-to-kernel-ram (unused (src pointer) (dst pointer) (count int))
-  "Copy count words to kernel memory."
+  "Copy src to dst in kernel mode."
+  ;; run syscall 102 with a0 set so it executes the copy function.
   (m a0 #xe0010000)
   (m a0 (logior a0 #xfd5a))
   (m v1 102)
@@ -44,6 +63,7 @@
   v0)
 
 (defun kernel-write-function (unused (dst pointer) (value uint))
+  "Write value to dst."
   (declare (asm-func))
   (j ra)
   (s.w value dst))
@@ -51,7 +71,7 @@
 (set! (-> *lowmem* kernel-write-fn) (the uint kernel-write-function))
 
 (defun kernel-write (unused (dst integer) (value integer))
-  "Write one word to kernel memory."
+  "Write one word to kernel memory through syscall 102."
   (m a0 #xe0010000)
   (m a0 (logior a0 #xfd5b))
   (m v1 102)
@@ -113,13 +133,15 @@
         (set! exception-handler (kernel-read 0 exception-table))
         (set! syscall-102-handler (kernel-read 0 (+ syscall-table (* 102 4))))
         (let ((hi 0) (lo 0))
+          ;; read out code from syscall 102's handler, which builds
+          ;; the address for the jump table
           (set! hi (kernel-read 0 syscall-102-handler))
           (set! lo (kernel-read 0 (+ syscall-102-handler 16)))
           (let ((upper (logand hi #xffff))
                 (lower (logand lo #xffff)))
             (set! syscall-102-data (+ (ash upper 16) lower))))
 
-        ;; These two vectors jump directly to the handler.
+        ;; read out the address to jump to in the handler.
         (let ((level2-vector-1 0)
               (level2-vector-2 0))
           (let ((jump1 (kernel-read 0 #x80000088))
@@ -143,6 +165,7 @@
           (format 0 "  SYSCALL 102      ~8X~%" syscall-102-handler)
           (format 0 "  SYSCALL 102 data ~8X~%" syscall-102-data)
 
+          ;; verify all data matches what we expect.
           (check-kernel-address valid? irq-table #x80014180)
           (check-kernel-address valid? handler-2 #x80000380)
           (check-kernel-address valid? handler-3 #x800004c0)
@@ -226,18 +249,16 @@
   (nop)
   (nop))
 
-(defun kernel-set-exception-vector ((exception int) handler)
+(defun kernel-set-exception-vector ((exception uint) handler)
   "Install a TLB handler for exceptions 0 through 3, or a common handler otherwise."
-  (if (< (the uint exception) 4)
-      (begin
-        (m v1 13)
-        (syscall 0)
-        (none))
-      (begin
-        (m v1 14)
-        (syscall 0)
-        (none))))
-
+  (cond
+    ((< exception 4)
+     (m v1 13)
+     (syscall 0))
+    (else
+     (m v1 14)
+     (syscall 0))))
+     
 (defun kernel-set-interrupt-vector ((interrupt int) handler)
   "Set the handler for an interrupt."
   (m v1 15)
@@ -257,7 +278,7 @@
 
 (defconstant *default-exception-handler* #x80012ec8)
 
-(defun deinstall-debug-handler ((exception int))
+(defun deinstall-debug-handler ((exception uint))
   "Restore the kernel's original handler for one exception."
   (kernel-set-exception-vector exception *default-exception-handler*)
   #f)

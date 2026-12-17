@@ -150,9 +150,11 @@ struct PendingDefinition {
     value: DefValue,
 }
 
+/// A dependency on a definition. `loc` is where the source names it;
+/// lookups the compiler derives (a value's type, a parent type) have none.
 struct Usage {
     key: DefKey,
-    loc: SpanRef,
+    loc: Option<SpanRef>,
 }
 
 /// Definitions and metadata from an in-progress compilation.
@@ -186,10 +188,10 @@ pub struct DefinitionContext<'a> {
 }
 
 impl DefinitionContext<'_> {
-    fn try_lookup(&mut self, key: DefKey, at: SpanRef) -> Option<&DefValue> {
+    fn try_lookup(&mut self, key: DefKey, loc: Option<SpanRef>) -> Option<&DefValue> {
         // Even a miss can affect the generated code.
         if !self.pending.definitions.contains_key(&key) {
-            self.pending.uses.push(Usage { key, loc: at });
+            self.pending.uses.push(Usage { key, loc });
         }
         self.find(key)
     }
@@ -210,7 +212,7 @@ impl DefinitionContext<'_> {
     fn lookup(&mut self, st: &SymbolTable, key: DefKey, at: SpanRef) -> Result<&DefValue, Error> {
         let defs = self.defs;
         let file = self.pending.file;
-        self.try_lookup(key, at).ok_or_else(|| {
+        self.try_lookup(key, Some(at)).ok_or_else(|| {
             let kind = key.kind();
             let name = st.lookup(key.name());
             if let Some(def) = defs.definitions.get(&key) {
@@ -266,7 +268,7 @@ impl DefinitionContext<'_> {
     }
 
     pub fn try_lookup_constant(&mut self, name: SymId, at: SpanRef) -> Option<Object> {
-        match self.try_lookup(DefKey::Constant(name), at)? {
+        match self.try_lookup(DefKey::Constant(name), Some(at))? {
             DefValue::Constant(value) => Some(*value),
             _ => unreachable!(),
         }
@@ -289,7 +291,7 @@ impl DefinitionContext<'_> {
     }
 
     pub fn try_lookup_macro(&mut self, name: SymId, at: SpanRef) -> Option<ClosureId> {
-        match self.try_lookup(DefKey::Macro(name), at)? {
+        match self.try_lookup(DefKey::Macro(name), Some(at))? {
             DefValue::Macro(value) => Some(*value),
             _ => unreachable!(),
         }
@@ -312,7 +314,7 @@ impl DefinitionContext<'_> {
     }
 
     pub fn try_lookup_global(&mut self, name: SymId, at: SpanRef) -> Option<TypeSpecId> {
-        match self.try_lookup(DefKey::Global(name), at)? {
+        match self.try_lookup(DefKey::Global(name), Some(at))? {
             DefValue::Global(ty) => Some(*ty),
             _ => unreachable!(),
         }
@@ -330,8 +332,8 @@ impl DefinitionContext<'_> {
     }
 
     /// Some(None) means the type is known and has no parent.
-    pub fn try_lookup_type_parent(&mut self, name: SymId, at: SpanRef) -> Option<Option<SymId>> {
-        match self.try_lookup(DefKey::TypeParent(name), at)? {
+    pub fn try_lookup_type_parent(&mut self, name: SymId, loc: Option<SpanRef>) -> Option<Option<SymId>> {
+        match self.try_lookup(DefKey::TypeParent(name), loc)? {
             DefValue::TypeParent(parent) => Some(*parent),
             _ => unreachable!(),
         }
@@ -348,54 +350,54 @@ impl DefinitionContext<'_> {
         self.define(name, DefValue::TypeParent(Some(parent)), at)
     }
 
+    /// Walk up from `name` to the first type that `matches`. Only `name` itself is
+    /// named in the source at `loc`; its ancestors are the compiler's own lookups.
+    ///
+    /// Files that cannot see each other can each declare half of a cycle, so
+    /// cycles are only detected here. Without one, the chain cannot be longer
+    /// than the number of definitions.
     fn find_in_type_chain(
         &mut self,
         mut name: SymId,
-        at: SpanRef,
-        mut matches: impl FnMut(&mut Self, SymId) -> bool,
+        mut loc: Option<SpanRef>,
+        mut matches: impl FnMut(&mut Self, SymId, Option<SpanRef>) -> bool,
     ) -> Result<Option<SymId>, Error> {
-        let mut seen = Vec::new();
-        while !matches(self, name) {
-            let Some(Some(parent)) = self.try_lookup_type_parent(name, at) else {
+        for _ in 0..=self.defs.definitions.len() + self.pending.definitions.len() {
+            if matches(self, name, loc) {
+                return Ok(Some(name));
+            }
+            let Some(Some(parent)) = self.try_lookup_type_parent(name, loc.take()) else {
                 return Ok(None);
             };
-            seen.push(name);
-            if seen.contains(&parent) {
-                return Err(at.err("cyclic type declaration"));
-            }
             name = parent;
         }
-        Ok(Some(name))
+        Err("cyclic type declaration".into())
     }
 
-    pub fn common_ancestor(
-        &mut self,
-        a: SymId,
-        b: SymId,
-        at: SpanRef,
-    ) -> Result<Option<SymId>, Error> {
+    pub fn common_ancestor(&mut self, a: SymId, b: SymId) -> Result<Option<SymId>, Error> {
         if a == b {
             return Ok(Some(a));
         }
         let mut ancestors = Vec::new();
-        self.find_in_type_chain(a, at, |_, ty| {
+        self.find_in_type_chain(a, None, |_, ty, _| {
             ancestors.push(ty);
             ty == b
         })?;
-        self.find_in_type_chain(b, at, |_, ty| ancestors.contains(&ty))
+        self.find_in_type_chain(b, None, |_, ty, _| ancestors.contains(&ty))
     }
 
-    pub fn is_subtype(&mut self, name: SymId, parent: SymId, at: SpanRef) -> Result<bool, Error> {
-        Ok(self.find_in_type_chain(name, at, |_, ty| ty == parent)?.is_some())
+    pub fn is_subtype(&mut self, name: SymId, parent: SymId) -> Result<bool, Error> {
+        Ok(self.find_in_type_chain(name, None, |_, ty, _| ty == parent)?.is_some())
     }
 
     /// Find the nearest visible, complete definition, starting with the type itself.
     pub fn try_lookup_type_or_parent(
         &mut self,
         name: SymId,
-        at: SpanRef,
+        loc: Option<SpanRef>,
     ) -> Result<Option<&Type>, Error> {
-        let found = self.find_in_type_chain(name, at, |defs, ty| defs.try_lookup_type(ty, at).is_some())?;
+        let found =
+            self.find_in_type_chain(name, loc, |defs, ty, loc| defs.try_lookup_type(ty, loc).is_some())?;
         let Some(name) = found else {
             return Ok(None);
         };
@@ -407,8 +409,8 @@ impl DefinitionContext<'_> {
         }
     }
 
-    pub fn try_lookup_type(&mut self, name: SymId, at: SpanRef) -> Option<&Type> {
-        match self.try_lookup(DefKey::Type(name), at)? {
+    pub fn try_lookup_type(&mut self, name: SymId, loc: Option<SpanRef>) -> Option<&Type> {
+        match self.try_lookup(DefKey::Type(name), loc)? {
             DefValue::Type(ty) => Some(ty),
             _ => unreachable!(),
         }
@@ -427,7 +429,7 @@ impl DefinitionContext<'_> {
     }
 
     pub fn try_lookup_function(&mut self, name: SymId, at: SpanRef) -> Option<&FunctionDef> {
-        match self.try_lookup(DefKey::Function(name), at)? {
+        match self.try_lookup(DefKey::Function(name), Some(at))? {
             DefValue::Function(f) => Some(f),
             _ => unreachable!(),
         }
@@ -446,7 +448,7 @@ impl DefinitionContext<'_> {
     }
 
     pub fn try_lookup_inline_function(&mut self, name: SymId, at: SpanRef) -> Option<Object> {
-        match self.try_lookup(DefKey::InlineFunction(name), at)? {
+        match self.try_lookup(DefKey::InlineFunction(name), Some(at))? {
             DefValue::InlineFunction(_, form) => Some(*form),
             _ => unreachable!(),
         }

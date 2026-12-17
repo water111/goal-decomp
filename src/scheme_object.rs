@@ -773,6 +773,14 @@ impl ListIterator {
         matches!(self.p.value, Value::EmptyList)
     }
 
+    pub fn collect_vec(&mut self, heap: &Heap) -> Result<Vec<Object>, Error> {
+        let mut items = Vec::new();
+        while let Some(item) = self.next(heap) {
+            items.push(item?);
+        }
+        Ok(items)
+    }
+
     pub fn collect_exact<const N: usize>(&mut self, heap: &Heap) -> Result<[Object; N], Error> {
         let mut items = [Object::empty_list(); N];
         for slot in &mut items {

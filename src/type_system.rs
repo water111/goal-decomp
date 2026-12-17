@@ -151,6 +151,7 @@ pub struct StructureType {
     pub array_stride: u32,
     pub tag_offset: u8,
     pub dynamic: bool,
+    pub final_type: bool,
     pub fields: Vec<Field>,
     pub process_size: Option<u32>,
 }
@@ -216,6 +217,10 @@ pub struct Type {
 }
 
 impl Type {
+    pub fn is_final(&self) -> bool {
+        matches!(&self.kind, TypeKind::Structure(s) if s.final_type)
+    }
+
     // needed for checking the pairs in keyword params... TODO clean this up??
     pub fn scheme_equal(&self, other: &Self, heap: &Heap) -> bool {
         self.name == other.name
