@@ -13,7 +13,6 @@ use crate::ir::{
 use crate::objectfile::*;
 use crate::regalloc::*;
 use crate::type_system::{BASIC_ALIGNMENT, OBJECT_METHOD_COUNT, PAIR_TAG_OFFSET};
-use std::collections::BTreeMap;
 
 impl Ir {
     fn replace_read(&mut self, ops: &OpcodeTable, from: VRegId, to: VRegId) -> Result<(), String> {
@@ -351,7 +350,7 @@ struct SegmentBuilder<'a> {
     pointers: Vec<(u32, Address)>,
     floats: AllegroHashTable<f32, Vec<ConstantLoad>>,
     integers: AllegroHashTable<i64, Vec<ConstantLoad>>,
-    types: BTreeMap<&'a str, usize>,
+    types: AllegroHashTable<&'a str, TypeLinks>,
     symbols: AllegroHashTable<&'a str, Vec<SymbolLink>>,
 }
 
@@ -365,7 +364,7 @@ impl<'a> SegmentBuilder<'a> {
             pointers: Vec::new(),
             floats: AllegroHashTable::new(),
             integers: AllegroHashTable::new(),
-            types: BTreeMap::new(),
+            types: AllegroHashTable::new(),
             symbols: AllegroHashTable::new(),
         }
     }
@@ -374,19 +373,18 @@ impl<'a> SegmentBuilder<'a> {
         self.segment.data.len() as u32
     }
 
-    fn type_group(&mut self, name: &'a str, methods: u8) -> &mut TypeLinks {
-        let groups = &mut self.segment.types;
-        let index = self.types.entry(name).or_insert_with(|| {
-            groups.push(TypeLinks {
+    fn type_at(&mut self, name: &'a str, methods: u8, offset: u32) {
+        if let Some(group) = self.types.lookup(&name) {
+            assert_eq!(group.num_methods, methods);
+            group.offsets.push(offset);
+        } else {
+            let group = TypeLinks {
                 name: name.into(),
-                offsets: Vec::new(),
+                offsets: vec![offset],
                 num_methods: methods,
-            });
-            groups.len() - 1
-        });
-        let group = &mut groups[*index];
-        assert_eq!(group.num_methods, methods);
-        group
+            };
+            self.types.insert(&name, group);
+        }
     }
 
     fn symbol_link(&mut self, id: SymId, offset_from_st: bool) -> Result<(), String> {
@@ -428,10 +426,7 @@ impl<'a> SegmentBuilder<'a> {
                 return Err("unaligned static object link".into());
             }
             match *link {
-                DataLink::Type(name, methods) => self
-                    .type_group(self.st.lookup(name), methods)
-                    .offsets
-                    .push(pos),
+                DataLink::Type(name, methods) => self.type_at(self.st.lookup(name), methods, pos),
                 DataLink::Symbol(name) => self.symbol_at(pos, name, false)?,
                 DataLink::Pointer(target) => self.pointers.push((pos, target)),
             }
@@ -481,6 +476,9 @@ impl<'a> SegmentBuilder<'a> {
             });
         }
         // Symbol groups follow Allegro iteration order, constant pools use the reverse.
+        for (_, group) in self.types.into_entries() {
+            self.segment.types.push(group);
+        }
         for (name, links) in self.symbols.into_entries() {
             self.segment.symbols.push(SymbolLinks {
                 name: name.into(),
@@ -590,9 +588,7 @@ impl Codegen {
         let data = &mut seg.segment.data;
         data.resize(data.len().next_multiple_of(usize::from(BASIC_ALIGNMENT)), 0);
         let offset = seg.offset();
-        seg.type_group("function", OBJECT_METHOD_COUNT)
-            .offsets
-            .push(offset);
+        seg.type_at("function", OBJECT_METHOD_COUNT, offset);
         seg.segment.data.extend_from_slice(&0u32.to_le_bytes());
         seg.offset()
     }
@@ -929,14 +925,6 @@ impl Codegen {
         for (i, function) in functions.iter_mut().enumerate().rev() {
             let segment = function.segment;
             entries[i] = (segment, self.function(&mut segments[segment], function)?);
-        }
-        // Type groups follow creation order even though objects are emitted in reverse.
-        for obj in objects {
-            for (_, link) in &obj.links {
-                if let DataLink::Type(name, methods) = link {
-                    segments[obj.segment].type_group(st.lookup(*name), *methods);
-                }
-            }
         }
         // Lay out all segments before resolving references between them.
         let mut addresses = vec![(0, 0); objects.len()];

@@ -378,6 +378,15 @@
                     (event (function process int symbol event-message-block object)))
       _type_)))
 
+(defmacro defstate (name types &rest handlers)
+  `(field-set!
+     (define ,name
+       (the (state ,@types)
+            (new 'static 'state
+                 :name ',name :next #f :exit #f :code #f
+                 :trans #f :post #f :enter #f :event #f)))
+     ,@handlers))
+
 (deftype event-message-block (structure)
   ((to         process)
    (from       process)

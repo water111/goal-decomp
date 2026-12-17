@@ -1,0 +1,14 @@
+;; The DGO type here doesn't match the actual DGO file format, likely an old version.
+;; these types are unused.
+
+(deftype dgo-entry (structure)
+  ((offset uint32)
+   (length uint32)))
+
+(deftype dgo-file (basic)
+  ((num-go-files uint32)
+   (total-length uint32)
+   (rsvd         uint32)
+   (data         dgo-entry :inline #t 0))
+  (:dynamic-size #t)
+  (:documentation "DGO file header for an older version"))

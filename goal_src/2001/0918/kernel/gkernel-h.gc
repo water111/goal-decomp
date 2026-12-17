@@ -1,0 +1,482 @@
+;; GOAL Kernel
+;; The GOAL kernel handles allocating processes and switching between them.
+;; See process.md for typical use.
+
+(defconstant *kernel-major-version* 20)
+(defconstant *kernel-minor-version* 0)
+(defconstant *irx-major-version* 2)
+(defconstant *irx-minor-version* 0)
+
+;; stack size for executing process code
+(defconstant DPROCESS_STACK_SIZE (* 14 1024))
+
+;; stack size for temporary threads (much smaller than it could be! fixed in jak3)
+(defconstant PROCESS_STACK_SIZE (* 7 1024))
+
+;; default storage for stack when suspending a process.
+(defconstant PROCESS_STACK_SAVE_SIZE 256)
+
+;; total size for process heap, used to dynamically allocate processes.
+(defconstant PROCESS_HEAP_SIZE (* 1000 1024))
+
+;; address of the end of scratchpad memory
+(defconstant *scratch-memory-top* (the pointer #x70004000))
+
+(defenum process-mask
+  (execute         ;; prevent from running
+   draw            ;; TODO? unused
+   pause           ;; prevent from running when paused
+   menu            ;; prevent from running with debug menu open
+   progress        ;; prevent from running with progress menu open
+   actor-pause     ;; allow entity system to prevent from running when far away
+   sleep           ;; prevent from running until state is changed.
+   sleep-code      ;; do not run code, but run other handlers.
+   process-tree    ;; identifies a process-tree node (no actual process)
+   heap-shrunk     ;; kernel has shrunk this process's heap already
+   going           ;; process going to a new state, next-state is set.
+   movie           ;; prevent from running when in a movie
+   movie-subject   ;; set on silostep, unused otherwise.
+   target          ;; set on target
+   sidekick        ;; set on sidekick
+   crate           ;; set on all crates
+   collectable     ;; set on all collectables
+   enemy           ;; set on all enemies (including things like seagulls)
+   camera          ;; set on all cameras
+   platform        ;; set on all platforms
+   ambient         ;; set on all ambients
+   entity          ;; set on all processes spawned from entities
+   projectile      ;; set on all projectiles
+   attackable      ;; set on anything that can be attacked.
+   death)          ;; set on misty-conveyor, appears unused.
+  :bit-list #t
+  :type uint32)
+
+(defconstant PROCESS_CLEAR_MASK
+  (lognot (process-mask sleep sleep-code process-tree heap-shrunk)))
+
+(deftype-extern process)
+
+(deftype kernel-context (basic)
+  ((prevent-from-run   process-mask) ;; don't run processes with any of these bits set.
+   (require-for-run    process-mask) ;; unused
+   (allow-to-run       process-mask) ;; unused
+   (next-pid           int32)        ;; next unused unique process ID
+   (fast-stack-top     pointer)      ;; scratchpad stack
+   (current-process    process)      ;; currently executing process
+   (relocating-process process)      ;; currently relocating process
+   (relocating-min     int32 :print-as hex) ;; start of process heap memory being relocated
+   (relocating-max     int32 :print-as hex) ;; end of process heap memory being relocated
+   (relocating-offset  int32) ;; how far the memory being relocated is moving
+   (low-memory-message symbol) ;; should we print warnings if low on memory?
+   )
+  (:documentation
+   "Kernel settings and state."))
+
+(deftype-extern cpu-thread)
+
+;; this type is defined in C++ but is redefined here.
+(deftype thread (basic)
+  ((name         symbol)
+   (process      process)
+   (previous     thread)  ;; previous thread that was running before this.
+   (suspend-hook (function cpu-thread none))
+   (resume-hook  (function cpu-thread none))
+   (pc           pointer) ;; program counter
+   (sp           pointer) ;; stack pointer (actual stack)
+   (stack-top    pointer) ;; (actual stack)
+   (stack-size   int32)   ;; (backup stack)
+   )
+  (:documentation
+   "Record for a running or suspended thread.
+   Some threads are temporary, others can be suspended and resume through the hooks")
+  (:methods
+    (defmethod stack-size-set! ((this _type_) (size int))
+      none)
+    (defmethod thread-suspend ((this _type_))
+      none)
+    (defmethod thread-resume ((this _type_))
+      none)))
+
+(deftype cpu-thread (thread)
+  ((rreg  object64 8)
+   (freg  float 6)
+   (stack uint8 0) ;; stack memory (dynamic array)
+   )
+  (:dynamic-size #t)
+  (:documentation
+   "Private implementation detail of thread with room to save context.")
+  (:methods
+    (defmethod new ((alloc symbol) (type-to-make type) (proc process)
+                    (name symbol) (stack-size int) (stack pointer))
+      _type_)))
+
+;; To track processes which move in memory, we keep a reference to a smaller
+;; record that does not move, containing the address of the process, which may change.
+;; This is like a C Process**, or GOAL (pointer process). This is abbreviated ppointer.
+
+(deftype-extern entity-actor)
+
+(deftype process-tree (basic)
+  ((name     basic)
+   (mask     process-mask)
+   ;; tree
+   (parent   (pointer process-tree))
+   (brother  (pointer process-tree))
+   (child    (pointer process-tree))
+
+   ;; a process knows its ppointer
+   (ppointer (pointer process))
+
+   ;; for processes that don't move, they can set their ppointer to &self.
+   (self     process-tree))
+  (:documentation "Process tree node.")
+  (:c-type #t)
+  (:methods
+    (defmethod new ((alloc symbol) (type-to-make type) (name basic))
+      _type_)
+    (defmethod activate ((this _type_) (dest process-tree) (name basic) (stack-top pointer))
+      process-tree)
+    (defmethod deactivate ((this _type_)) none)
+    (defmethod init-from-entity! ((this _type_) (ent entity-actor))
+      none)
+    (defmethod run-logic? ((this _type_)) boolean)
+    (defmethod unused () none)))
+
+(deftype-extern dead-pool)
+(deftype-extern state)
+(deftype-extern event-message-block)
+
+(deftype stack-frame (basic)
+  ((name symbol)
+   (next stack-frame) ;; the outer frame, the caller
+   )
+  (:documentation
+   "Stack frame for dynamic unwinding/cleanup.")
+  (:c-type #t))
+
+;; Connection system allows processes to register themselves with engines.
+;; A process can connect to 0, 1, or more engines.
+;; The engine can then run callbacks on all processes in it.
+;; A process can remove itself from all its engines when it dies.
+
+(deftype connectable (structure)
+  ((next0 connectable)
+   (prev0 connectable)
+   (next1 connectable)
+   (prev1 connectable))
+  (:c-type #t)
+  (:documentation
+   "Linked-list node for processes belonging to an engine.
+    List 0 is the list of engines we belong to, list 1 is the list of processes."))
+
+(deftype process (process-tree)
+  ((pool             dead-pool)    ;; the memory pool we came from, and should return to when we die
+   (status           basic)
+   (pid              int32)        ;; unique process ID
+   (main-thread      cpu-thread)   ;; our suspendable main thread
+   (top-thread       thread)       ;; currently running thread, either main or a temporary.
+   (entity           entity-actor) ;; if created by entity system, the owning actor.
+   (state            state)        ;; if we use the state system, our current state
+
+   ;; the kernel runs the trans, post, and event callbacks
+   (trans-hook       function)
+   (post-hook        function)
+   (event-hook       (function process int symbol event-message-block object))
+
+   (allocated-length int32)   ;; The size of "stack" below.
+   (next-state       state)   ;; if we are "going", the next state to go to.
+   (heap-base        pointer) ;; process heap
+   (heap-top         pointer)
+   (heap-cur         pointer)
+   ;; BUG: this overlay doesn't have enough room and heap.top-cur overlays
+   ;; stack-frame-top.
+   (heap             kheap :inline #t :overlay-at heap-base)
+   (stack-frame-top  stack-frame) ;; top means "closest to current execution"
+   (connection-list  connectable :inline #t) ;; list of engines we're connected to
+   (stack            uint8 0)      ;; memory for fields + process heap
+   )
+  (:documentation
+   "Actual process type. Users are expected to create their own derived classes.")
+  (:c-type #t)
+  (:methods
+    (defmethod new ((alloc symbol) (type-to-make type) (name basic) (stack-size int))
+      _type_))
+  )
+
+(deftype dead-pool (process-tree)
+  ()
+  (:documentation
+   "Process tree node where all children are dead processes that
+   can be allocated by the methods below.")
+  (:methods
+    (defmethod new ((alloc symbol) (type-to-make type) (count int) (stack-size int)
+                    &key (name basic 'dead-pool))
+      _type_)
+    (defmethod get-process ((this _type_) (type-to-make type) (stack-size int))
+      process)
+    (defmethod return-process ((this _type_) (proc process))
+      none)))
+
+(deftype dead-pool-heap-rec (structure)
+  ((process process)
+   (prev    dead-pool-heap-rec)
+   (next    dead-pool-heap-rec))
+  (:documentation
+   "Record for a process inside of a heap that supports relocating the process.
+   This record is owned by the heap itself and won't be moved.
+   These belong to live/dead lists.")
+  (:pad-inline-arrays #f))
+
+(deftype dead-pool-heap (dead-pool)
+  ((allocated-length   int32)  ;; size of heap
+   (compact-time       uint32) ;; unused...
+   (compact-count-targ uint32) ;; number of compactions requested
+   (compact-count      uint32) ;; number of compactions performed
+   (fill-percent       float)  ;; unused
+   (first-gap          dead-pool-heap-rec) ;; the lowest process with a gap in the heap
+   (first-shrink       dead-pool-heap-rec) ;; the lowest process that needs shrinking
+   (heap               kheap :inline #t) ;; our shared heap for processes
+   (alive-list         dead-pool-heap-rec :inline #t) ;; records for processes that are alive
+   (last               dead-pool-heap-rec :overlay-at (-> alive-list prev))
+   (dead-list          dead-pool-heap-rec :inline #t) ;; unused records
+   (process-list       dead-pool-heap-rec :inline #t 0) ;; array of records
+   )
+  (:documentation
+   "Heap of processes supporting dynamic allocation, shrink, relocate/compact, and free.
+    Allocated processes are relocated to avoid fragmentation.
+    This also maintains stationary record objects so the moving processes can
+    have ppointers.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (name basic)
+                    (allocated-length int) (heap-size int))
+      _type_)
+    (defmethod compact ((this _type_) (count int))
+      none)
+    (defmethod shrink-heap ((this _type_) (proc process))
+      _type_)
+    (defmethod churn ((this _type_) (count int))
+      none)
+    (defmethod memory-used ((this _type_))
+      int)
+    (defmethod memory-total ((this _type_))
+      int)
+    (defmethod gap-size ((this _type_) (rec dead-pool-heap-rec))
+      int)
+    (defmethod gap-location ((this _type_) (rec dead-pool-heap-rec))
+      pointer)
+    (defmethod find-gap ((this _type_) (rec dead-pool-heap-rec))
+      dead-pool-heap-rec)
+    (defmethod find-gap-by-size ((this _type_) (size int))
+      dead-pool-heap-rec)
+    (defmethod memory-free ((this _type_))
+      int)
+    (defmethod compact-time ((this _type_))
+      uint)))
+
+(deftype catch-frame (stack-frame)
+  ((sp   int32 :print-as hex)
+   (ra   int32 :print-as hex)
+   (freg float 6)
+   (rreg uint128 8))
+  (:documentation
+   "Stack frame that you can 'throw' back to.
+    Stores the CPU registers at the time of creation to restore execution.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (name symbol)
+                    (func function) (param-block (pointer object64)))
+      object)))
+
+(deftype protect-frame (stack-frame)
+  ((exit (function object)))
+  (:documentation
+   "Stack frame with a cleanup function called on exit.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (func (function object)))
+      protect-frame)))
+
+
+;; The handle is a compact, 64-bit reference to a particular process.
+;; It uses ppointer, to handle the case of a process moving in memory,
+;; and remembers the ID of the process, to reject a different process
+;; reusing the same memory.
+
+(deftype handle (uint64)
+  ((process (pointer process)) ;; set to #f for null.
+   (pid     int32)
+   (u64     uint64 :offset 0 :print-as nothing))
+  (:inspector #t))
+
+(defmacro handle->process (value)
+  "Convert a handle to a process. If the process no longer exists, returns #f."
+  (with-gensyms (the-handle diff)
+    `(rlet ((,the-handle :type handle)
+            (,diff))
+       (m ,the-handle ,value)
+       (sub.w ,diff ,the-handle s7)
+       (and (nonzero? ,diff)
+            (rlet ((pptr :type (pointer process)))
+              (sl.w pptr ,the-handle r0)
+              (let* ((proc (-> pptr))
+                     (resolved (if (= (-> ,the-handle pid) (-> proc pid)) proc))
+                     ;; MATCH: reproduce the unused copy from a2 to v1.
+                     ;; TODO: revisit once we have more rlet use examples.
+                     ;; there is really an unused move here, so this isn't crazy.
+                     (unused resolved))
+                resolved))))))
+
+(defmacro as-process (ppointer)
+  "convert a (pointer process) to a process."
+  ;; unclear why this uses the self field.
+  `(let ((the-pp ,ppointer))
+     (the process-tree (if the-pp (-> the-pp self)))))
+
+(defmacro as-ppointer (proc)
+  "safely get a (pointer process) from a process, returning #f if invalid."
+  `(let ((the-proc ,proc))
+     (if the-proc (-> the-proc ppointer))))
+
+(defmacro ppointer->handle (pproc)
+  "convert a ppointer to a handle. assumes the ppointer is valid."
+  `(let ((the-process (the (pointer process) ,pproc)))
+     (new 'static 'handle :process the-process :pid (-> the-process pid))))
+
+(defmacro process->handle (proc)
+  "convert a process to a handle. if proc is #f, returns a #f handle."
+  `(ppointer->handle (process->ppointer ,proc)))
+
+(defmethod print ((this handle))
+  "print a handle"
+  (if (nonzero? (-> this u64))
+      (format #t "#<handle :process ~A :pid ~D>" (handle->process this) (-> this pid))
+      (format #t "#<handle :process 0 :pid 0>"))
+  this)
+
+(deftype state (protect-frame)
+  ((code  function)
+   (trans (function object))
+   (post  function)
+   (enter function)
+   (event (function process int symbol event-message-block object)))
+  (:documentation
+   "A state is a collection of functions that describe how a process runs.
+    Gameplay code switches between states to execute different behaviors.
+    - code  : long-running main function that is suspended and resumed.
+    - trans : function called prior to resuming code
+    - post  : function called after code is suspended
+    - enter : function called once when entering this state
+    - event : function called to handle incoming events
+    - exit  : function called when switching out of this state, or deactivating the process.
+    A state itself is a protect-frame which runs the exit function when throwing out of it.")
+  (:methods
+    (defmethod new ((allocation symbol)
+                    (type-to-make type)
+                    (name symbol)
+                    (code function)
+                    (trans (function object))
+                    (enter function)
+                    (exit (function object))
+                    (event (function process int symbol event-message-block object)))
+      _type_)))
+
+(defmacro defstate (name types &rest handlers)
+  `(field-set!
+     (define ,name
+       (the (state ,@types)
+            (new 'static 'state
+                 :name ',name :next #f :exit #f :code #f
+                 :trans #f :post #f :enter #f :event #f)))
+     ,@handlers))
+
+(deftype event-message-block (structure)
+  ((to         process)
+   (from       process)
+   (num-params int32)
+   (message    symbol)
+   (param      object64 7))
+  (:documentation
+   "Data sent between processes when sending an event.
+    There's a symbol to identify the message, then 7 64-bit parameters."))
+
+;; Process links and memory usage
+
+(defmacro process-mask? (mask flag)
+  `(logtest? ,mask (process-mask ,flag)))
+
+(defmacro process-mask-set! (mask &rest flags)
+  `(set! ,mask (logior ,mask (process-mask ,@flags))))
+
+(defmacro process-mask-clear! (mask &rest flags)
+  `(set! ,mask (logand (lognot (process-mask ,@flags)) ,mask)))
+
+(defmacro process-stack-used (proc)
+  `(- (the int (-> ,proc top-thread stack-top))
+      (the int (-> ,proc top-thread sp))))
+
+(defmacro process-stack-size (proc)
+  `(-> ,proc main-thread stack-size))
+
+(defmacro process-heap-used (proc)
+  `(- (-> ,proc allocated-length)
+      (- (the int (-> ,proc heap-top)) (the int (-> ,proc heap-cur)))))
+
+(defmacro process-heap-size (proc)
+  `(the int (-> ,proc allocated-length)))
+
+
+(define-extern *vis-boot* boolean)
+
+(define-extern *debug-dead-pool* dead-pool-heap)
+(define-extern *null-process* process)
+(define-extern *active-pool* process-tree)
+(define-extern *listener-process* process)
+(define-extern *listener-function* function)
+(define-extern *debug-draw-pauseable* symbol)
+
+(defun-extern enter-state (arg0 arg1 arg2 arg3 arg4 arg5) object)
+(defun-extern process-disconnect ((proc process)) int)
+(defun-extern change-parent ((this process-tree) (new-parent process-tree)) process-tree)
+
+(defun-extern search-process-tree ((obj process-tree) (func (function process-tree object)))
+  basic)
+
+(defun-extern iterate-process-tree ((this process-tree) (func (function object object))
+                                    (context kernel-context))
+  object)
+
+(defun-extern execute-process-tree ((this process-tree) (func (function object object))
+                                    (context kernel-context))
+  object)
+
+(defmacro process-by-type (type &key (pool '*active-pool*))
+  `(the process
+        (search-process-tree ,pool
+                             (lambda ((proc process-tree))
+                               (eq? (-> proc type) ,type)))))
+
+(defmacro process-not-type (type &key (pool '*active-pool*))
+  `(the process
+        (search-process-tree ,pool
+                             (lambda ((proc process-tree))
+                               (!= (-> proc type) ,type)))))
+
+(defmacro with-process (proc &rest body)
+  "Run body with pp set to proc and restore the previous process."
+  `(protect (pp)
+            (set! pp ,proc)
+            ,@body
+            #f))
+
+(defmacro suspend ()
+  "Yield to the kernel. The suspend hook expects the thread in pp."
+  `(rlet ((th :reg pp :type 'thread))
+     (m th (-> pp top-thread))
+     (mtlo1 th)
+     (m pp (-> th suspend-hook))
+     (jalr ra pp)
+     (mflo1 th)))
+
+(defmacro abandon ()
+  "Return to the kernel without unwinding the current stack."
+  `(begin
+    (j (m ra return-from-thread))
+    (nop)))

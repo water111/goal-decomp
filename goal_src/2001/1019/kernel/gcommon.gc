@@ -1,0 +1,1478 @@
+;; GOAL common library
+
+;;;;;;;;;;;;;;;;;;;;;;
+;; type bootstrapping
+;;;;;;;;;;;;;;;;;;;;;;
+
+;; The type system is bootstrapped in collaboration with the compiler,
+;; which knows about sizes and tagging behavior, but doesn't
+;; know the inheritance hierarchy and methods.
+
+(deftype-extern symbol)
+(deftype-extern type)
+(deftype-extern int)
+(deftype-extern none)
+(deftype-extern function)
+(deftype-extern memory-usage-block)
+(deftype-extern mem-usage-flags)
+
+(deftype object ()
+  ()
+  (:documentation "The root type. 32-bit in memory, 64-bits in registers.")
+  (:methods
+    (defmethod new ((heap symbol) (type type) (size int))
+      _type_)
+    (defmethod delete ((this _type_))
+      none)
+    (defmethod print ((this _type_))
+      _type_)
+    (defmethod inspect ((this _type_))
+      _type_)
+    (defmethod length ((this _type_))
+      int)
+    (defmethod asize-of ((this _type_))
+      int)
+    (defmethod copy ((this _type_) (heap symbol))
+      _type_)
+    (defmethod relocate ((this _type_) (offset int))
+      _type_)
+    (defmethod mem-usage ((this _type_) (block memory-usage-block) (flags mem-usage-flags))
+      _type_))
+  (:c-type #t))
+
+;; Similar to C's void, used when there is no value.
+(deftype none ())
+
+(deftype object64 (object)
+  (:c-type #t)
+  (:documentation
+   "Like object, but 64-bits in memory. Useful when you might store a 64-bit integer."))
+
+(deftype pointer (object)
+  (:c-type #t)
+  (:documentation "32-bit memory address."))
+
+(deftype inline-array (pointer)
+  (:c-type #t)
+  (:documentation "32-bit memory address, points to consecutive instances in memory"))
+
+(deftype number (object)
+  (:c-type #t)
+  (:documentation "parent type for all numbers."))
+
+(deftype float (number)
+  (:c-type #t)
+  (:documentation "32-bit, single precision float."))
+
+(deftype integer (number)
+  (:c-type #t)
+  (:documentation "parent type for all integers."))
+
+(deftype binteger (integer)
+  (:c-type #t)
+  (:documentation "boxed integer, lowest 3 bits are 0."))
+
+(deftype sinteger (integer)
+  (:c-type #t)
+  (:documentation "parent type for all signed integers."))
+
+(deftype uinteger (integer)
+  (:c-type #t)
+  (:documentation "parent type for all unsigned integers."))
+
+(deftype int (sinteger)
+  (:c-type #t)
+  (:documentation "common signed integer type.
+  Loading a signed integer from memory returns this.
+  Has 64-bit semantics until stored."))
+
+(deftype uint (uinteger)
+  (:c-type #t)
+  (:documentation "common unsigned integer type.
+  Loading an unsigned integer from memory returns this.
+  Hash 64-bit semantics until stored."))
+
+;; sized integer types used in memory/types.
+(deftype int8 (sinteger) (:c-type #t))
+(deftype int16 (sinteger) (:c-type #t))
+(deftype int32 (sinteger) (:c-type #t))
+(deftype int64 (sinteger) (:c-type #t))
+(deftype uint8 (uinteger) (:c-type #t))
+(deftype uint16 (uinteger) (:c-type #t))
+(deftype uint32 (uinteger) (:c-type #t))
+(deftype uint64 (uinteger) (:c-type #t))
+
+(deftype int128 (sinteger)
+  (:c-type #t)
+  (:documentation "128-bit signed integer.
+   Unlike smaller ints, remains int128 once loaded from memory,
+   so the compiler can use 128-bit operations."))
+
+(deftype uint128 (uinteger)
+  (:c-type #t)
+  (:documentation "128-bit unsigned integer."))
+
+(deftype char (uint8)
+  (:c-type #t)
+  (:documentation "ASCII character."))
+
+(deftype structure (object)
+  ()
+  (:documentation "parent class for all structures")
+  (:methods
+    (defmethod new ((heap symbol) (type type))
+      _type_))
+  (:c-type #t))
+
+(defconstant *gtype-basic-offset* 4)
+
+(deftype basic (structure)
+  ((type type))
+  (:documentation
+   "parent class for all boxed structures
+    Always 8-byte aligned, but represented as obj+4,
+    lowest 3 bits are #b100, points to the first field after type.")
+  (:c-type #t))
+
+(deftype symbol (basic)
+  ((value object))
+  (:documentation
+   "LISP Symbol type. Symbols are stored in the symbol table,
+    which is effectively a name -> value table. Global variables
+    store their values in symbols, and symbol addresses can be used
+    as interned strings. Use of symbols can be resolved by the linker
+    so accessing symbols involves no runtime hashtable lookup.")
+  (:methods
+    (defmethod new () none))
+  (:c-type #t))
+
+(deftype boolean (symbol)
+  ()
+  (:documentation
+   "Boolean #t or #f. These are plain old symbols, but this type exists
+    to make it more clear when a #f/#t is expected.")
+  (:c-type #t))
+
+(deftype function (basic)
+  ()
+  (:documentation
+   "Function type. This is a boxed type, letting you
+    check if an object is a pointer or not. The function
+    body follows immediately after, so calling a function is
+    simply jumping to the boxed pointer.")
+  (:c-type #t))
+
+(deftype type (basic)
+  ((symbol           symbol)
+   (parent           type)
+   (size             uint16)
+   (psize            uint16)  ;; padded size
+   (heap-base        uint16)  ;; process heap offset
+   (allocated-length uint16)
+   (method-table     function 0))
+  (:dynamic-size #t)
+  (:documentation
+   "Runtime type object. Stores the methods and size.
+    heap-base is used two ways. On a process, the kernel places
+    the heap after the fields of the derived class. heap-base is the length of those fields.
+    On children of inline-array-class, it stores the stride of the array.")
+  (:methods
+    (defmethod new ((heap symbol) (type type) (size int))
+      _type_))
+  (:c-type #t))
+
+(deftype string (basic)
+  ((allocated-length int32)
+   (data             uint8 0))
+  (:dynamic-size #t)
+  (:final #t)
+  (:documentation
+   "String. The string itself is null-terminated like C.
+    Allocated-length stores the size of the data array, which
+    may be longer than the current string.")
+  (:methods
+    (defmethod new ((heap symbol) (type type) (size int) (str string))
+      _type_))
+  (:c-type #t))
+
+(deftype array (basic)
+  ((length           int32)
+   (allocated-length int32)
+   (content-type     type)
+   (data             char 0))
+  (:dynamic-size #t)
+  (:documentation
+   "Boxed array class, useful when you want an array with type information
+    and stored size.")
+  (:methods
+    (defmethod new ((heap symbol) (type type) (content type) (n int)) _type_))
+  (:c-type #t))
+
+(defconstant *gtype-pair-offset* 2)
+
+(deftype pair (object)
+  ((car object)
+   (cdr object))
+  (:documentation
+   "LISP Pair, stores two objects.
+    This is a 8-byte aligned, boxed object, represented as obj+2,
+    so the lowest 3 bits are always #b010")
+  (:methods
+    (defmethod new ((heap symbol) (type type) (car object) (cdr object)) _type_))
+  (:c-type #t))
+
+(deftype kheap (structure)
+  ((base     pointer)
+   (top      pointer)
+   (cur      pointer)
+   (top-base pointer))
+  (:documentation
+   "Kernel heap, supports allocations from top and bottom.
+    Typical allocations go on the bottom, temporary/special allocations may use the top.")
+  (:c-type #t))
+
+(deftype link-block (basic)
+  ((allocated-length int32)
+   (version          int32))
+  (:documentation
+   "Header for link data. This matches the object file layout,
+    but this is currently handled by the C++ klink.cpp linker now.")
+  (:c-type #t))
+
+(deftype vu-function (structure)
+  ((length  int32)
+   (origin  int32)
+   (qlength int32)
+   (data    uint8 0 :align 128))
+  (:documentation
+   "Header for VU micro-mode function")
+  (:c-type #t))
+
+;; TODO: see if we can move this to another file eventually...
+;; also unsure if these flags are right...
+(defenum mem-usage-flags
+  (prototype-data
+   instance-colors
+   tie-geometry-1
+   tie-geometry-2
+   tie-geometry-3
+   include-dead-pools
+   resource-entity
+   resource-ambient
+   resource-camera
+   resource-joint-geo)
+  :bit-list #t :type uint32)
+
+;; C Kernel objects
+
+;; controls if debug segments of object files are loaded.
+(define-extern *debug-segment* symbol)
+;; enable the slower defmethod that correctly handles out-of-order definition of
+;; overriding methods (where 1 defmethod has to change > 1 vtable).
+(define-extern *enable-method-set* int)
+
+(defun-extern malloc ((heap symbol) (size integer)) pointer)
+(defun-extern nothing () none)
+
+;; GOAL linker options
+(defenum link-flag
+  (output-load-msg       ;; inform listener of objects loaded
+   output-load-true-msg  ;; Add true flag to the output message above.
+   execute-login         ;; run initializers of objects
+   print-login           ;; unused debug print of object login
+   force-debug           ;; force loading the debug segment
+   fast-link)            ;; faster link when methods are defined in order
+  :bit-list #t
+  :type int32)
+
+(defun-extern dgo-load ((package string) &key (allocation kheap global)
+                        (flags link-flag (link-flag output-load-msg output-load-true-msg
+                                                    execute-login print-login))
+                        (buffer-size integer #x200000))
+  none)
+
+;;;;;;;;;;;;;;
+;; Macros
+;;;;;;;;;;;;;;
+
+;; these macros are a little gross looking, but they implement a decent portion
+;; of the GOAL language.
+
+;; definition
+
+(defmacro defun (name args &rest body)
+  "Define a function with the given name."
+  (let ((parts (get-docstring body)))
+    `(define ,name (lambda (:name ,name) ,args ,@(first parts))
+       ,@(second parts))))
+
+(defmacro defbehavior (name type args &rest body)
+  "Define a behavior. This is a function that has access to the currently running
+   process, bound to self. type specifies the function type."
+  (let ((parts (get-docstring body)))
+    `(define ,name
+         (lambda (:name ,name :class behavior :type ,type) ,args
+           ,@(first parts))
+       ,@(second parts))))
+
+(defmacro defun-debug (name args &rest body)
+  "Define a function that is only loaded when debug is enabled. Otherwise
+   the function is replaced with nothing."
+  (let ((parts (get-docstring body)))
+    `(if *debug-segment*
+         (define ,name
+             (lambda (:name ,name) ,args
+               (declare (segment debug))
+               ,@(first parts))
+           ,@(second parts))
+         (set! (the function ,name) nothing))))
+
+(defmacro defun-recursive (name return-type parameters &rest body)
+  "Define a function which is recursive. The GOAL compiler must be told
+   the return type in this case."
+  `(begin
+    (defun-extern ,name ,parameters ,return-type)
+    (defun ,name ,parameters ,@body)))
+
+;; bindings
+
+(defmacro let (bindings &rest body)
+  "Bind variables to values."
+  ;; just a macro around lambda!
+  `((lambda ,(map first bindings) ,@body)
+    ,@(map second bindings)))
+
+(defmacro let* (bindings &rest body)
+  "Bind variables to values, scoping each value in sequence so later values can depend on earlier ones."
+  (if (null? bindings)
+      `(begin ,@body)
+      `(let (,(car bindings))
+         (let* ,(cdr bindings) ,@body))))
+
+(defmacro protect (places &rest body)
+  "Save places and restore them on normal exit."
+  (if (null? places)
+      `(begin ,@body)
+      (let ((place (car places))
+            (saved (gensym))
+            (result (gensym)))
+        `(let ((,saved ,place))
+           (let ((,result (protect ,(cdr places) ,@body)))
+             (set! ,place ,saved)
+             ,result)))))
+
+;; control flow
+
+(defmacro return (x)
+  "Return the value from the current function"
+  `(return-from #f ,x))
+
+;; loops
+
+(defmacro loop (&rest body)
+  "Loop body forever."
+  (with-gensyms (reloop)
+    `(begin
+      (label ,reloop)
+      ,@body
+      (goto ,reloop)
+      ;; TODO: is this #f part of goto like branch?
+      #f)))
+
+(defmacro do (bindings termination &rest body)
+  "Scheme do loop with parallel initializers and step expressions."
+  (let* ((initializers (map (lambda (b) (list (car b) (cadr b))) bindings))
+         (stepped (filter (lambda (b) (not (null? (cddr b)))) bindings))
+         (steps (map (lambda (b) (list (gensym) (car b) (caddr b))) stepped)))
+    `(let ,initializers
+       (while (not ,(car termination))
+         ,@body
+         ;; Evaluate all steps before assigning any loop variable.
+         (let ,(map (lambda (s) (list (car s) (caddr s))) steps)
+           ,@(map (lambda (s) `(set! ,(cadr s) ,(car s))) steps)
+           (none)))
+       ,@(cdr termination))))
+
+(defmacro do* (bindings termination &rest body)
+  "Scheme do loop with sequential initializers and step expressions."
+  (let ((initializers (map (lambda (b) (list (car b) (cadr b))) bindings))
+        (stepped (filter (lambda (b) (not (null? (cddr b)))) bindings)))
+    `(let* ,initializers
+       (while (not ,(car termination))
+         ,@body
+         ,@(map (lambda (b) `(set! ,(car b) ,(caddr b))) stepped))
+       ,@(cdr termination))))
+
+(defmacro while (test &rest body)
+  "While loop."
+  (with-gensyms (reloop check)
+    `(begin
+      (goto ,check)
+      (label ,reloop)
+      ,@body
+      (label ,check)
+      (branch ,test ,reloop))))
+
+(defmacro until (test &rest body)
+  "Until loop. The body is evaluated before the test."
+  (with-gensyms (reloop)
+    `(begin
+      (label ,reloop)
+      ,@body
+      (branch (not ,test) ,reloop))))
+
+(defmacro dotimes (binding &rest body)
+  "Evaluate body with a counter going from 0 to end-1.
+   For example:
+   (dotimes (i 3)
+     ;; runs three times with i = 0, 1, 2
+     )"
+  `(let ((,(car binding) 0))
+     (while (< ,(car binding) ,(car (cdr binding)))
+       ,@body
+       (+! ,(car binding) 1))
+     ,@(if (null? (cdr (cdr binding)))
+           (list #f)
+           (cdr (cdr binding)))))
+
+(defmacro countdown (binding &rest body)
+  "Count down from the initial value minus one through zero."
+  `(let ((,(car binding) ,(cadr binding)))
+     (while (nonzero? ,(car binding))
+       (+! ,(car binding) -1)
+       ,@body)
+     ,@(if (null? (cddr binding))
+           (list #f)
+           (cddr binding))))
+
+;; branching conditions
+
+(defmacro when (condition &rest body)
+  `(if ,condition (begin ,@body)))
+
+(defmacro unless (condition &rest body)
+  `(if (not ,condition) (begin ,@body)))
+
+(defmacro if (condition true-case &rest false-case)
+  (if (> (length false-case) 1)
+      (error "if accepts at most one false case")
+      #f)
+  (if (null? false-case)
+      `(cond (,condition ,true-case))
+      `(cond (,condition ,true-case)
+             (else ,(car false-case)))))
+
+(defmacro case-impl (value clauses quote-symbols)
+  (with-gensyms (test-value)
+    (let ((test (lambda (key)
+                  (if (and quote-symbols (type? 'symbol key))
+                      `(= ,test-value ',key)
+                      `(= ,test-value ,key)))))
+      `(let ((,test-value ,value))
+         (cond
+           ,@(map (lambda (clause)
+                    (let ((keys (car clause))
+                          (body (cdr clause)))
+                      (cond
+                        ((eq? keys 'else) clause)
+                        ((not (type? 'pair keys)) `(,(test keys) ,@body))
+                        ((null? (cdr keys)) `(,(test (car keys)) ,@body))
+                        (else `((or ,@(map test keys)) ,@body)))))
+                  clauses))))))
+
+(defmacro case (value &rest clauses)
+  "Match a literal key or a list of keys."
+  `(case-impl ,value ,clauses #t))
+
+(defmacro typecase (value &rest clauses)
+  "Match the type of a basic against one or more type names."
+  `(case-impl (-> ,value type) ,clauses #f))
+
+;; tests
+
+(defmacro null? (value)
+  "Test whether value is the empty list."
+  `(= ,value '()))
+
+(defmacro pair? (value)
+  "Test whether value is a pair."
+  ;; Shift the pair tag bit into the sign bit.
+  `(< (ash (the int ,value) 62) 0))
+
+(defmacro symbol? (value)
+  "Is this basic a symbol?"
+  `(eq? (-> ,value type) symbol))
+
+(defmacro type= (value type)
+  "Test the exact runtime type of a basic."
+  `(eq? (-> ,value type) ,type))
+
+
+;; pairs
+
+(defmacro cons (first rest)
+  "Allocate a pair on the global heap."
+  `(new 'global 'pair ,first ,rest))
+
+(defmacro caar (p)
+  `(car (car ,p)))
+
+(defmacro cadr (p)
+  `(car (cdr ,p)))
+
+;; math/bits
+
+(defmacro &- (a b)
+  `(- (the int ,a) (the int ,b)))
+
+(defmacro &-! (place offset)
+  `(set! ,place (&+ ,place (- ,offset))))
+
+(defmacro 1+ (value)
+  `(+ ,value 1))
+
+(defmacro 1- (value)
+  `(- ,value 1))
+
+(defmacro +! (place inc)
+  `(set! ,place (+ ,place ,inc)))
+
+(defmacro logior! (place value)
+  `(set! ,place (logior ,place ,value)))
+
+(defmacro logtest? (value mask)
+  "Check if any bits in mask are set in value."
+  `(nonzero? (logand ,value ,mask)))
+
+(defmacro &+! (place value)
+  `(set! ,place (&+ ,place ,value)))
+
+(defmacro align (value alignment)
+  "Round an integer up to a power-of-two boundary."
+  (with-gensyms (mask)
+    `(let ((,mask (- ,alignment)))
+       (logand ,mask (+ ,value (- ,alignment 1))))))
+
+(defmacro align& (address alignment)
+  "Round an address up to a power-of-two boundary."
+  `(the pointer (align (the int ,address) ,alignment)))
+
+(defmacro align16 (x)
+  "Round up to the nearest multiple of 16."
+  `(align ,x 16))
+
+(defmacro bit-list-enum->string (type value stream)
+  "Print the names of set bits from high to low."
+  (with-gensyms (bits)
+    `(let ((,bits ,value))
+       ,@(map (lambda (name)
+                `(when (= (logand (,type ,name) ,bits) (,type ,name))
+                   (format ,stream ,(string-append (symbol->string name) " "))))
+              (get-enum-vals type)))))
+
+;; assembly
+
+(defmacro break ()
+  "Trap with an unaligned load."
+  `(begin
+    (l.w r0 r0 2)
+    0))
+
+(defmacro unroll (count &rest body)
+  "Repeat body count times."
+  (let ((result '()))
+    (while (> count 0)
+      (set! result (append body result))
+      (set! count (- count 1)))
+    `(begin ,@result (none))))
+
+;; Allocation
+
+(defmacro new-with-method (allocation quoted-type &rest args)
+  "Call the the new method directly, bypassing compiler's
+   handling of new special form. This is useful for forwarding
+   the allocation argument to a new within a new."
+  (let ((type (cadr quoted-type)))
+    `((method ,type new) ,allocation ,type ,@args)))
+
+(defmacro object-new (&rest size)
+  "Allocate storage for an object. Must be called in the new method."
+  (if (not (eq? (current-method-name) 'new))
+      (error "object-new requires a new method")
+      #f)
+  (if (> (length size) 1)
+      (error "object-new accepts at most one size")
+      #f)
+  ;; call the new method of object, which handles allocation.
+  `(the ,(current-method-type)
+        ((method object new)
+         (current-function-param 0)
+         (current-function-param 1)
+         ,(if (null? size)
+              '(the int (-> (current-function-param 1) size))
+              `(the int ,(car size))))))
+
+
+;; misc
+
+(defmacro &-> (value &rest accessors)
+  "Get the address of a field."
+  `(& (-> ,value ,@accessors)))
+
+
+(defmacro field-set! (object &rest fields)
+  "Evaluate object once, assign fields in order and return it."
+  (with-gensyms (obj)
+    (let ((sets '()))
+      (while (not (null? fields))
+        (if (null? (cdr fields))
+            (error "expected a value after field name")
+            #f)
+        (let ((field (keyword->symbol (car fields))))
+          (set! sets `(,@sets (set! (-> ,obj ,field) ,(cadr fields)))))
+        (set! fields (cddr fields)))
+      `(let ((,obj ,object))
+         ,@sets
+         ,obj))))
+
+(defmacro with-method-set (options &rest body)
+  "Temporarily allow out-of-order method definitions."
+  `(begin
+    (+! *enable-method-set* ,(car options))
+    ,@body
+    (+! *enable-method-set* (- ,(car options)))
+    (none)))
+
+(defmacro msg-err (message &rest args)
+  `(format 0 ,(string-append "ERROR: " message) ,@args))
+
+(defmacro msg-warn (message &rest args)
+  `(format 0 ,(string-append "WARNING: " message) ,@args))
+
+
+;; Actual code starts here.
+
+(defun identity ((x object))
+  "Return x."
+  x)
+
+(defun 1/ ((x float))
+  "Floating point reciprocal."
+  (/ 1.0 x))
+
+;; Wrappers around builtin operations so you can
+;; use them like functions.
+
+(defun + ((a int) (b int))
+  "Add integers"
+  (+ a b))
+
+(defun - ((a int) (b int))
+  "Subtract integers"
+  (- a b))
+
+(defun * ((a int) (b int))
+  "Multiply integers"
+  (* a b))
+
+(defun / ((a int) (b int))
+  "Divide integers"
+  (/ a b))
+
+(defun ash ((a int) (b int))
+  "Arithmetic shift. Positive for left shift, negative for right."
+  (ash a b))
+
+(defun mod ((a int) (b int))
+  "EE's div remainder."
+  (mod a b))
+
+(defun rem ((a int) (b int))
+  "EE's div remainder."
+  (rem a b))
+
+(defun abs ((a int))
+  "Take the absolute value of an integer."
+  (abs a))
+
+(defun min ((a int) (b int))
+  "Get the minimum of two integers."
+  (min a b))
+
+(defun max ((a int) (b int))
+  "Get the max of two integers."
+  (max a b))
+
+(defun logior ((a int) (b int))
+  "Bitwise inclusive OR of two integers."
+  (logior a b))
+
+(defun logand ((a int) (b int))
+  "Bitwise AND of two integers."
+  (logand a b))
+
+(defun lognor ((a int) (b int))
+  "Bitwise NOR of two integers."
+  (lognor a b))
+
+(defun logxor ((a int) (b int))
+  "Bitwise exclusive OR of two integers."
+  (logxor a b))
+
+(defun lognot ((a int))
+  "Flip all 64 bits of an integer."
+  (lognot a))
+
+(defun false-func ()
+  "Return false."
+  #f)
+
+(defun true-func ()
+  "Return true."
+  #t)
+
+;; Set up format from C, which exports it as _format.
+;; Calls to format can take extra arguments after the format string.
+(define-extern _format function)
+(define format _format)
+(defun-extern method-set! ((owner type) (id integer) (method function)) object)
+
+;;;;;;;;;;;;;;;;;;;;;
+;; standard types
+;;;;;;;;;;;;;;;;;;;;;
+
+(deftype vec4s (uint128)
+  ((x float)
+   (y float)
+   (z float)
+   (w float))
+  (:inspector #t)
+  (:documentation
+   "Four floats packed into a 128-bit integer"))
+
+(defmethod print ((this vec4s))
+  (format #t "#<vector ~F ~F ~F ~F @ #x~X>" (-> this x) (-> this y) (-> this z) (-> this w) this)
+  this)
+
+(deftype bfloat (basic)
+  ((data float))
+  (:documentation "boxed float"))
+
+(defmethod print ((this bfloat))
+  (format #t "~f" (-> this data))
+  this)
+
+(defmethod asize-of ((this type))
+  "Get the size in memory of a type"
+  ;; BUG: size calculation here is wrong, should use
+  ;; (size-of type) == 20, not 28 here.
+  (logand #xfffffff0 (+ (* 4 (-> this allocated-length)) 28 15)))
+
+;;;;;;;;;;;;;;;;;
+;; type system
+;;;;;;;;;;;;;;;;;
+
+(defun basic-type? ((value basic) (parent-type type))
+  "Does value's type inherit from parent?"
+  (let ((current-type (-> value type))
+        (root-type object))
+    (until (= current-type root-type)
+      (if (= current-type parent-type)
+          (return #t))
+      (set! current-type (-> current-type parent)))))
+
+(defun type-type? ((child-type type) (parent-type type))
+  "Is child-type a parent-type?"
+  (let ((root-type object))
+    (until (or (= child-type root-type) (zero? child-type))
+      (if (= child-type parent-type)
+          (return #t))
+      (set! child-type (-> child-type parent)))))
+
+
+(defun find-parent-method ((child-type type) (method-id int))
+  "Find the first implementation of this method in a parent type that differs,
+   allowing you to access the original method that you have overriden."
+  (let ((original-method (-> child-type method-table method-id)))
+    ;; MATCH: current-method is used in loop condition and initialized inside the loop,
+    ;; This is very rare in GOAL code, so I suspect it could be a manual branch.
+    (label reloop)
+    (if (= child-type object)
+        (return nothing))
+    (set! child-type (-> child-type parent))
+    (let ((current-method (-> child-type method-table method-id)))
+      ;; Stop when reaching a pure virtual method
+      (if (zero? current-method)
+          (return nothing))
+      (branch (= current-method original-method) reloop)
+      current-method)))
+
+;;;;;;;;;;;;;;;
+;; list & pair
+;;;;;;;;;;;;;;;
+
+(defun ref ((list object) (index int))
+  "Return the list element at index."
+  (dotimes (count index)
+    ;; avoid ee short loop bug
+    (nop!)
+    (nop!)
+    (set! list (cdr list)))
+  (car list))
+
+(defmethod length ((this pair))
+  "Count the pairs in a list."
+  (cond
+    ((null? this)
+     0)
+    (else
+     (do* ((cursor (cdr this) (cdr cursor))
+           (length 1))
+          ((not (and (not (null? cursor)) (pair? cursor))) length)
+       (+! length 1)))))
+
+(defmethod asize-of ((this pair))
+  "Return the size of a pair in bytes."
+  (the int (-> pair size)))
+
+(defun last ((list object))
+  "Return the final pair in a list."
+  (do ((cursor list (cdr cursor)))
+      ((null? (cdr cursor)) cursor)
+    ;; avoid ee short loop bug
+    (nop!)
+    (nop!)))
+
+(defun member ((item object) (list object))
+  "Iterate the list to find item, tail beginning with item, #f if not found."
+  (do ((cursor list (cdr cursor)))
+      ((or (null? cursor) (= (car cursor) item))
+       (if (not (null? cursor))
+           cursor))))
+
+(defun-extern name= ((a basic) (b basic)) symbol)
+
+(defun nmember ((item basic) (list object))
+  "Iterate the list to find item with the given name, #f if not found."
+  (while (not (or (null? list) (name= (the basic (car list)) item)))
+    (set! list (cdr list)))
+  (if (not (null? list))
+      list))
+
+(defun assoc ((key object) (entries object))
+  "Return the entry whose car equals key, or false when no entry matches."
+  (do ((cursor entries (cdr cursor)))
+      ((or (null? cursor) (= (caar cursor) key))
+       (if (not (null? cursor))
+           (car cursor)))))
+
+(defun assoce ((key object) (entries object))
+  "Find an association entry, also accepting an else key as a fallback."
+  (do ((cursor entries (cdr cursor)))
+      ((or (null? cursor) (= (caar cursor) key)
+           (= (caar cursor) 'else))
+       (if (not (null? cursor))
+           (car cursor)))))
+
+(defun nassoc ((item-name string) (entries object))
+  "Find an association entry. List key may be an object or an alias list.
+   Accepts both strings and symbols for item-name and entry keys"
+  (while (not (or (null? entries)
+                  (let ((key (caar entries)))
+                    (if (pair? key)
+                        (nmember item-name key)
+                        (name= (the basic key) item-name)))))
+    (set! entries (cdr entries)))
+  (if (not (null? entries))
+      (car entries)))
+
+(defun nassoce ((item-name string) (entries object))
+  "Find a named association entry, also accepting a single else key.
+   Like nassoc, accepts strings and symbols, and list keys that are
+   themselves lists of acceptable keys."
+  (while (not (or (null? entries)
+                  (let ((key (caar entries)))
+                    (if (pair? key)
+                        (nmember item-name key)
+                        (or (name= (the basic key) item-name) (= key 'else))))))
+    (set! entries (cdr entries)))
+  (if (not (null? entries))
+      (car entries)))
+
+(defun append! ((front object) (back object))
+  "Attach back to the final pair of front."
+  (cond
+    ((null? front) back)
+    (else
+     (let ((cursor front))
+       (while (not (null? (cdr cursor)))
+         (nop!)
+         (nop!)
+         (set! cursor (cdr cursor)))
+       (if (not (null? cursor))
+           (let ((new-tail (set! (cdr cursor) back)))
+             new-tail))
+       front))))
+
+(defun delete! ((item object) (list object))
+  "Remove the first list element equal to item."
+  (the pair
+       (cond
+         ((= item (car list)) (cdr list))
+         (else
+          (let ((previous list)
+                (cursor (cdr list)))
+            (while (not (or (null? cursor) (= (car cursor) item)))
+              (set! previous cursor)
+              (set! cursor (cdr cursor)))
+            (if (not (null? cursor))
+                (set! (cdr previous) (cdr cursor))))
+          list))))
+
+(defun delete-car! ((item object) (list object))
+  "Remove the first list element whose car equals item."
+  (cond
+    ((= item (car (car list))) (cdr list))
+    (else
+     (let ((previous list)
+           (cursor (cdr list)))
+       (while (not (or (null? cursor) (= (caar cursor) item)))
+         (set! previous cursor)
+         (set! cursor (cdr cursor)))
+       (if (not (null? cursor))
+           (set! (cdr previous) (cdr cursor))))
+     list)))
+
+(defun insert-cons! ((entry object) (entries object))
+  "Insert an association entry, replacing an entry with the same key."
+  (let ((updated (delete-car! (car entry) entries)))
+    (cons entry updated)))
+
+(defun sort ((list pair) (compare-func (function object object object)))
+  "Bubble sort in place. compare-func can either return a signed integer where sign
+   determines comparison result, or #f/#t. Due to the ambiguity, returning an
+   integer that happens to be the address of #t makes the result wrong."
+  (let ((unsorted-count -1))
+    (while (nonzero? unsorted-count)
+      (set! unsorted-count 0)
+      (let ((cursor list))
+        (while (not (or (null? (cdr cursor))
+                        (not (pair? (cdr cursor)))))
+          (let* ((first (car cursor))
+                 (second (cadr cursor))
+                 (comparison (compare-func first second)))
+            (when (and (or (not comparison)
+                           (> (the int comparison) 0))
+                       ;; don't let #t trigger the unsorted check.
+                       (!= comparison #t))
+              (+! unsorted-count 1)
+              (set! (car cursor) second)
+              (let ((assigned (set! (cadr cursor) first)))
+                assigned)))
+          (set! cursor (the pair (cdr cursor))))
+        #f)))
+  list)
+
+;; Arrays
+
+(deftype inline-array-class (basic)
+  ((length           int32)
+   (allocated-length int32)
+   (storage          uint8 0 :align 128 :print-as nothing))
+  (:dynamic-size #t)
+  (:documentation
+   "Class to wrap an inline-array of objects into a basic.
+    This allows you to have an inline array of structures where a basic is required,
+    like a process heap.
+    The stride of the array is stashed in the type object itself, in heap-base.")
+  (:methods
+    (defmethod new ((heap symbol) (type type) (count int)) _type_)))
+
+(defmethod new inline-array-class ((allocation symbol) (type-to-make type) (count int))
+  "Allocate an inline array with count elements."
+  (let ((this (object-new
+               (the int (+ (-> type-to-make size)
+                           (* (the uint count) (-> type-to-make heap-base)))))))
+    (when (nonzero? this)
+      (set! (-> this length) count)
+      (set! (-> this allocated-length) count))
+    this))
+
+(defmethod length ((this inline-array-class))
+  "Return the current length. Not the allocated capacity."
+  (-> this length))
+
+(defmethod asize-of ((this inline-array-class))
+  "Return the size in memory of this object."
+  (the int (+ (-> this type size)
+              (the uint (* (-> this allocated-length)
+                           (the int (-> this type heap-base)))))))
+
+(defmethod new array ((allocation symbol) (type-to-make type) (content-type type) (count int))
+  "Allocate an array containing count elements of content-type."
+  (let ((this (object-new
+               (the int
+                    (+ (-> type-to-make size)
+                       (* count
+                          (if (type-type? content-type number)
+                              (the int (-> content-type size))
+                              4)))))))
+    (set! (-> this allocated-length) count)
+    (set! (-> this length) count)
+    (set! (-> this content-type) content-type)
+    this))
+
+(defmethod print ((this array))
+  "Print an array. Supports integers, floats, and basics."
+  (format #t "#(")
+  (cond
+    ((type-type? (-> this content-type) integer)
+     (case (-> this content-type symbol)
+       (int32
+        (dotimes (i (-> this length))
+          (format #t (if (zero? i) "~D" " ~D") (-> (the (array int32) this) i))))
+       (uint32
+        (dotimes (i (-> this length))
+          (format #t (if (zero? i) "~D" " ~D") (-> (the (array uint32) this) i))))
+       (int64
+        (dotimes (i (-> this length))
+          (format #t (if (zero? i) "~D" " ~D") (-> (the (array int64) this) i))))
+       (uint64
+        (dotimes (i (-> this length))
+          (format #t (if (zero? i) "#x~X" " #x~X") (-> (the (array uint64) this) i))))
+       (int8
+        (dotimes (i (-> this length))
+          (format #t (if (zero? i) "~D" " ~D") (-> (the (array int8) this) i))))
+       (uint8
+        (dotimes (i (-> this length))
+          (format #t (if (zero? i) "~D" " ~D") (-> (the (array uint8) this) i))))
+       (int16
+        (dotimes (i (-> this length))
+          (format #t (if (zero? i) "~D" " ~D") (-> (the (array int16) this) i))))
+       (uint16
+        (dotimes (i (-> this length))
+          (format #t (if (zero? i) "~D" " ~D") (-> (the (array uint16) this) i))))
+       ((uint128 int128)
+        (dotimes (i (-> this length))
+          (format #t (if (zero? i) "#x~X" " #x~X") (-> (the (array uint128) this) i))))
+       (else
+        (dotimes (i (-> this length))
+          (format #t (if (zero? i) "~D" " ~D") (-> (the (array int32) this) i))))))
+    ((= (-> this content-type) float)
+     (dotimes (i (-> this length))
+       ;; MATCH: float loading.
+       (if (zero? i)
+           (format #t "~f" (-> (the (array int32) this) i))
+           (format #t " ~f" (-> (the (array int32) this) i)))))
+    (else
+     (dotimes (i (-> this length))
+       (if (zero? i)
+           (format #t "~A" (-> (the (array object) this) i))
+           (format #t " ~A" (-> (the (array object) this) i))))))
+  (format #t ")")
+  this)
+
+(defmethod inspect ((this array))
+  "Inspect an array, including its contents. Supports integers, floats, and basics."
+  (format #t "[~8x] ~A~%" this (-> this type))
+  (format #t "~Tallocated-length: ~D~%" (-> this allocated-length))
+  (format #t "~Tlength: ~D~%" (-> this length))
+  (format #t "~Tcontent-type: ~A~%" (-> this content-type))
+  (format #t "~Tdata[~D]: @ #x~X~%" (-> this allocated-length) (-> this data))
+  (cond
+    ((type-type? (-> this content-type) integer)
+     (case (-> this content-type symbol)
+       (int32
+        (dotimes (i (-> this length))
+          (format #t "~T  [~D] ~D~%" i (-> (the (array int32) this) i))))
+       (uint32
+        (dotimes (i (-> this length))
+          (format #t "~T  [~D] ~D~%" i (-> (the (array uint32) this) i))))
+       (int64
+        (dotimes (i (-> this length))
+          (format #t "~T  [~D] ~D~%" i (-> (the (array int64) this) i))))
+       (uint64
+        (dotimes (i (-> this length))
+          (format #t "~T  [~D] #x~X~%" i (-> (the (array uint64) this) i))))
+       (int8
+        (dotimes (i (-> this length))
+          (format #t "~T  [~D] ~D~%" i (-> (the (array int8) this) i))))
+       (uint8
+        ;; BUG: uint8 printed as int8
+        (dotimes (i (-> this length))
+          (format #t "~T  [~D] ~D~%" i (-> (the (array int8) this) i))))
+       (int16
+        (dotimes (i (-> this length))
+          (format #t "~T  [~D] ~D~%" i (-> (the (array int16) this) i))))
+       (uint16
+        (dotimes (i (-> this length))
+          (format #t "~T  [~D] ~D~%" i (-> (the (array uint16) this) i))))
+       ((int128 uint128)
+        (dotimes (i (-> this length))
+          (format #t "~T  [~D] #x~X~%" i (-> (the (array uint128) this) i))))
+       (else
+        (dotimes (i (-> this length))
+          (format #t "~T  [~D] ~D~%" i (-> (the (array int32) this) i))))))
+    ((= (-> this content-type) float)
+     (dotimes (i (-> this length))
+       (format #t "~T  [~D] ~f~%" i (-> (the (array float) this) i))))
+    (else
+     (dotimes (i (-> this length))
+       (format #t "~T  [~D] ~A~%" i (-> (the (array object) this) i)))))
+  this)
+
+(defmethod length ((this array))
+  "Return the active element count."
+  (-> this length))
+
+(defmethod asize-of ((this array))
+  "Return the size of this object in memory."
+  (the int
+       (+ (-> array size)
+          (* (-> this allocated-length)
+             (if (type-type? (-> this content-type) number)
+                 (the int (-> this content-type size))
+                 4)))))
+
+;; Memory operations
+
+(defun mem-copy! ((destination pointer) (source pointer) (byte-count int))
+  "Copy byte-count bytes in ascending address order and return destination."
+  (let ((result destination))
+    (dotimes (index byte-count)
+      (set! (-> (the (pointer uint8) destination))
+            (-> (the (pointer uint8) source)))
+      (&+! destination 1)
+      (&+! source 1))
+    result))
+
+(defun qmem-copy<-! ((destination pointer) (source pointer) (byte-count int))
+  "Copy aligned quadwords in ascending order, rounding byte-count up to 16."
+  (let ((result destination))
+    (countdown (remaining (/ (+ byte-count 15) 16))
+               (set! (-> (the (pointer uint128) destination))
+                     (-> (the (pointer uint128) source)))
+               (&+! destination 16)
+               (&+! source 16))
+    result))
+
+(defun qmem-copy->! ((destination pointer) (source pointer) (byte-count int))
+  "Copy aligned quadwords in descending order, rounding byte-count up to 16."
+  (let ((result destination))
+    (let* ((quad-count (/ (+ byte-count 15) 16))
+           (destination-end (&+ destination (* quad-count 16)))
+           (source-end (&+ source (* quad-count 16))))
+      (countdown (remaining quad-count)
+                 (&+! destination-end -16)
+                 (&+! source-end -16)
+                 (set! (-> (the (pointer uint128) destination-end))
+                       (-> (the (pointer uint128) source-end)))))
+    result))
+
+(defun mem-set32! ((destination pointer) (word-count integer) (value int))
+  "Fill word-count words with value and return destination."
+  (let ((result destination))
+    (dotimes (index word-count)
+      (set! (-> (the (pointer int32) destination)) value)
+      (&+! destination 4)
+      (nop!))
+    result))
+
+(defun mem-or! ((destination pointer) (source pointer) (byte-count int))
+  "Bitwise-or source bytes into destination and return destination."
+  (let ((result destination))
+    (dotimes (index byte-count)
+      (logior! (-> (the (pointer uint8) destination))
+               (-> (the (pointer uint8) source)))
+      (&+! destination 1)
+      (&+! source 1))
+    result))
+
+(defun quad-copy! ((dst pointer) (src pointer) (count int))
+  "Copy aligned quadwords in ascending order, four at a time."
+  (rlet ((dcur :type pointer)
+         (scur :type pointer)
+         (rem0)
+         (rem)
+         (q0)
+         (q1)
+         (q2)
+         (q3)
+         (tail))
+    (aop-align 64)
+
+    (sub rem0 count 4) ;; remaining after first 4-qw body
+    (m dcur dst)
+    (b.lt rem0 0 copy-tail)
+    (m scur src)
+
+    (label copy-loop)
+    (nop)               (l.q q0 scur)
+    (nop)               (l.q q1 scur 16)
+    (sub count count 4) (l.q q2 scur 32)
+    (add dcur dcur 64)  (l.q q3 scur 48)
+    (add scur scur 64)  (s.q q0 dcur -64)
+    (sub rem count 4)   (s.q q1 dcur -48)
+    (nop)               (s.q q2 dcur -32)
+    (b.ge rem 0 copy-loop)
+    (s.q q3 dcur -16)
+
+    ;; handle the remainder 1, 2, 3, or 0
+    (label copy-tail)
+    (unroll 4
+      (b.z count copy-done)
+      (l.q tail scur)
+      (add scur scur 16)
+      (add dcur dcur 16)
+      (sub count count 1)
+      (s.q tail dcur -16))
+
+    (label copy-done)
+    (none)))
+
+(defun-recursive fact int ((number int))
+  "Return the factorial of number. Demo of recursive functions."
+  (if (= number 1)
+      1
+      (* number (fact (+ number -1)))))
+
+;; Printing helpers
+
+;; read by format implementation to set the tab indent.
+(define *print-column* (the binteger 0))
+
+(defun print ((object object))
+  "Print a boxed object without a trailing newline.
+   Supports basics, pairs, and bintegers."
+  ((method object print) object))
+
+(defun printl ((object object))
+  "Print a boxed object followed by a newline.
+   Supports basics, pairs, and bintegers."
+  (let ((value object))
+    ((method value print) value))
+  (format #t "~%")
+  object)
+
+(defun inspect ((object object))
+  "Print a detailed representation of a boxed object.
+   Supports basics, pairs, and bintegers."
+  ((method object inspect) object))
+
+;; trick: we want to use methods to print/inspect things, since the compiler
+;; can pick the right method for a non-boxed object. But, methods are lower
+;; priority than functions. Create a macro (which is high priority than functions)
+;; which calls the method to fix this.
+(defmacro print (obj)
+  (with-gensyms (value)
+    `(let ((,value ,obj))
+       ((method ,value print) ,value))))
+
+(defmacro inspect (obj)
+  (with-gensyms (value)
+    `(let ((,value ,obj))
+       ((method ,value inspect) ,value))))
+
+(defun-debug mem-print ((data (pointer uint32)) (word-count int))
+  "Print addresses and hexadecimal words in rows of four."
+  (dotimes (current-qword (/ word-count 4))
+    (format 0 "~X: ~X ~X ~X ~X~%"
+            (&-> data (* current-qword 4))
+            (-> data (* current-qword 4))
+            (-> data (+ (* current-qword 4) 1))
+            (-> data (+ (* current-qword 4) 2))
+            (-> data (+ (* current-qword 4) 3)))))
+
+;; unused. Unknown purpose.
+(define *trace-list* '())
+
+(defun print-tree-bitmask ((bits int) (count int))
+  "Print tree-drawing characters given a bitmask of which columns need a |"
+  (dotimes (index count)
+    (if (not (logtest? bits 1))
+        (format #t "    ")
+        (format #t "|   "))
+    (set! bits (the int (ash (the uint bits) -1)))))
+
+(defun breakpoint-range-set! ((debug-control uint) (break-address uint) (address-mask uint))
+  "Configure the EE data-address breakpoint registers."
+  (m.c0 cop0 debug-control)
+  (m.c0 dab break-address)
+  (m.c0 dabm address-mask)
+  (none))
+
+;; PS2 devkit memory is 128 MB
+(defconstant END_OF_MEMORY (the pointer #x8000000))
+
+;; symbol table is centered around the s7 register, which stores #f.
+(defconstant SYMBOL_TABLE_START_OFFSET -32768)
+(defconstant SYMBOL_TABLE_END_OFFSET 32768)
+
+(defconstant SYM_TO_STRING_OFFSET #xff38)
+
+(defmacro symbol->string (sym)
+  "Look up the name of a symbol in the string table."
+  `(-> (the (pointer string) (+ SYM_TO_STRING_OFFSET (the int ,sym)))))
+
+(defmacro start-of-symbol-table ()
+  "Return the address at the start of the symbol table"
+  `(&+ (the pointer #f) SYMBOL_TABLE_START_OFFSET))
+
+(defmacro end-of-symbol-table ()
+  "Return the address at the end of the symbol table"
+  `(&+ (the pointer #f) SYMBOL_TABLE_END_OFFSET))
+
+(defun-recursive valid? symbol ((this object) (expected-type type) (name basic)
+                                (allow-false basic) (print-dest object))
+  "Check that this is a valid object of expected-type.
+   Name is used for errors, or can be #f to suppress error prints.
+   If allow-false is true, then object can be #f.
+   If expected-type is false, then check for a 4-byte aligned address in GOAL memory.
+   This function is used to verify loaded objects for obvious issues."
+  (let ((in-goal-memory
+         (and (>= (the pointer this) (start-of-symbol-table))
+              (< (the pointer this) END_OF_MEMORY))))
+    (cond
+      ((not expected-type)
+       (cond
+         ((nonzero? (logand (the int this) 3))
+          (if name
+              (format print-dest
+                      "ERROR: object #x~X ~S is not a valid object (misaligned)~%"
+                      this name))
+          #f)
+         ((not in-goal-memory)
+          (if name
+              (format print-dest
+                      "ERROR: object #x~X ~S is not a valid object (bad address)~%"
+                      this name))
+          #f)
+         (else
+          #t)))
+      ((and allow-false (not this))
+       ;; accept #f if allow-false is true.
+       #t)
+      (else
+       (cond
+         ((= expected-type structure)
+          ;; plain structures have no runtime type tag.
+          ;; check for 16-byte alignment and valid pointer.
+          (cond
+            ((nonzero? (logand (the int this) 15))
+             (if name
+                 (format print-dest
+                         "ERROR: object #x~X ~S is not a valid object of type '~A' (misaligned)~%"
+                         this name expected-type))
+             #f)
+            ((or (not in-goal-memory) (< (the pointer this) (end-of-symbol-table)))
+             ;; structures shouldn't be in the symbol table or outside GOAL.
+             (if name
+                 (format print-dest
+                         "ERROR: object #x~X ~S is not a valid object of type '~A' (bad address)~%"
+                         this name expected-type))
+             #f)
+            (else
+             #t)))
+         ((= expected-type pair)
+          ;; check tag/alignment
+          (cond
+            ((!= (logand (the int this) 7) *gtype-pair-offset*)
+             (if name
+                 (format print-dest
+                         "ERROR: object #x~X ~S is not a valid object of type '~A' (misaligned)~%"
+                         this name expected-type))
+             #f)
+            ((not in-goal-memory)
+             ;; the empty pair is in the symbol table, this passes for any valid address.
+             (if name
+                 (format print-dest
+                         "ERROR: object #x~X ~S is not a valid object of type '~A' (bad address)~%"
+                         this name expected-type))
+             #f)
+            (else
+             #t)))
+         ((= expected-type binteger)
+          (cond
+            ;; check tag
+            ((zero? (logand (the int this) 7))
+             #t)
+            (else
+             (if name
+                 (format print-dest
+                         "ERROR: object #x~X ~S is not a valid object of type '~A' (misaligned)~%"
+                         this name expected-type))
+             #f)))
+         ;; otherwise, assume basic. Check tag
+         ((!= (logand (the int this) 7) *gtype-basic-offset*)
+          (if name
+              (format print-dest
+                      "ERROR: object #x~X ~S is not a valid object of type '~A' (misaligned)~%"
+                      this name expected-type))
+          #f)
+         ;; check valid pointer. Symbols are basics and live in the symbol table.
+         ((not in-goal-memory)
+          (if name
+              (format print-dest
+                      "ERROR: object #x~X ~S is not a valid object of type '~A' (bad address)~%"
+                      this name expected-type))
+          #f)
+         ;; we'll later recursively call valid? like (valid? (-> obj type) type ...)
+         ;; avoid recursively checking type's type and handle this explicitly
+         ((and (= expected-type type) (!= (type-of this) type))
+          ;; A type object must itself have runtime type type.
+          (if name
+              (format print-dest
+                      "ERROR: object #x~X ~S is not a valid object of type '~A' (invalid type #x~X)~%"
+                      this
+                      name
+                      expected-type
+                      (type-of this)))
+          #f)
+         (else
+          ;; check the type field holds a type (unless we're a type)
+          (cond
+            ((and (!= expected-type type) (not (valid? (type-of this) type #f #t 0)))
+             (if name
+                 (format print-dest
+                         "ERROR: object #x~X ~S is not a valid object of type '~A' (invalid type #x~X)~%"
+                         this
+                         name
+                         expected-type
+                         (type-of this)))
+             #f)
+            ;; do runtime type check.
+            ((not (type-type? (type-of this) expected-type))
+             (if name
+                 (format print-dest
+                         "ERROR: object #x~X ~S is not a valid object of type '~A' (is type '~A' instead)~%"
+                         this
+                         name
+                         expected-type
+                         (type-of this)))
+             #f)
+            ;; check address for symbol being in the symbol table
+            ((= expected-type symbol)
+             (cond
+               ((>= (the pointer this) (end-of-symbol-table))
+                (if name
+                    (format print-dest
+                            "ERROR: object #x~X ~S is not a valid object of type '~A' (not in symbol table)~%"
+                            this
+                            name
+                            expected-type))
+                #f)
+               (else
+                #t)))
+            ;; all other basics should be outside.
+            ((< (the pointer this) (end-of-symbol-table))
+             (if name
+                 (format print-dest
+                         "ERROR: object #x~X ~S is not a valid object of type '~A' (inside symbol table)~%"
+                         this
+                         name
+                         expected-type))
+             #f)
+            (else
+             #t))))))))
+
+(none)

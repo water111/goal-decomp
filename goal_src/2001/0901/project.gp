@@ -11,3 +11,10 @@
   ("dgo-h" "gcommon")
   ("gstate" "gkernel" "gkernel-h" "gcommon")
   )
+
+(library engine
+         ("types-h" kernel)
+         ("vu1-macros" kernel)
+         (library math
+                  ("math" kernel)
+                  ))

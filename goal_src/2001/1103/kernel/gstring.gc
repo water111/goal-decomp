@@ -1,0 +1,452 @@
+;; GOAL strings, console buffers, and argument parsing.
+
+(defmethod length ((this string))
+  "Return the number of characters, not counting null-terminator."
+  (let ((cursor (-> this data)))
+    (while (nonzero? (-> cursor 0))
+      (nop!)
+      (nop!)
+      (nop!)
+      (&+! cursor 1))
+    (&- cursor (-> this data))))
+
+(defmethod asize-of ((this string))
+  "get the size of this object in bytes."
+  (+ (-> string size) 1 (-> this allocated-length)))
+
+(defun copy-string<-string ((dst string) (src string))
+  "Copy src and its null terminator into dst without checking capacity."
+  (let ((dst-ptr (-> dst data))
+        (src-ptr (-> src data)))
+    (while (nonzero? (-> src-ptr 0))
+      (set! (-> dst-ptr 0) (-> src-ptr 0))
+      (&+! dst-ptr 1)
+      (&+! src-ptr 1))
+    (set! (-> dst-ptr 0) 0)
+    dst))
+
+(defmethod new string ((allocation symbol) (type-to-make type) (size int) (other string))
+  "Allocate a string with at least size bytes, copying other when supplied."
+  (cond
+    (other
+     (let* ((desired-size (max (length other) size))
+            (new-string (object-new (+ (-> type-to-make size) 1 desired-size))))
+       (set! (-> new-string allocated-length) desired-size)
+       (copy-string<-string new-string other)))
+    (else
+     (let ((new-string (object-new (+ (-> type-to-make size) 1 size))))
+       (set! (-> new-string allocated-length) size)
+       new-string))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;
+;; String comparison
+;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(defun string= ((str-a string) (str-b string))
+  "Return true when two non-null GOAL strings contain the same bytes."
+  (let ((a-ptr (-> str-a data))
+        (b-ptr (-> str-b data)))
+    (when (or (zero? str-a) (zero? str-b))
+      (return #f))
+    (while (and (nonzero? (-> a-ptr 0)) (nonzero? (-> b-ptr 0)))
+      (when (!= (-> a-ptr 0) (-> b-ptr 0))
+        (return #f))
+      (&+! a-ptr 1)
+      (&+! b-ptr 1))
+    (and (zero? (-> a-ptr 0)) (zero? (-> b-ptr 0)))))
+
+(defun string-charp= ((str string) (charp (pointer uint8)))
+  "Return true when a GOAL string and null-terminated byte string contain the same bytes."
+  (let ((str-ptr (-> str data)))
+    (while (and (nonzero? (-> str-ptr 0)) (nonzero? (-> charp 0)))
+      (when (!= (-> str-ptr 0) (-> charp 0))
+        (return #f))
+      (&+! str-ptr 1)
+      (&+! charp 1))
+    (and (zero? (-> str-ptr 0)) (zero? (-> charp 0)))))
+
+(defun name= ((left basic) (right basic))
+  "Compare strings or symbols by name."
+  (cond
+    ((= left right)
+     #t)
+    ((and (type= left string) (type= right string))
+     (string= (the string left) (the string right)))
+    ((and (type= left string) (symbol? right))
+     (string= (the string left) (symbol->string right)))
+    ((and (type= right string) (symbol? left))
+     (string= (the string right) (symbol->string left)))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;
+;; String copying
+;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(defun copyn-string<-charp ((str string) (charp (pointer uint8)) (len int))
+  "Copy exactly len bytes from a C string and append a null terminator."
+  (let ((str-ptr (-> str data)))
+    (dotimes (i len)
+      (set! (-> str-ptr 0) (-> charp 0))
+      (&+! str-ptr 1)
+      (&+! charp 1))
+    (set! (-> str-ptr 0) 0)
+    str))
+
+(defun string<-charp ((str string) (charp (pointer uint8)))
+  "Copy a null-terminated byte string into a GOAL string without checking capacity."
+  (let ((str-ptr (-> str data)))
+    (while (nonzero? (-> charp 0))
+      (set! (-> str-ptr 0) (-> charp 0))
+      (&+! str-ptr 1)
+      (&+! charp 1))
+    (set! (-> str-ptr 0) 0)
+    str))
+
+(defun charp<-string ((charp (pointer uint8)) (str string))
+  "Copy a GOAL string and its null terminator into a byte buffer."
+  (let ((str-ptr (-> str data)))
+    (while (nonzero? (-> str-ptr 0))
+      (set! (-> charp 0) (-> str-ptr 0))
+      (&+! charp 1)
+      (&+! str-ptr 1)))
+  (set! (-> charp 0) 0)
+  (none))
+
+(defun copy-charp<-charp ((dst (pointer uint8)) (src (pointer uint8)))
+  "Copy a null-terminated byte string and return its destination terminator."
+  (while (nonzero? (-> src 0))
+    (set! (-> dst 0) (-> src 0))
+    (&+! dst 1)
+    (&+! src 1))
+  (set! (-> dst 0) 0)
+  dst)
+
+(defun cat-string<-string ((a string) (b string))
+  "Append b to a without checking capacity."
+  (let ((a-ptr (-> a data))
+        (b-ptr (-> b data)))
+    (while (nonzero? (-> a-ptr 0))
+      (nop!)
+      (nop!)
+      (nop!)
+      (&+! a-ptr 1))
+    (while (nonzero? (-> b-ptr 0))
+      (set! (-> a-ptr 0) (-> b-ptr 0))
+      (&+! a-ptr 1)
+      (&+! b-ptr 1))
+    (set! (-> a-ptr 0) 0)
+    a))
+
+(defun catn-string<-charp ((a string) (b (pointer uint8)) (len int))
+  "Append exactly len bytes from b to a and add a null terminator."
+  (let ((a-ptr (-> a data)))
+    (while (nonzero? (-> a-ptr 0))
+      (nop!)
+      (nop!)
+      (nop!)
+      (&+! a-ptr 1))
+    (dotimes (i len)
+      (set! (-> a-ptr 0) (-> b 0))
+      (&+! a-ptr 1)
+      (&+! b 1))
+    (set! (-> a-ptr 0) 0)
+    a))
+
+(defun cat-string<-string_to_charp ((a string) (b string) (end-ptr (pointer uint8)))
+  "Append bytes from b through end-ptr inclusive, stopping earlier at b's null terminator.
+   Return the new terminator."
+  (let ((b-ptr (-> b data))
+        (a-ptr (-> a data)))
+    (while (nonzero? (-> a-ptr 0))
+      (nop!)
+      (nop!)
+      (nop!)
+      (&+! a-ptr 1))
+    (while (and (>= (the int end-ptr) (the int b-ptr)) (nonzero? (-> b-ptr 0)))
+      (set! (-> a-ptr 0) (-> b-ptr 0))
+      (&+! a-ptr 1)
+      (&+! b-ptr 1))
+    (set! (-> a-ptr 0) 0)
+    a-ptr))
+
+(defun append-character-to-string ((str string) (char uint8))
+  "Append one byte and a new null terminator without checking capacity."
+  (let ((str-ptr (-> str data)))
+    (while (nonzero? (-> str-ptr 0))
+      (nop!)
+      (nop!)
+      (nop!)
+      (&+! str-ptr 1))
+    (set! (-> str-ptr 0) char)
+    (set! (-> str-ptr 1) 0))
+  (none))
+
+(defun charp-basename ((charp (pointer uint8)))
+  "Return the bytes after the final slash or backslash, or the original pointer when neither
+   occurs."
+  (let ((ptr charp))
+    (while (nonzero? (-> ptr 0))
+      (&+! ptr 1))
+    (while (< (the int charp) (the int ptr))
+      (&-! ptr 1)
+      (when (or (= (-> ptr 0) #\/) (= (-> ptr 0) #\\))
+        (return (&-> ptr 1)))))
+  charp)
+
+(defun clear ((str string))
+  "Make a string empty and return it."
+  (set! (-> str data 0) 0)
+  str)
+
+;;;;;;;;;;;;;;;;;;;;;;;;;
+;; String ordering
+;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; BUG: these string comparisons are a little broken.
+;; ex: (string<? "asd" "asdf") = #f
+;;     (string<? "asdf" "asd") = #f
+;; these comparisons do not properly order strings.
+
+(defun string<? ((a string) (b string))
+  "String ordering for sorting or similar"
+  (let ((len (min (length a) (length b))))
+    (dotimes (i len)
+      (cond
+        ((< (-> a data i) (-> b data i))
+         (return #t))
+        ((< (-> b data i) (-> a data i))
+         (return #f))))
+    #f))
+
+(defun string>? ((a string) (b string))
+  "String ordering for sorting or similar"
+  (let ((len (min (length a) (length b))))
+    (dotimes (i len)
+      (cond
+        ((< (-> a data i) (-> b data i))
+         (return #f))
+        ((< (-> b data i) (-> a data i))
+         (return #t))))
+    #f))
+
+(defun string<=? ((a string) (b string))
+  "String ordering for sorting"
+  (let ((len (min (length a) (length b))))
+    (dotimes (i len)
+      (cond
+        ((< (-> a data i) (-> b data i))
+         (return #t))
+        ((< (-> b data i) (-> a data i))
+         (return #f))))
+    #t))
+
+(defun string>=? ((a string) (b string))
+  "String ordering for sorting."
+  (let ((len (min (length a) (length b))))
+    (dotimes (i len)
+      (cond
+        ((< (-> a data i) (-> b data i))
+         (return #f))
+        ((< (-> b data i) (-> a data i))
+         (return #t))))
+    #t))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; String argument parsing
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; temporary string for argument functions
+(define *string-tmp-str* (new 'global 'string 128 (the string #f)))
+
+(defun string-skip-to-char ((cursor (pointer uint8)) (char uint))
+  "Return the first occurrence of char, or the null terminator when it is absent."
+  (while (and (nonzero? (-> cursor 0)) (!= (-> cursor 0) char))
+    (&+! cursor 1))
+  cursor)
+
+(defun string-cat-to-last-char ((base-str string) (append-str string) (char uint))
+  "Append append-str through its final occurrence of char, or append nothing when char is
+   absent."
+  (let ((end-of-append (&+ (-> append-str data) -1))
+        (location-of-char (string-skip-to-char (-> append-str data) char)))
+    (when (= (-> location-of-char 0) char)
+      (until (!= (-> location-of-char 0) char)
+        (set! end-of-append location-of-char)
+        (set! location-of-char (string-skip-to-char (&-> location-of-char 1) char))))
+    (cat-string<-string_to_charp base-str append-str end-of-append)))
+
+(defmacro is-whitespace-char? (c)
+  "Is it space, tab, carriage return, or newline?"
+  `(or (= ,c #\space) (= ,c #\tab) (= ,c #\return) (= ,c #\newline)))
+
+(defmacro not-whitespace-char? (c)
+  `(and (!= ,c #\space) (!= ,c #\tab)
+        (!= ,c #\return) (!= ,c #\newline)))
+
+(defun string-skip-whitespace ((cursor (pointer uint8)))
+  "Return the first byte not containing whitespace."
+  (while (and (nonzero? (-> cursor 0)) (is-whitespace-char? (-> cursor 0)))
+    (&+! cursor 1))
+  cursor)
+
+(defun string-suck-up! ((str string) (location (pointer uint8)))
+  "Remove every byte before location by moving the remaining suffix to the start of str."
+  (when (!= location (-> str data))
+    (let ((str-ptr (-> str data)))
+      (while (nonzero? (-> location 0))
+        (set! (-> str-ptr 0) (-> location 0))
+        (&+! str-ptr 1)
+        (&+! location 1))
+      (set! (-> str-ptr 0) 0)
+      (none)))
+  #f)
+
+(defun string-strip-leading-whitespace! ((str string))
+  "Remove whitespace from the start of a string."
+  (let ((content-start (string-skip-whitespace (-> str data))))
+    (string-suck-up! str content-start))
+  #f)
+
+(defun string-strip-trailing-whitespace! ((str string))
+  "Remove whitespace from the end of a string."
+  (when (nonzero? (length str))
+    (let* ((data (-> str data))
+           (ptr (&+ data (1- (length str)))))
+      (while (and (>= (the int ptr) (the int (-> str data))) (is-whitespace-char? (-> ptr 0)))
+        (&-! ptr 1))
+      (set! (-> ptr 1) 0)
+      (none)))
+  #f)
+
+(defun string-strip-whitespace! ((str string))
+  "Remove whitespace from both ends of a string."
+  (string-strip-trailing-whitespace! str)
+  (string-strip-leading-whitespace! str)
+  #f)
+
+(defun string-get-arg!! ((a-str string) (arg string))
+  "Remove and copy the first whitespace-delimited argument. Quoted arguments may contain
+   whitespace."
+  (let ((arg-word-start (string-skip-whitespace (-> arg data)))
+        (arg-start (the (pointer uint8) #f)))
+    (cond
+      ((= (-> arg-word-start 0) #\")
+       (let ((arg-end (&-> arg-word-start 1)))
+         (set! arg-start arg-end)
+         (while (and (nonzero? (-> arg-end 0)) (!= (-> arg-end 0) #\"))
+           (&+! arg-end 1))
+         (copyn-string<-charp a-str arg-start (&- arg-end arg-start))
+         (when (= (-> arg-end 0) #\")
+           (&+! arg-end 1))
+         (let ((next-arg (string-skip-whitespace arg-end)))
+           (string-suck-up! arg next-arg)
+           (return #t))))
+      ((nonzero? (-> arg-word-start 0))
+       (set! arg-start arg-word-start)
+       (while (and (nonzero? (-> arg-word-start 0))
+                   (not-whitespace-char? (-> arg-word-start 0)))
+         (&+! arg-word-start 1))
+       (copyn-string<-charp a-str arg-start (&- arg-word-start arg-start))
+       (let ((next-arg (string-skip-whitespace arg-word-start)))
+         (string-suck-up! arg next-arg)
+         (return #t)))))
+  #f)
+
+(defun string->int ((str string))
+  "Parse a decimal, #x hexadecimal, or #b binary integer. Parsing stops at the first invalid
+   digit."
+  (let ((str-ptr (-> str data))
+        (result 0)
+        (negate #f))
+    (cond
+      ((= (-> str-ptr 0) #\#)
+       (let ((next-char-1 (&-> str-ptr 1)))
+         (cond
+           ((or (= (-> next-char-1 0) #\x) (= (-> next-char-1 0) #\X))
+            (let ((next-char-2 (&-> next-char-1 1)))
+              (when (= (-> next-char-2 1) #\-)
+                (set! negate #t)
+                (&+! next-char-2 1))
+              (while (or (and (>= (-> next-char-2 0) #\0) (>= #\9 (-> next-char-2 0)))
+                         (and (>= (-> next-char-2 0) #\A) (>= #\F (-> next-char-2 0)))
+                         (and (>= (-> next-char-2 0) #\a) (>= #\f (-> next-char-2 0))))
+                (cond
+                  ((and (>= (-> next-char-2 0) #\A) (>= #\F (-> next-char-2 0)))
+                   (set! result (+ (* result 16) (- 10 #\A) (-> next-char-2 0))))
+                  ((and (>= (-> next-char-2 0) #\a) (>= #\f (-> next-char-2 0)))
+                   (set! result (+ (* result 16) (- 10 #\a) (-> next-char-2 0))))
+                  (else
+                   (set! result (+ (* result 16) (- #\0) (-> next-char-2 0)))))
+                (&+! next-char-2 1))))
+           ((or (= (-> next-char-1 0) #\b) (= (-> next-char-1 0) #\B))
+            (let ((binary-cursor (&-> next-char-1 1)))
+              (while (and (>= (-> binary-cursor 0) #\0) (>= #\1 (-> binary-cursor 0)))
+                (set! result (+ (* result 2) (- #\0) (-> binary-cursor 0)))
+                (&+! binary-cursor 1)))))))
+      (else
+       (when (= (-> str-ptr 1) #\-)
+         (set! negate #t)
+         (&+! str-ptr 1))
+       (while (and (>= (-> str-ptr 0) #\0) (>= #\9 (-> str-ptr 0)))
+         (set! result (+ (* 10 result) (- #\0) (-> str-ptr 0)))
+         (&+! str-ptr 1))))
+    (cond
+      (negate
+       (- result))
+      (else
+       result))))
+
+(defun string->float ((str string))
+  (format 0 "string->float left as an excersize for the reader~%")
+  0.0)
+
+(defun string-get-int32!! ((result (pointer int32)) (args string))
+  "Consume the next argument, parse it as an integer, and store it in result."
+  (cond
+    ((string-get-arg!! *string-tmp-str* args)
+     (set! (-> result 0) (string->int *string-tmp-str*))
+     #t)
+    (else #f)))
+
+(defun string-get-float!! ((result (pointer float)) (args string))
+  "Consume the next argument, parse it as a float, and store it in result."
+  (cond
+    ((string-get-arg!! *string-tmp-str* args)
+     (set! (-> result 0) (string->float *string-tmp-str*))
+     #t)
+    (else #f)))
+
+(defun string-get-flag!! ((result (pointer symbol)) (in string) (first-flag string) (second-flag string))
+  "Consume the next argument when it matches either flag; store true for first-flag and
+   false for second-flag."
+  (cond
+    ((string-get-arg!! *string-tmp-str* in)
+     (cond
+       ((or (string= *string-tmp-str* first-flag) (string= *string-tmp-str* second-flag))
+        (set! (-> result 0) (string= *string-tmp-str* first-flag))
+        #t)
+       (else #f)))
+    (else #f)))
+
+;;;;;;;;;;;;;;;;;;;;;
+;; Globals
+;;;;;;;;;;;;;;;;;;;;;
+
+;; The *stdcon* buffer holds text to be printed to the screen for debugging.
+;; Under the hood, there are actually two buffers: *stdcon1* and *stdcon0*
+
+;; The *stdcon0* buffer is the default and is cleared on each frame.
+;; The *stdcon1* buffer is cleared only if the game is unpaused. This keeps text
+;; on screen for game objects, even when the game is paused and their logic does not run.
+
+;; The kernel takes care of setting *stdcon* to one of these two buffers as needed.
+
+(define *debug-draw-pauseable* #f)
+
+(define *stdcon0* (new 'global 'string 16384 (the string #f)))
+
+(define *stdcon1* (new 'global 'string 16384 (the string #f)))
+
+(define *stdcon* *stdcon0*)
+
+;; shared temporary strings.
+(define *temp-string* (new 'global 'string 256 (the string #f)))

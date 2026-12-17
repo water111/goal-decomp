@@ -1,0 +1,16 @@
+
+(defmacro square (x)
+  "x * x"
+  (with-gensyms (value)
+    (let ((,value ,x))
+      (* ,value ,value))))
+
+(defun truncate ((x float))
+  "Truncate x toward zero, returning a float
+   containing an integer."
+  (declare (inline))
+  (the float (the int x)))
+
+(defun integral? ((x float))
+  "Is x an integer?"
+  (= (truncate x) x))

@@ -1,0 +1,11 @@
+;; Shared engine types
+
+(deftype time-frame (int64)
+  ()
+  (:documentation
+   "64-bit time counter."))
+
+(deftype part-id (uint32)
+  ()
+  (:documentation
+   "Index in particle table."))

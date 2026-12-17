@@ -1,0 +1,157 @@
+;; State system
+
+;; Users define "states" for a certain process type, which contain
+;; functions that the process executes.
+;; The special feature of states is that you can jump from one state to another with go,
+;; immediately leaving the current state without running the code below go.
+
+;; Full details on how each state handler function works:
+
+;; Exit: Called on state exit or process deactivation.
+;;       You can rely on this always running.
+;; Enter: Called on state entry with arguments, expected to return.
+;; Trans: Called before code, expected to return.
+;; Code: Called for the first time with arguments, expected to suspend.
+;;       Resumed on each frame. Returning deactivates the process.
+;; Post: Called after code suspends.
+
+;; You can `go` from any of these state handlers and it will immediately
+;; return and stop executing the state. Except for post, which is allowed
+;; to complete. This is useful for putting "must-run" logic in post.
+
+
+(defmethod new state ((allocation symbol) (type-to-make type) (name symbol)
+                      (code function) (trans (function object)) (enter function)
+                      (exit (function object))
+                      (event (function process int symbol event-message-block object)))
+  "Create a new state."
+  (let ((this (object-new)))
+    (set! (-> this name) name)
+    (set! (-> this next) #f)
+    (set! (-> this exit) exit)
+    (set! (-> this code) code)
+    (set! (-> this trans) trans)
+    (set! (-> this post) #f)
+    (set! (-> this enter) enter)
+    (set! (-> this event) event)
+    this))
+
+(defun inherit-state ((child state) (parent state))
+  "Inherit handlers from parent to child."
+  (set! (-> child exit) (-> parent exit))
+  (set! (-> child code) (-> parent code))
+  (set! (-> child trans) (-> parent trans))
+  (set! (-> child post) (-> parent post))
+  (set! (-> child enter) (-> parent enter))
+  (set! (-> child event) (-> parent event))
+  child)
+
+(defmethod print ((this state))
+  (format #t "#<~A ~A @ #x~X>" (-> this type) (-> this name) this)
+  this)
+
+(defun enter-state (arg0 arg1 arg2 arg3 arg4 arg5)
+  "Implementation of go, requires the target state in (-> pp next-state).
+   There's a lot of special cases to defer the actual logic until its
+   a normal execution of the process."
+  (declare (no-gp))
+  ;; wake up the process!
+  (process-mask-clear! (-> pp mask) sleep sleep-code)
+  ;; flag until the go completes...
+  (process-mask-set! (-> pp mask) going)
+  (cond
+    ((= (-> pp status) 'initialize)
+     ;; (go) happened in process initialization.
+     ;; on the next run of this process, we'll enter the state.
+     ;; SKIP running trans until then (not needed?)
+     (set! (-> pp trans-hook) #f)
+     ;; Set up the new process to try entering state on its next run.
+     (set-to-run (-> pp main-thread) enter-state arg0 arg1 arg2 arg3 arg4 arg5)
+     ;; throw back to initialization code, which will set up the process
+     ;; and shrink our heap.
+     (set! (-> pp status) 'initialize-go)
+     ;; return #t to whoever is initializing the process.
+     (throw 'initialize #t)
+     #t)
+    ((!= (-> *kernel-context* current-process) pp)
+     ;; Request to go from another process.
+     ;; Keep that process status the same, but set it up to run enter-state
+     ;; next time.
+     (let ((status-backup (-> pp status)))
+       (set! (-> pp trans-hook) #f)
+       (set-to-run (-> pp main-thread) enter-state arg0 arg1 arg2 arg3 arg4 arg5)
+       (set! (-> pp status) status-backup)
+       #t))
+    ((= (-> pp main-thread) (-> pp top-thread))
+     ;; normal case -- enter-state from the main thread.
+     ;; either main thread did a (go), or one of the other cases here
+     ;; did a (set-to-run (-> proc main-thread) enter-state ....)
+
+     ;; update the state!
+     (set! (-> pp state) (-> pp next-state))
+
+     ;; The next code handles jumping from the old state to a new one.
+
+     ;; unswind the stack, calling exits. This will call the exit
+     ;; installed by the previous state, if there is one.
+     (do ((frame (-> pp stack-frame-top) (-> frame next)))
+         ((not frame) #f)
+       (typecase frame
+         ((protect-frame state)
+          ((-> (the protect-frame frame) exit)))))
+
+     ;; remove going flag, old state is cleaned up.
+     (process-mask-clear! (-> pp mask) going)
+
+     ;; install new state hanlders and exit stack frame
+     (let ((new-state (-> pp state)))
+       (set! (-> pp event-hook) (-> new-state event))
+       (if (-> new-state exit)
+           (set! (-> pp stack-frame-top) new-state)
+           (set! (-> pp stack-frame-top) #f))
+       (set! (-> pp post-hook) (-> new-state post))
+       (set! (-> pp trans-hook) (-> new-state trans))
+
+       ;; run enter and trans
+       (let ((enter-func (-> new-state enter)))
+         (when enter-func
+           (enter-func arg0 arg1 arg2 arg3 arg4 arg5)))
+       (let ((trans-func (-> new-state trans)))
+         (when trans-func
+           (trans-func)))
+
+       ;; reset the stack and call code, with the given args
+       ;; TODO: what about arg 5?? I guess it stays.
+       (m sp (-> pp main-thread stack-top))
+       (m fp (-> new-state code))
+       (m a0 arg0)
+       (m a1 arg1)
+       (m a2 arg2)
+       (m a3 arg3)
+       ;; if code return, deactivate process and return to kernel.
+       (m ra return-from-thread-dead)
+       (j fp)
+       (m a4 arg4)))
+    (else
+     ;; called from the right process, but in a non-main thread.
+     ;; disable trans-hook from the old, and set up the main thread.
+     (set! (-> pp trans-hook) #f)
+     (set-to-run (-> pp main-thread) enter-state arg0 arg1 arg2 arg3 arg4 arg5)
+     ;; post is special and gets to keep running after (go).
+     ;; otherwise, install return-from-thread as our backed up ra,
+     ;; so normal function epilogue abandons this thread and returns to kernel.
+     (when (!= (-> pp top-thread name) 'post)
+       (set! (-> (the (pointer function) sp) 0) return-from-thread)))))
+
+(defun send-event-function ((proc process-tree) (msg event-message-block))
+  "Send msg to proc by calling the event function of that process."
+  (when (and proc (not (type= proc process-tree)) (-> (the process proc) event-hook))
+    (protect (pp)
+             (set! pp (the process proc))
+             ((-> (the process proc) event-hook)
+              (-> msg from) (-> msg num-params) (-> msg message) msg))))
+
+(defun looping-code ()
+  "Code that does nothing, just calls suspend in a loop."
+  (loop
+    (suspend)))

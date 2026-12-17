@@ -1,0 +1,10 @@
+
+;; destination for printing to the screen, for debug text
+(define-extern *stdcon* string)
+
+;; to maintain text printed by paused processes, pausible processes
+;; run with *stdcon* set to *stdcon1* and we don't clear *stdcon1* when paused,
+;; leaving the last results on screen.
+;; non-pausable processes get *stdcon0*, which is cleared on every frame.
+(define-extern *stdcon0* string)
+(define-extern *stdcon1* string)
