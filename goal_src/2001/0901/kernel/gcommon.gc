@@ -311,8 +311,8 @@
    process, bound to self. type specifies the function type."
   (let ((parts (get-docstring body)))
     `(define ,name
-       (lambda (:name ,name :class behavior :type ,type) ,args
-         ,@(first parts))
+         (lambda (:name ,name :class behavior :type ,type) ,args
+           ,@(first parts))
        ,@(second parts))))
 
 (defmacro defun-debug (name args &rest body)
@@ -321,9 +321,9 @@
   (let ((parts (get-docstring body)))
     `(if *debug-segment*
          (define ,name
-           (lambda (:name ,name) ,args
-             (declare (segment debug))
-             ,@(first parts))
+             (lambda (:name ,name) ,args
+               (declare (segment debug))
+               ,@(first parts))
            ,@(second parts))
          (set! (the function ,name) nothing))))
 
@@ -368,6 +368,16 @@
   `(return-from #f ,x))
 
 ;; loops
+
+(defmacro loop (&rest body)
+  "Loop body forever."
+  (with-gensyms (reloop)
+    `(begin
+      (label ,reloop)
+      ,@body
+      (goto ,reloop)
+      ;; TODO: is this #f part of goto like branch?
+      #f)))
 
 (defmacro do (bindings termination &rest body)
   "Scheme do loop with parallel initializers and step expressions."
@@ -565,8 +575,8 @@
 (defmacro break ()
   "Trap with an unaligned load."
   `(begin
-     (l.w r0 r0 2)
-     0))
+    (l.w r0 r0 2)
+    0))
 
 (defmacro unroll (count &rest body)
   "Repeat body count times."
@@ -628,10 +638,10 @@
 (defmacro with-method-set (options &rest body)
   "Temporarily allow out-of-order method definitions."
   `(begin
-     (+! *enable-method-set* ,(car options))
-     ,@body
-     (+! *enable-method-set* (- ,(car options)))
-     (none)))
+    (+! *enable-method-set* ,(car options))
+    ,@body
+    (+! *enable-method-set* (- ,(car options)))
+    (none)))
 
 (defmacro msg-err (message &rest args)
   `(format 0 ,(string-append "ERROR: " message) ,@args))
@@ -1189,36 +1199,36 @@
          (q2)
          (q3)
          (tail))
-        (aop-align 64)
+    (aop-align 64)
 
-        (sub rem0 count 4) ;; remaining after first 4-qw body
-        (m dcur dst)
-        (b.lt rem0 0 copy-tail)
-        (m scur src)
+    (sub rem0 count 4) ;; remaining after first 4-qw body
+    (m dcur dst)
+    (b.lt rem0 0 copy-tail)
+    (m scur src)
 
-        (label copy-loop)
-        (nop)               (l.q q0 scur)
-        (nop)               (l.q q1 scur 16)
-        (sub count count 4) (l.q q2 scur 32)
-        (add dcur dcur 64)  (l.q q3 scur 48)
-        (add scur scur 64)  (s.q q0 dcur -64)
-        (sub rem count 4)   (s.q q1 dcur -48)
-        (nop)               (s.q q2 dcur -32)
-        (b.ge rem 0 copy-loop)
-        (s.q q3 dcur -16)
+    (label copy-loop)
+    (nop)               (l.q q0 scur)
+    (nop)               (l.q q1 scur 16)
+    (sub count count 4) (l.q q2 scur 32)
+    (add dcur dcur 64)  (l.q q3 scur 48)
+    (add scur scur 64)  (s.q q0 dcur -64)
+    (sub rem count 4)   (s.q q1 dcur -48)
+    (nop)               (s.q q2 dcur -32)
+    (b.ge rem 0 copy-loop)
+    (s.q q3 dcur -16)
 
-        ;; handle the remainder 1, 2, 3, or 0
-        (label copy-tail)
-        (unroll 4
-          (b.z count copy-done)
-          (l.q tail scur)
-          (add scur scur 16)
-          (add dcur dcur 16)
-          (sub count count 1)
-          (s.q tail dcur -16))
+    ;; handle the remainder 1, 2, 3, or 0
+    (label copy-tail)
+    (unroll 4
+      (b.z count copy-done)
+      (l.q tail scur)
+      (add scur scur 16)
+      (add dcur dcur 16)
+      (sub count count 1)
+      (s.q tail dcur -16))
 
-        (label copy-done)
-        (none)))
+    (label copy-done)
+    (none)))
 
 (defun-recursive fact int ((number int))
   "Return the factorial of number. Demo of recursive functions."

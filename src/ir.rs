@@ -72,8 +72,8 @@ pub enum BranchCondition {
     Falsy(IrReg),
     Zero(IrReg),
     Nonzero(IrReg),
-    Eq(VRegId, VRegId),
-    Ne(VRegId, VRegId),
+    Eq(IrReg, IrReg),
+    Ne(IrReg, IrReg),
     GtZero(IrReg),
     GeZero(IrReg),
     LtZero(IrReg),
@@ -240,13 +240,12 @@ impl Ir {
         matches!(self, Ir::Asm(ee::Opcode::J | ee::Opcode::Jr, _))
     }
 
+    pub fn is_call(&self) -> bool {
+        matches!(self, Ir::Call(_) | Ir::Asm(ee::Opcode::Jal | ee::Opcode::Jalr, _))
+    }
+
     pub fn has_delay_slot(&self) -> bool {
-        use ee::Opcode;
-        self.is_jump()
-            || matches!(
-                self,
-                Ir::Branch { .. } | Ir::Call(_) | Ir::Asm(Opcode::Jal | Opcode::Jalr, _)
-            )
+        self.is_call() || self.is_jump() || matches!(self, Ir::Branch { .. })
     }
 
     pub fn copy(dst: IrReg, src: IrReg) -> Self {

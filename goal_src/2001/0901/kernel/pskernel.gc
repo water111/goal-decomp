@@ -25,7 +25,7 @@
    (dma-stack1      uint32)
    (kernel-read-fn  uint32))
   (:documentation
-    "Kernel memory at #x80000 repurposed by GOAL.
+   "Kernel memory at #x80000 repurposed by GOAL.
      This is within the low 1 MB owned by the EE kernel,
      but user-mode can write to it. Very secure."))
 
@@ -99,13 +99,13 @@
 
 (defmacro kernel-version-error (&rest messages)
   `(begin
-     (format 0 "======================================================================~%")
-     (format 0 "I CANNOT CONTINUE TO LOAD GOAL, BECAUSE THE KERNEL VERSION HAS CHANGED~%")
-     ,@messages
-     (format 0 "======================================================================~%")
-     (format 0 "~%Alternatively, try removing pskernel.gc and debug-handlers.gc from project.cl, do an (lg) and then (:r) again~%")
-     (s.l r0 r0 2)
-     (none)))
+    (format 0 "======================================================================~%")
+    (format 0 "I CANNOT CONTINUE TO LOAD GOAL, BECAUSE THE KERNEL VERSION HAS CHANGED~%")
+    ,@messages
+    (format 0 "======================================================================~%")
+    (format 0 "~%Alternatively, try removing pskernel.gc and debug-handlers.gc from project.cl, do an (lg) and then (:r) again~%")
+    (s.l r0 r0 2)
+    (none)))
 
 (defun kernel-check-hardwired-addresses ()
   "Check the addresses used by the debug handlers before installing them."
@@ -187,7 +187,7 @@
                 (set! valid? #f))))
           (unless valid?
             (kernel-version-error
-              (format 0 "                (Previously unused area now has data)                 ~%")))
+             (format 0 "                (Previously unused area now has data)                 ~%")))
           (format 0 "Unused area OK~%")))))
   (none))
 
@@ -196,8 +196,8 @@
 (defmacro do-debug-exceptions (func &rest args)
   "Call func for each exception handled by the debugger."
   `(begin
-     ,@(map (lambda (code) `(,func ,code ,@args))
-            '(1 2 3 4 5 6 7 10 11 12 13))))
+    ,@(map (lambda (code) `(,func ,code ,@args))
+           '(1 2 3 4 5 6 7 10 11 12 13))))
 
 (defun-extern install-debug-handler ((exception int) handler) none)
 
@@ -258,7 +258,7 @@
     (else
      (m v1 14)
      (syscall 0))))
-     
+
 (defun kernel-set-interrupt-vector ((interrupt int) handler)
   "Set the handler for an interrupt."
   (m v1 15)

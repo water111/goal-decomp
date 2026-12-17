@@ -396,6 +396,9 @@
 (defmacro process-mask-set! (mask &rest flags)
   `(set! ,mask (logior ,mask (process-mask ,@flags))))
 
+(defmacro process-mask-clear! (mask &rest flags)
+  `(set! ,mask (logand (lognot (process-mask ,@flags)) ,mask)))
+
 (defmacro process-stack-used (proc)
   `(- (the int (-> ,proc top-thread stack-top))
       (the int (-> ,proc top-thread sp))))
@@ -420,6 +423,7 @@
 (define-extern *listener-function* function)
 (define-extern *debug-draw-pauseable* symbol)
 
+(defun-extern enter-state (arg0 arg1 arg2 arg3 arg4 arg5) object)
 (defun-extern process-disconnect ((proc process)) int)
 (defun-extern change-parent ((this process-tree) (new-parent process-tree)) process-tree)
 
@@ -437,24 +441,33 @@
 (defmacro process-by-type (type &key (pool '*active-pool*))
   `(the process
         (search-process-tree ,pool
-          (lambda ((proc process-tree))
-            (eq? (-> proc type) ,type)))))
+                             (lambda ((proc process-tree))
+                               (eq? (-> proc type) ,type)))))
 
 (defmacro process-not-type (type &key (pool '*active-pool*))
   `(the process
         (search-process-tree ,pool
-          (lambda ((proc process-tree))
-            (!= (-> proc type) ,type)))))
+                             (lambda ((proc process-tree))
+                               (!= (-> proc type) ,type)))))
 
 (defmacro with-process (proc &rest body)
   "Run body with pp set to proc and restore the previous process."
   `(protect (pp)
-     (set! pp ,proc)
-     ,@body
-     #f))
+            (set! pp ,proc)
+            ,@body
+            #f))
+
+(defmacro suspend ()
+  "Yield to the kernel. The suspend hook expects the thread in pp."
+  `(rlet ((th :reg pp :type 'thread))
+     (m th (-> pp top-thread))
+     (mtlo1 th)
+     (m pp (-> th suspend-hook))
+     (jalr ra pp)
+     (mflo1 th)))
 
 (defmacro abandon ()
   "Return to the kernel without unwinding the current stack."
   `(begin
-     (j (m ra return-from-thread))
-     (nop)))
+    (j (m ra return-from-thread))
+    (nop)))

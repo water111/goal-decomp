@@ -65,6 +65,9 @@ pub(super) fn fpr_by_name(name: &str) -> Option<Fpr> {
 impl Asm {
     pub(super) fn lookup(name: SymId) -> Option<Self> {
         Some(match name {
+            sym!("jalr") => Self::Generic(Opcode::Jalr),
+            sym!("mtlo1") => Self::Generic(Opcode::Mtlo1),
+            sym!("mflo1") => Self::Generic(Opcode::Mflo1),
             sym!("j") => Self::Generic(Opcode::Jr),
             sym!("sub.w") => Self::Generic(Opcode::Subu),
             sym!("sl.w") => Self::Generic(Opcode::Sllv),

@@ -55,9 +55,8 @@ pub struct BasicBlock {
     pub successors: ArrayVec<usize, 2>,
 }
 
-/// User-provided input for register allocation.
-/// Unreachable blocks should still be in the block list,
-/// but should have no successors.
+/// User-provided input for register allocation. Include every block and
+/// its control-flow successors, with the function entry first.
 pub struct RegisterAllocationInput<'a> {
     pub instructions: &'a [RaInstruction],
     pub vregs: &'a [VRegDef],
@@ -274,8 +273,17 @@ impl Idx for RegIndex {
 // To avoid storing bitmasks per instruction, we store this information per block.
 // The per-instruction values can be built when needed.
 
+#[derive(Clone, Copy)]
+enum BlockEntry {
+    Unreachable,
+    Start,
+    Single(usize),
+    Join,
+}
+
 /// Liveness information for a block, indexed by register indexing.
 struct BlockFlow {
+    entry: BlockEntry,
     /// live-in registers used by the block
     uses: BitSet<RegIndex>,
     /// registers defined by the block
@@ -284,6 +292,15 @@ struct BlockFlow {
     input: BitSet<RegIndex>,
     /// registers live at the end of the block
     output: BitSet<RegIndex>,
+}
+
+impl BlockFlow {
+    fn live_successors<'a>(&self, block: &'a BasicBlock) -> &'a [usize] {
+        match self.entry {
+            BlockEntry::Unreachable => &[],
+            _ => block.successors.iter().as_slice(),
+        }
+    }
 }
 
 /// Given an updated set of live-out registers, update both output and input,
@@ -305,22 +322,56 @@ fn update_live_out(block: &mut BlockFlow, new_out: &BitSet<RegIndex>) -> bool {
     changed
 }
 
+/// Visit a block after its sole predecessor. Joins can be visited before
+/// all incoming paths are known, including loop back edges.
+fn block_order(blocks: &[BasicBlock], flows: &mut [BlockFlow]) -> Vec<usize> {
+    let mut order = Vec::with_capacity(blocks.len());
+    order.push(0);
+    let mut pos = 0;
+    flows[0].entry = BlockEntry::Start;
+    while pos < order.len() {
+        let i = order[pos];
+        pos += 1;
+        for &s in blocks[i].successors.iter() {
+            flows[s].entry = match flows[s].entry {
+                BlockEntry::Unreachable => {
+                    order.push(s);
+                    BlockEntry::Single(i)
+                }
+                BlockEntry::Single(p) if p == i => continue,
+                _ => BlockEntry::Join,
+            };
+        }
+    }
+
+    // All instructions need registers, even in blocks outside the traversal.
+    for (i, flow) in flows.iter().enumerate() {
+        if matches!(flow.entry, BlockEntry::Unreachable) {
+            order.push(i);
+        }
+    }
+    order
+}
+
 /// Compute liveness information per block.
 fn block_liveness(
     input: &RegisterAllocationInput,
     alloc: &RegisterAllocator,
-) -> Result<Vec<BlockFlow>, String> {
+) -> Result<(Vec<BlockFlow>, Vec<usize>), String> {
     let reg_count = input.vregs.len() + HW_REG_COUNT;
 
     // Start with empty liveness sets for every block.
     let mut result: Vec<BlockFlow> = Vec::from_fn(input.blocks.len(), |_| BlockFlow {
+        entry: BlockEntry::Unreachable,
         uses: BitSet::new(reg_count),
         defs: BitSet::new(reg_count),
         input: BitSet::new(reg_count),
         output: BitSet::new(reg_count),
     });
 
-    // first pass, set per-block use and def.
+    let order = block_order(input.blocks, &mut result);
+
+    // Set per-block use and def.
     // a block "uses" a register if the register's value from outside
     // the block is read.
     // use is set for registers read before definition,
@@ -357,12 +408,13 @@ fn block_liveness(
 
         // propagate information backward
         for (i, block) in input.blocks.iter().enumerate().rev() {
-            // this block's new live out is its successor's live-in:
+            // Live-out is the union of successor live-ins.
             out.clear_all();
-            if block.successors.iter().next().is_none() {
+            let successors = result[i].live_successors(block);
+            if successors.is_empty() {
                 out.data[0] = alloc.exit_live;
             }
-            for &s in block.successors.iter() {
+            for &s in successors {
                 out.set_bits(&result[s].input);
             }
 
@@ -384,7 +436,7 @@ fn block_liveness(
         }
     }
 
-    Ok(result)
+    Ok((result, order))
 }
 
 // The allocator can assign multiple hardware registers to the same virtual register.
@@ -458,17 +510,22 @@ struct InstrNodes {
     fixed_source: u64,
 }
 
-// A segment starts at a definition or a block entry. Its outgoing edges
-// carry the value to live-in segments of successor blocks.
+// A segment starts at a definition, a root, or a join. It can extend
+// through any number of blocks with a single predecessor.
 #[derive(Clone, Copy)]
 enum Origin {
-    Entry(usize),
+    Entry,
     Definition(usize),
+}
+
+enum SegmentUse {
+    LiveIn(usize),
+    Read(usize, usize),
 }
 
 struct Segment {
     origin: Origin,
-    reads: Vec<(usize, usize)>,
+    uses: Vec<SegmentUse>,
     successors: Vec<usize>,
 }
 
@@ -476,7 +533,7 @@ impl Segment {
     fn new(origin: Origin) -> Self {
         Self {
             origin,
-            reads: Vec::new(),
+            uses: Vec::new(),
             successors: Vec::new(),
         }
     }
@@ -485,6 +542,7 @@ impl Segment {
 fn build_segments(
     input: &RegisterAllocationInput,
     flows: &[BlockFlow],
+    order: &[usize],
     alloc: &RegisterAllocator,
 ) -> Vec<Vec<Segment>> {
     // Argument and result registers already participate in ordinary coalescing.
@@ -493,40 +551,76 @@ fn build_segments(
     let track = |r: &RegIndex| r.index() >= HW_REG_COUNT || skip & (1 << r.index()) == 0;
     let count = input.vregs.len() + HW_REG_COUNT;
     let mut segments: Vec<Vec<Segment>> = Vec::from_fn(count, |_| Vec::new());
-    let mut entries = Vec::with_capacity(input.blocks.len());
+
+    // Keep definition numbering in block layout order, independent of traversal.
+    let mut defs = vec![0; input.instructions.len()];
+    for i in input.blocks.iter().flat_map(|b| b.instructions.clone()) {
+        let op = &input.instructions[i];
+        if let Some(reg) = op.dst.as_ref().and_then(RegIndex::from_ir).filter(track) {
+            let list = &mut segments[reg.index()];
+            defs[i] = list.len();
+            list.push(Segment::new(Origin::Definition(i)));
+        }
+    }
+
+    // Roots and joins need their own entry values. With one predecessor
+    // we can just reuse its outgoing segments.
+    let mut entries = Vec::from_fn(flows.len(), |_| Vec::new());
     for (i, flow) in flows.iter().enumerate() {
-        let mut block = Vec::new();
+        if matches!(flow.entry, BlockEntry::Single(_)) {
+            continue;
+        }
         for reg in flow.input.iter_ones().filter(track) {
             let list = &mut segments[reg.index()];
-            block.push((reg, list.len()));
-            list.push(Segment::new(Origin::Entry(i)));
+            entries[i].push((reg, list.len()));
+            list.push(Segment::new(Origin::Entry));
         }
-        entries.push(block);
     }
 
     let mut current = vec![0; count];
-    for (i, block) in input.blocks.iter().enumerate() {
+    for &i in order {
+        let block = &input.blocks[i];
         for &(reg, segment) in &entries[i] {
             current[reg.index()] = segment;
+            if reg.virt().is_some() {
+                segments[reg.index()][segment]
+                    .uses
+                    .push(SegmentUse::LiveIn(i));
+            }
         }
         for j in block.instructions.clone() {
             let op = &input.instructions[j];
             for (slot, src) in op.src.iter().enumerate() {
                 if let Some(reg) = RegIndex::from_ir(src).filter(track) {
                     let segment = current[reg.index()];
-                    segments[reg.index()][segment].reads.push((j, slot));
+                    segments[reg.index()][segment]
+                        .uses
+                        .push(SegmentUse::Read(j, slot));
                 }
             }
             if let Some(reg) = op.dst.as_ref().and_then(RegIndex::from_ir).filter(track) {
-                let list = &mut segments[reg.index()];
-                current[reg.index()] = list.len();
-                list.push(Segment::new(Origin::Definition(j)));
+                current[reg.index()] = defs[j];
             }
         }
         for &s in block.successors.iter() {
-            for &(reg, target) in &entries[s] {
-                let segment = current[reg.index()];
-                segments[reg.index()][segment].successors.push(target);
+            match flows[s].entry {
+                BlockEntry::Single(parent) if parent == i => {
+                    for reg in flows[s].input.iter_ones().filter(track) {
+                        entries[s].push((reg, current[reg.index()]));
+                    }
+                }
+                BlockEntry::Join => {
+                    // A join has a shared entry segment. Link all definitions
+                    // arriving on its incoming edges, even from outside the
+                    // traversal. Other slots in current belong to earlier blocks.
+                    for &(reg, target) in &entries[s] {
+                        if flows[i].input.get(reg) || flows[i].defs.get(reg) {
+                            let segment = current[reg.index()];
+                            segments[reg.index()][segment].successors.push(target);
+                        }
+                    }
+                }
+                _ => (),
             }
         }
     }
@@ -580,9 +674,10 @@ struct NodeInfo {
 fn build_nodes(
     input: &RegisterAllocationInput,
     flows: &[BlockFlow],
+    order: &[usize],
     alloc: &RegisterAllocator,
 ) -> NodeInfo {
-    let segments = build_segments(input, flows, alloc);
+    let segments = build_segments(input, flows, order, alloc);
     let mut instructions: Vec<_> = input
         .instructions
         .iter()
@@ -604,10 +699,13 @@ fn build_nodes(
 
         let Some(info) = info else {
             for (i, segment) in list.iter().enumerate() {
-                if matches!(list[roots[i]].origin, Origin::Entry(_)) {
+                if matches!(list[roots[i]].origin, Origin::Entry) {
                     continue;
                 }
-                for &(j, _) in &segment.reads {
+                for usage in &segment.uses {
+                    let &SegmentUse::Read(j, _) = usage else {
+                        continue;
+                    };
                     if matches!(
                         input.instructions[j].kind,
                         RaInstructionKind::Move(MovePolicy::Coalesce)
@@ -619,26 +717,24 @@ fn build_nodes(
             continue;
         };
 
-        // Number webs in definition order. Unreachable reads without a
-        // definition still need a register, so handle entries last.
+        // Definitions precede entry segments in the list, so webs are
+        // numbered in definition order even when traversal order differs.
         let mut nodes: Vec<Option<Node>> = vec![None; list.len()];
-        let first = list.partition_point(|s| matches!(s.origin, Origin::Entry(_)));
-        for i in (first..list.len()).chain(0..first) {
-            let segment = &list[i];
+        for (i, segment) in list.iter().enumerate() {
             let slot = &mut nodes[roots[i]];
             let node = *slot.get_or_insert_with(|| {
                 let node = Node::from_web(web_kinds.len());
                 web_kinds.push(info.kind);
                 node
             });
-            match segment.origin {
-                Origin::Definition(j) => {
-                    instructions[j].dst = Some(node);
-                }
-                Origin::Entry(block) => entries[block].push(node),
+            if let Origin::Definition(j) = segment.origin {
+                instructions[j].dst = Some(node);
             }
-            for &(j, slot) in &segment.reads {
-                instructions[j].src[slot] = Some(node);
+            for usage in &segment.uses {
+                match *usage {
+                    SegmentUse::LiveIn(block) => entries[block].push(node),
+                    SegmentUse::Read(j, slot) => instructions[j].src[slot] = Some(node),
+                }
             }
         }
     }
@@ -724,7 +820,7 @@ fn build_graph(
         live.data[0] = block_flow.output.data[0];
 
         // union of successor live-in is our live-out
-        for &s in block.successors.iter() {
+        for &s in block_flow.live_successors(block) {
             for &node in &nodes.entries[s] {
                 live.set(node);
             }
@@ -969,8 +1065,8 @@ pub fn allocate_registers(
     if input.instructions.is_empty() && input.blocks.is_empty() {
         return Ok(Allocation::Done(RegisterAllocation::default()));
     }
-    let block_flow = block_liveness(input, alloc)?;
-    let nodes = build_nodes(input, &block_flow, alloc);
+    let (block_flow, order) = block_liveness(input, alloc)?;
+    let nodes = build_nodes(input, &block_flow, &order, alloc);
     let mut graph = build_graph(alloc, &nodes, input, &block_flow);
     let mut merges = coalesce(input, &nodes, &mut graph, retry);
     if !color(&mut graph, &mut merges, &nodes, alloc) {

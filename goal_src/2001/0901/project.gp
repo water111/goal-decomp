@@ -9,5 +9,5 @@
   ("pskernel" "gcommon")
   ("gstring" "gcommon" "gstring-h")
   ("dgo-h" "gcommon")
-  "gstate"
+  ("gstate" "gkernel" "gkernel-h" "gcommon")
   )

@@ -1024,9 +1024,9 @@ impl<'a> FileCompiler<'a> {
         Ok(value)
     }
 
-    fn comparison_operand(&mut self, arg: Object) -> Result<VRegId, Error> {
+    fn comparison_operand(&mut self, arg: Object) -> Result<IrReg, Error> {
         let value = self.comparison_arg(arg)?;
-        self.to_vreg(value, RegKind::Gpr, arg)
+        self.to_gpr(value, arg)
     }
 
     fn zero_condition(
@@ -1035,7 +1035,7 @@ impl<'a> FileCompiler<'a> {
         mut args: ListIterator,
     ) -> Result<BranchCondition, Error> {
         let [arg] = args.collect_exact(&self.goos.heap)?;
-        let reg = IrReg::VReg(self.comparison_operand(arg)?);
+        let reg = self.comparison_operand(arg)?;
         Ok(BranchCondition::zero(reg, op == sym!("zero?")))
     }
 
@@ -1057,10 +1057,10 @@ impl<'a> FileCompiler<'a> {
             if let Some(delta) = rhs.integer().and_then(i64::checked_neg)
                 && let Ok(delta) = i16::try_from(delta)
             {
-                let diff = self.gpr_op(Opcode::Daddiu, [VReg(lhs), imm(Immediate::I16(delta))], b)?;
+                let diff = self.gpr_op(Opcode::Daddiu, [lhs.operand(), imm(Immediate::I16(delta))], b)?;
                 return Ok(Test::Comparison(BranchCondition::zero(IrReg::VReg(diff), op != sym!("!="))));
             }
-            (lhs, self.to_vreg(rhs, RegKind::Gpr, b)?)
+            (lhs, self.to_gpr(rhs, b)?)
         };
         Ok(Test::Comparison(BranchCondition::Eq(lhs, rhs).inverted_if(op == sym!("!="))))
     }
@@ -1075,6 +1075,7 @@ impl<'a> FileCompiler<'a> {
             Test::Value(value) => return Ok(value),
             Test::Predicate(c) | Test::Comparison(c) => c,
         };
+        let equal = matches!(condition, BranchCondition::Eq(..));
         let test = match condition {
             BranchCondition::Truthy(_) | BranchCondition::Falsy(_) | BranchCondition::Cop1(_) => {
                 let dst = self.new_gpr();
@@ -1086,8 +1087,7 @@ impl<'a> FileCompiler<'a> {
             }
             BranchCondition::Zero(_) | BranchCondition::Nonzero(_) => condition,
             BranchCondition::Eq(lhs, rhs) | BranchCondition::Ne(lhs, rhs) => {
-                let equal = matches!(condition, BranchCondition::Eq(..));
-                let diff = self.gpr_op(Opcode::Dsubu, [VReg(lhs), VReg(rhs)], form)?;
+                let diff = self.gpr_op(Opcode::Dsubu, [lhs.operand(), rhs.operand()], form)?;
                 BranchCondition::zero(IrReg::VReg(diff), equal)
             }
             _ => unreachable!(),

@@ -36,8 +36,8 @@ impl Ir {
                     replace_reg(r)
                 }
                 Eq(a, b) | Ne(a, b) => {
-                    replace(a);
-                    replace(b);
+                    replace_reg(a);
+                    replace_reg(b);
                 }
                 Always | Cop1(_) => return Err("branch has no register read".into()),
             },
@@ -92,6 +92,10 @@ impl Ir {
                 Some(dst.clone())
             }
             Ir::Asm(op, args) => {
+                if self.is_call() {
+                    // Inline calls have explicit register operands and no GOAL argument list.
+                    kind = RaInstructionKind::Call { args: 0 };
+                }
                 let info = ops.info(*op);
                 if args.len() != info.operands.len() {
                     return Err(format!("wrong operand count for {}", info.mips_name));
@@ -156,8 +160,8 @@ impl Ir {
                         src.push(IrReg::Hreg(gprr(Gpr::R0)));
                     }
                     BranchCondition::Eq(a, b) | BranchCondition::Ne(a, b) => {
-                        src.push(VReg(*a));
-                        src.push(VReg(*b));
+                        src.push(a.clone());
+                        src.push(b.clone());
                     }
                     BranchCondition::GtZero(test)
                     | BranchCondition::GeZero(test)
@@ -227,28 +231,10 @@ fn find_basic_blocks(function: &Function) -> Vec<BasicBlock> {
     starts.sort_unstable();
     starts.dedup();
 
-    let mut blocks = Vec::new();
+    let mut blocks = Vec::with_capacity(starts.len());
     for (i, &start) in starts.iter().enumerate() {
         let end = starts.get(i + 1).copied().unwrap_or(code.len());
-        blocks.push(BasicBlock {
-            instructions: start..end,
-            successors: ArrayVec::new(),
-        });
-    }
-
-    // The allocator expects unreachable blocks to have no successors.
-    // This is admittedly a bit awkward and might suggest that basic block
-    // finding was a part of another control flow analysis pass.
-    let mut visited = vec![false; blocks.len()];
-    let mut pending = vec![0];
-    while let Some(i) = pending.pop() {
-        if visited[i] {
-            continue;
-        }
-        visited[i] = true;
-        let block = &mut blocks[i];
-        let end = block.instructions.end;
-        let successors = &mut block.successors;
+        let mut successors = ArrayVec::new();
         match &code[..end] {
             // Only the taken path executes the slot of a likely branch.
             [.., Ir::Branch { likely: true, .. }] => {
@@ -263,7 +249,7 @@ fn find_basic_blocks(function: &Function) -> Vec<BasicBlock> {
                     condition,
                 },
                 _,
-            ] if !block.instructions.is_empty() => {
+            ] if start < end => {
                 successors.push(starts.binary_search(&function.label_pos(*target)).unwrap());
                 if !likely && !matches!(condition, BranchCondition::Always) {
                     successors.push(i + 1);
@@ -273,7 +259,10 @@ fn find_basic_blocks(function: &Function) -> Vec<BasicBlock> {
             _ if i + 1 < starts.len() => successors.push(i + 1),
             _ => (),
         }
-        pending.extend(successors.iter().copied());
+        blocks.push(BasicBlock {
+            instructions: start..end,
+            successors,
+        });
     }
     blocks
 }
@@ -527,7 +516,7 @@ impl StackFrame {
         if function.asm {
             return Ok(Self::default());
         }
-        let save_ra = function.code.iter().any(|ir| matches!(ir, Ir::Call(_)));
+        let save_ra = function.code.iter().any(Ir::is_call);
         let save_fp = function
             .code
             .iter()
@@ -958,5 +947,53 @@ impl Codegen {
             segment.finish(id, &entries, &addresses)?;
         }
         Ok(object.write())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::VRegDef;
+    use IrReg::{Hreg, VReg};
+
+    #[test]
+    fn result_after_jump() {
+        let codegen = Codegen::new();
+        for paths in [1, 2] {
+            for explicit_branch in [false, true] {
+                let mut f = Function::default();
+                let result = f.new_reg(VRegDef::new(RegKind::Gpr));
+                let end = f.new_label();
+                for n in 0..paths {
+                    f.code.push(Ir::Integer(result, n));
+                    let arg = if n == 0 { Gpr::A0 } else { Gpr::A1 };
+                    let test = BranchCondition::Zero(Hreg(gprr(arg)));
+                    f.code.push(Ir::branch(test, end, false));
+                    f.code.push(Ir::nop());
+                }
+                f.code.push(Ir::Asm(Opcode::Jr, [gpr(Gpr::T9)].into()));
+                f.code.push(Ir::nop());
+
+                // This definition has an edge to the return, but the jump
+                // above has no edge to this definition.
+                let dead = f.code.len();
+                f.code.push(Ir::Integer(result, 3));
+                if explicit_branch {
+                    f.code.push(Ir::branch(BranchCondition::Always, end, false));
+                    f.code.push(Ir::nop());
+                }
+                f.bind_label(end);
+                f.code.push(Ir::copy(Hreg(gprr(Gpr::V0)), VReg(result)));
+
+                let blocks = find_basic_blocks(&f);
+                let jump = blocks.iter().find(|b| b.instructions.end == dead).unwrap();
+                assert_eq!(jump.successors.iter().len(), 0);
+                let alloc = codegen.allocate(&mut f).unwrap();
+                // A single path supplies its value directly. At a join all
+                // incoming definitions participate in the result web.
+                let expected = if paths == 1 { Gpr::V1 } else { Gpr::V0 };
+                assert_eq!(alloc.instructions[dead].dst, Some(gprr(expected)));
+            }
+        }
     }
 }

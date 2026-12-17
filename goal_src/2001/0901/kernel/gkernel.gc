@@ -123,9 +123,9 @@
 ;;;;; process
 
 (defbehavior remove-exit process ()
-  "Pop the current exit frame without running its handler."
-  (when (-> self stack-frame-top)
-    (set! (-> self stack-frame-top) (-> self stack-frame-top next))))
+             "Pop the current exit frame without running its handler."
+             (when (-> self stack-frame-top)
+               (set! (-> self stack-frame-top) (-> self stack-frame-top next))))
 
 (defun-debug stream<-process-mask (stream (mask process-mask))
   "Print the process-mask to the given stream."
@@ -255,36 +255,36 @@
 (defmacro save-kernel-context ()
   "Save registers and stack pointer"
   `(begin
-     (add sp sp (- KERNEL_STACK_FRAME_SIZE))
-     (set! *kernel-sp* sp)
-     (s.l gp sp 8)
-     (s.l ra sp 16)
-     (s.l s8 sp 24)
-     (s.l s5 sp 40)
-     (s.l s4 sp 48)
-     (s.l s3 sp 56)
-     (s.l s2 sp 64)
-     (s.l s1 sp 72)
-     (s.l s0 sp 80)
-     (s.l cgp sp 88)
-     (s.l fp sp 96)))
+    (add sp sp (- KERNEL_STACK_FRAME_SIZE))
+    (set! *kernel-sp* sp)
+    (s.l gp sp 8)
+    (s.l ra sp 16)
+    (s.l s8 sp 24)
+    (s.l s5 sp 40)
+    (s.l s4 sp 48)
+    (s.l s3 sp 56)
+    (s.l s2 sp 64)
+    (s.l s1 sp 72)
+    (s.l s0 sp 80)
+    (s.l cgp sp 88)
+    (s.l fp sp 96)))
 
 (defmacro load-kernel-context ()
   "Load saved kernel stack pointer and registers."
   `(begin
-     (set! sp *kernel-sp*)
-     (l.l gp sp 8)
-     (l.l ra sp 16)
-     (l.l s8 sp 24)
-     (l.l s5 sp 40)
-     (l.l s4 sp 48)
-     (l.l s3 sp 56)
-     (l.l s2 sp 64)
-     (l.l s1 sp 72)
-     (l.l s0 sp 80)
-     (l.l cgp sp 88)
-     (l.l fp sp 96)
-     (add sp sp KERNEL_STACK_FRAME_SIZE)))
+    (set! sp *kernel-sp*)
+    (l.l gp sp 8)
+    (l.l ra sp 16)
+    (l.l s8 sp 24)
+    (l.l s5 sp 40)
+    (l.l s4 sp 48)
+    (l.l s3 sp 56)
+    (l.l s2 sp 64)
+    (l.l s1 sp 72)
+    (l.l s0 sp 80)
+    (l.l cgp sp 88)
+    (l.l fp sp 96)
+    (add sp sp KERNEL_STACK_FRAME_SIZE)))
 
 (defun return-from-thread ()
   "Return from a thread to the kernel."
@@ -328,40 +328,40 @@
 (defmacro save-regs (th)
   "Save the saved registers into the given thread."
   `(begin
-     (set! (-> ,th rreg 0) s0)
-     (set! (-> ,th rreg 1) s1)
-     (set! (-> ,th rreg 2) s2)
-     (set! (-> ,th rreg 3) s3)
-     (set! (-> ,th rreg 4) s4)
-     (set! (-> ,th rreg 5) s5)
-     (set! (-> ,th rreg 6) cgp)
-     (set! (-> ,th rreg 7) gp)
+    (set! (-> ,th rreg 0) s0)
+    (set! (-> ,th rreg 1) s1)
+    (set! (-> ,th rreg 2) s2)
+    (set! (-> ,th rreg 3) s3)
+    (set! (-> ,th rreg 4) s4)
+    (set! (-> ,th rreg 5) s5)
+    (set! (-> ,th rreg 6) cgp)
+    (set! (-> ,th rreg 7) gp)
 
-     (set! (-> ,th freg 0) fs0)
-     (set! (-> ,th freg 1) fs1)
-     (set! (-> ,th freg 2) fs2)
-     (set! (-> ,th freg 3) fs3)
-     (set! (-> ,th freg 4) fs4)
-     (set! (-> ,th freg 5) fs5)))
+    (set! (-> ,th freg 0) fs0)
+    (set! (-> ,th freg 1) fs1)
+    (set! (-> ,th freg 2) fs2)
+    (set! (-> ,th freg 3) fs3)
+    (set! (-> ,th freg 4) fs4)
+    (set! (-> ,th freg 5) fs5)))
 
 (defmacro restore-regs (th)
   "Restore saved registers from the given thread."
   `(begin
-     (set! fs0 (-> ,th freg 0))
-     (set! fs1 (-> ,th freg 1))
-     (set! fs2 (-> ,th freg 2))
-     (set! fs3 (-> ,th freg 3))
-     (set! fs4 (-> ,th freg 4))
-     (set! fs5 (-> ,th freg 5))
+    (set! fs0 (-> ,th freg 0))
+    (set! fs1 (-> ,th freg 1))
+    (set! fs2 (-> ,th freg 2))
+    (set! fs3 (-> ,th freg 3))
+    (set! fs4 (-> ,th freg 4))
+    (set! fs5 (-> ,th freg 5))
 
-     (set! s0 (-> ,th rreg 0))
-     (set! s1 (-> ,th rreg 1))
-     (set! s2 (-> ,th rreg 2))
-     (set! s3 (-> ,th rreg 3))
-     (set! s4 (-> ,th rreg 4))
-     (set! s5 (-> ,th rreg 5))
-     (set! cgp (-> ,th rreg 6))
-     (set! gp (-> ,th rreg 7))))
+    (set! s0 (-> ,th rreg 0))
+    (set! s1 (-> ,th rreg 1))
+    (set! s2 (-> ,th rreg 2))
+    (set! s3 (-> ,th rreg 3))
+    (set! s4 (-> ,th rreg 4))
+    (set! s5 (-> ,th rreg 5))
+    (set! cgp (-> ,th rreg 6))
+    (set! gp (-> ,th rreg 7))))
 
 (defmethod thread-suspend ((unused cpu-thread))
   "Suspend a thread and return back to the kernel.
@@ -538,7 +538,7 @@
            (&- (-> rec next process) my-end) ;; basic offsets cancel out.
            (&- (-> this heap top) (&+ my-end *gtype-basic-offset*)))))
     (else
-      ;; gap from heap start to first process (or heap end if no processes)
+     ;; gap from heap start to first process (or heap end if no processes)
      (if (-> rec next)
          (&- (-> rec next process) (&+ (-> this heap base) *gtype-basic-offset*))
          (&- (-> this heap top) (-> this heap base))))))
@@ -833,16 +833,16 @@
   (set! *global-search-name* (the basic name))
   (the process
        (search-process-tree pool
-         (lambda ((proc process-tree))
-           (name= (-> proc name) *global-search-name*)))))
+                            (lambda ((proc process-tree))
+                              (name= (-> proc name) *global-search-name*)))))
 
 (defun process-not-name (name &key (pool process-tree *active-pool*))
   "Find a process whose name differs from the given name."
   (set! *global-search-name* (the basic name))
   (the process
        (search-process-tree pool
-         (lambda ((proc process-tree))
-           (not (name= (-> proc name) *global-search-name*))))))
+                            (lambda ((proc process-tree))
+                              (not (name= (-> proc name) *global-search-name*))))))
 
 (defun process-count ((this process-tree))
   "Count the processes in a tree."
@@ -865,7 +865,7 @@
   (set! *global-search-name* (the basic type))
   (let ((proc (the process #f)))
     (while (set! proc (process-by-type (the type *global-search-name*) :pool pool))
-           (deactivate proc))))
+      (deactivate proc))))
 
 (defun kill-not-name (name &key (pool process-tree *active-pool*))
   "Deactivate processes whose names differ from the given name."
@@ -949,65 +949,65 @@
 
   ;; iterate the tree and run each process.
   (execute-process-tree *active-pool*
-       (lambda ((this process))
-         (let ((context *kernel-context*))
-           (case (-> this status)
-             ((waiting-to-run suspended)
-              (set! (-> context current-process) this)
+                        (lambda ((this process))
+                          (let ((context *kernel-context*))
+                            (case (-> this status)
+                              ((waiting-to-run suspended)
+                               (set! (-> context current-process) this)
 
-              ;; trick -- if we pause a process, we want its debug draw
-              ;; and stdcon prints to remain visible. When executing a pausible process,
-              ;; have it write to stdcon1 and special debug draw buffers so we can
-              ;; pause, skip clearing the special buffers, and retain the debug drawing.
-              (cond
-                ((process-mask? (-> this mask) pause)
-                 (set! *stdcon* *stdcon1*)
-                 (set! *debug-draw-pauseable* #t))
-                (else
-                 (set! *stdcon* *stdcon0*)
-                 (set! *debug-draw-pauseable* #f)))
+                               ;; trick -- if we pause a process, we want its debug draw
+                               ;; and stdcon prints to remain visible. When executing a pausible process,
+                               ;; have it write to stdcon1 and special debug draw buffers so we can
+                               ;; pause, skip clearing the special buffers, and retain the debug drawing.
+                               (cond
+                                 ((process-mask? (-> this mask) pause)
+                                  (set! *stdcon* *stdcon1*)
+                                  (set! *debug-draw-pauseable* #t))
+                                 (else
+                                  (set! *stdcon* *stdcon0*)
+                                  (set! *debug-draw-pauseable* #f)))
 
-              ;; execute the trans function in a temporary thread.
-              ;; if it returns 'dead, assume it deactivated and bail.
-              (when (-> this trans-hook)
-                ;; run it on the normal stack for this process.
-                (let ((trans (new 'process 'cpu-thread this 'trans
-                                  PROCESS_STACK_SAVE_SIZE (-> this main-thread stack-top))))
-                  (reset-and-call trans (-> this trans-hook))
-                  (delete trans)
-                  (when (eq? (-> this status) 'dead)
-                    (set! (-> context current-process) #f)
-                    (return 'dead))))
-              ;; resume the main thread unless sleep is set.
-              (if (process-mask? (-> this mask) sleep-code)
-                  (set! (-> this status) 'suspended)
-                  ((-> this main-thread resume-hook) (-> this main-thread)))
-              (cond
-                ((eq? (-> this status) 'dead)
-                 (set! (-> context current-process) #f)
-                 'dead)
-                (else
-                 ;; execute the post function in a temporary thread.
-                 ;; trick -- always run on DRAM stack.
-                 ;; Game objects set their stack to scratchpad, but typically call
-                 ;; animation functions requiring the scratchpad in their post.
-                 ;; This is a bit of a workaround for that.
-                 (when (-> this post-hook)
-                   (let ((post (new 'process 'cpu-thread this 'post PROCESS_STACK_SAVE_SIZE
-                                    (&+ *dram-stack* DPROCESS_STACK_SIZE))))
-                     (reset-and-call post (-> this post-hook))
-                     (delete post)
-                     (when (eq? (-> this status) 'dead)
-                       (set! (-> context current-process) #f)
-                       (return 'dead))
-                     (set! (-> this status) 'suspended)))
-                 (set! (-> context current-process) #f)
-                 #f)))
-             (dead 'dead))))
-       *kernel-context*))
+                               ;; execute the trans function in a temporary thread.
+                               ;; if it returns 'dead, assume it deactivated and bail.
+                               (when (-> this trans-hook)
+                                 ;; run it on the normal stack for this process.
+                                 (let ((trans (new 'process 'cpu-thread this 'trans
+                                                   PROCESS_STACK_SAVE_SIZE (-> this main-thread stack-top))))
+                                   (reset-and-call trans (-> this trans-hook))
+                                   (delete trans)
+                                   (when (eq? (-> this status) 'dead)
+                                     (set! (-> context current-process) #f)
+                                     (return 'dead))))
+                               ;; resume the main thread unless sleep is set.
+                               (if (process-mask? (-> this mask) sleep-code)
+                                   (set! (-> this status) 'suspended)
+                                   ((-> this main-thread resume-hook) (-> this main-thread)))
+                               (cond
+                                 ((eq? (-> this status) 'dead)
+                                  (set! (-> context current-process) #f)
+                                  'dead)
+                                 (else
+                                  ;; execute the post function in a temporary thread.
+                                  ;; trick -- always run on DRAM stack.
+                                  ;; Game objects set their stack to scratchpad, but typically call
+                                  ;; animation functions requiring the scratchpad in their post.
+                                  ;; This is a bit of a workaround for that.
+                                  (when (-> this post-hook)
+                                    (let ((post (new 'process 'cpu-thread this 'post PROCESS_STACK_SAVE_SIZE
+                                                     (&+ *dram-stack* DPROCESS_STACK_SIZE))))
+                                      (reset-and-call post (-> this post-hook))
+                                      (delete post)
+                                      (when (eq? (-> this status) 'dead)
+                                        (set! (-> context current-process) #f)
+                                        (return 'dead))
+                                      (set! (-> this status) 'suspended)))
+                                  (set! (-> context current-process) #f)
+                                  #f)))
+                              (dead 'dead))))
+                        *kernel-context*))
 
 (defun-recursive inspect-process-tree process-tree
-    ((this process-tree) &key (level int 0) (mask uint 0) (detail boolean #f))
+  ((this process-tree) &key (level int 0) (mask uint 0) (detail boolean #f))
   "Print out a process tree in tree format, inspecting each process if detail is #t."
   (print-tree-bitmask (the int mask) level)
   (cond
@@ -1059,14 +1059,14 @@
     ;; it jumps to the caller of this constructor.
     ;; if it returns normally, it returns here.
     (let ((ret (func
-                 (-> param-block 0)
-                 (-> param-block 1)
-                 (-> param-block 2)
-                 (-> param-block 3)
-                 (-> param-block 4)
-                 (-> param-block 5)
-                 (-> param-block 6)
-                 (-> param-block 7))))
+                (-> param-block 0)
+                (-> param-block 1)
+                (-> param-block 2)
+                (-> param-block 3)
+                (-> param-block 4)
+                (-> param-block 5)
+                (-> param-block 6)
+                (-> param-block 7))))
       ;; remove stack frame
       (set! (-> pp stack-frame-top) (-> pp stack-frame-top next))
       ret)))
@@ -1097,14 +1097,14 @@
   ;; iterate through stack frames
   (do ((cur (-> pp stack-frame-top) (-> cur next)))
       ((not cur))
-      ;; throw back to catch frame when we find it.
-      ;; doesn't return, jumps directly to catch frame constructor
-      (when (and (eq? (-> cur name) name) (type= cur catch-frame))
-        (throw-dispatch (the catch-frame cur) value))
+    ;; throw back to catch frame when we find it.
+    ;; doesn't return, jumps directly to catch frame constructor
+    (when (and (eq? (-> cur name) name) (type= cur catch-frame))
+      (throw-dispatch (the catch-frame cur) value))
 
-      ;; call exits
-      (typecase cur
-        (protect-frame ((-> (the protect-frame cur) exit)))))
+    ;; call exits
+    (typecase cur
+      (protect-frame ((-> (the protect-frame cur) exit)))))
 
   (msg-err "throw could not find tag ~A~%" name)
   (break))
@@ -1277,12 +1277,12 @@
 
     (let* ((old pp)
            (ret (begin
-                  ;; switch to new process
-                  (set! pp this)
-                  (set! (-> pp status) 'initialize)
-                  ;; run the function in a catch frame, so it can throw back with deactivate
-                  ;; or return value normally
-                  (the object (new 'stack 'catch-frame 'initialize func (& p0))))))
+                 ;; switch to new process
+                 (set! pp this)
+                 (set! (-> pp status) 'initialize)
+                 ;; run the function in a catch frame, so it can throw back with deactivate
+                 ;; or return value normally
+                 (the object (new 'stack 'catch-frame 'initialize func (& p0))))))
       (case (-> pp status)
         (initialize
          ;; returned without changing status, deactivate!
