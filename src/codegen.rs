@@ -604,6 +604,10 @@ impl Codegen {
                 let op = if wide { Opcode::Por } else { Opcode::Or };
                 self.emit(seg, op, &[inst.dst(), inst.src(0), reg(Gpr::R0)])
             }
+            (Some(Register::Gpr(_)), Some(Register::Hi)) => self.emit(seg, Opcode::Mfhi, &[inst.dst()]),
+            (Some(Register::Gpr(_)), Some(Register::Lo)) => self.emit(seg, Opcode::Mflo, &[inst.dst()]),
+            (Some(Register::Hi), Some(Register::Gpr(_))) => self.emit(seg, Opcode::Mthi, &[inst.src(0)]),
+            (Some(Register::Lo), Some(Register::Gpr(_))) => self.emit(seg, Opcode::Mtlo, &[inst.src(0)]),
             (Some(Register::Fpr(_)), Some(Register::Gpr(_))) => {
                 self.emit(seg, Opcode::Mtc1, &[inst.dst(), inst.src(0)])
             }
@@ -612,6 +616,18 @@ impl Codegen {
             }
             (Some(Register::Fpr(_)), Some(Register::Fpr(_))) => {
                 self.emit(seg, Opcode::Movs, &[inst.dst(), inst.src(0)])
+            }
+            (Some(Register::Gpr(_)), Some(Register::Vi(_))) => {
+                self.emit(seg, Opcode::Cfc2i, &[inst.dst(), inst.src(0)])
+            }
+            (Some(Register::Vi(_)), Some(Register::Gpr(_))) => {
+                self.emit(seg, Opcode::Ctc2i, &[inst.src(0), inst.dst()])
+            }
+            (Some(Register::Gpr(_)), Some(Register::Vf(_))) => {
+                self.emit(seg, Opcode::Qmfc2i, &[inst.dst(), inst.src(0)])
+            }
+            (Some(Register::Vf(_)), Some(Register::Gpr(_))) => {
+                self.emit(seg, Opcode::Qmtc2i, &[inst.src(0), inst.dst()])
             }
             _ => Err("unsupported register kinds for copy".into()),
         }
@@ -646,11 +662,11 @@ impl Codegen {
         if frame.save_fp {
             self.emit(seg, Opcode::Ld, &[reg(Gpr::FP), Imm(Immediate::AddrOffsetI16(8)), reg(Gpr::SP)])?;
         }
-        for (r, offset) in frame.gprs().rev() {
-            self.emit(seg, Opcode::Lq, &[reg(r), Imm(Immediate::AddrOffsetI16(offset)), reg(Gpr::SP)])?;
-        }
         for (r, offset) in frame.fprs().rev() {
             self.emit(seg, Opcode::Lwc1, &[Operand::Register(fprr(r)), Imm(Immediate::AddrOffsetI16(offset)), reg(Gpr::SP)])?;
+        }
+        for (r, offset) in frame.gprs().rev() {
+            self.emit(seg, Opcode::Lq, &[reg(r), Imm(Immediate::AddrOffsetI16(offset)), reg(Gpr::SP)])?;
         }
         self.emit(seg, Opcode::Jr, &[reg(Gpr::RA)])?;
         if frame.size != 0 {

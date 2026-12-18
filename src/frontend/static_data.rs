@@ -297,7 +297,7 @@ impl FileCompiler<'_> {
                         let lambda = self.compile_lambda(args)?;
                         self.lower(lambda, form)
                     }
-                    sym!("the") => {
+                    sym!("the") | sym!("the-as") => {
                         let [spec, arg] = args.collect_exact(&self.goos.heap)?;
                         let ty = self.parse_typespec(spec)?;
                         let value = self.with_expanded_form(arg, Self::static_reference)?;

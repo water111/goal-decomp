@@ -738,6 +738,9 @@ impl fmt::Display for FpcReg {
 pub struct ViReg(u8);
 
 impl ViReg {
+    pub const R: Self = Self(20);
+    pub const Q: Self = Self(22);
+
     pub const COUNT: usize = 32;
     pub const INFO: &'static [Option<&'static str>] = &[
         Some("vi00"),
@@ -803,6 +806,8 @@ impl fmt::Display for ViReg {
 pub struct VfReg(u8);
 
 impl VfReg {
+    pub const ZERO: Self = Self(0);
+
     pub const COUNT: usize = 32;
     pub const NAMES: &'static [&'static str] = &[
         "vf00", "vf01", "vf02", "vf03", "vf04", "vf05", "vf06", "vf07", "vf08", "vf09", "vf10",
@@ -810,7 +815,7 @@ impl VfReg {
         "vf22", "vf23", "vf24", "vf25", "vf26", "vf27", "vf28", "vf29", "vf30", "vf31",
     ];
 
-    fn from_index(idx: usize) -> Result<VfReg, String> {
+    pub fn from_index(idx: usize) -> Result<VfReg, String> {
         if idx < Self::COUNT {
             Ok(VfReg(idx as u8))
         } else {
@@ -834,6 +839,8 @@ impl fmt::Display for VfReg {
 pub enum Register {
     Gpr(Gpr),
     Fpr(Fpr),
+    Hi,
+    Lo,
     Cop0(Cop0Reg),
     Pc(PcReg),
     Fpc(FpcReg),
@@ -846,6 +853,8 @@ impl fmt::Display for Register {
         match self {
             Register::Gpr(r) => fmt::Display::fmt(r, f),
             Register::Fpr(r) => fmt::Display::fmt(r, f),
+            Register::Hi => f.write_str("hi"),
+            Register::Lo => f.write_str("lo"),
             Register::Cop0(r) => fmt::Display::fmt(r, f),
             Register::Pc(r) => fmt::Display::fmt(r, f),
             Register::Fpc(r) => fmt::Display::fmt(r, f),
@@ -969,7 +978,7 @@ impl fmt::Display for Immediate {
 /// fixed-function CPU register (eg: accumulator).
 /// These appear in the decoder simply to get these implicit operands to appear
 /// in assembly and don't participate in encoding/decoding.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FixedKind {
     I,
     Q,
@@ -2660,6 +2669,22 @@ impl OperandInfo {
             (OperandKind::Register { kind: RegKind::Cop0, .. }, Operand::Register(Register::Cop0(r))) => {
                 u32::from(r.0)
             }
+            (OperandKind::Register { kind: RegKind::Vf, .. }, Operand::Register(Register::Vf(r))) => {
+                u32::from(r.0)
+            }
+            (OperandKind::Register { kind: RegKind::Vi, .. }, Operand::Register(Register::Vi(r))) => {
+                u32::from(r.0)
+            }
+            (OperandKind::Fixed(expected), Operand::Fixed(actual)) if expected == actual => 0,
+            (Kind(K::Lane), Imm(Immediate::Lane(lane))) => match lane {
+                Lane::X => 0,
+                Lane::Y => 1,
+                Lane::Z => 2,
+                Lane::W => 3,
+            },
+            (Kind(K::LaneMask), Imm(Immediate::LaneMask { x, y, z, w })) => {
+                (u32::from(*x) << 3) | (u32::from(*y) << 2) | (u32::from(*z) << 1) | u32::from(*w)
+            }
             (Kind(K::U20), Imm(Immediate::U20(n))) if *n < 1 << 20 => *n,
             (Kind(K::I16), Imm(Immediate::I16(n)))
             | (Kind(K::BranchTarget), Imm(Immediate::BranchTarget(n)))
@@ -2721,10 +2746,10 @@ impl OpcodeTable {
             ImmediateKind::ShiftAmount => Ok(Immediate::ShiftAmount(value as u8)),
             ImmediateKind::BranchTarget => Ok(Immediate::BranchTarget(value as i16)),
             ImmediateKind::LaneMask => Ok(Immediate::LaneMask {
-                x: (value & 1) != 0,
-                y: (value & 2) != 0,
-                z: (value & 4) != 0,
-                w: (value & 8) != 0,
+                x: (value & 8) != 0,
+                y: (value & 4) != 0,
+                z: (value & 2) != 0,
+                w: (value & 1) != 0,
             }),
             ImmediateKind::Lane => Ok(Immediate::Lane(match value {
                 0 => Lane::X,

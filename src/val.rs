@@ -24,7 +24,11 @@ pub enum ValKind {
     /// A lambda that has not been compiled yet: it is either applied in place or lowered.
     Lambda(Box<Lambda>),
     /// A compiled function, with the keyword parameters its callers need.
-    Function { id: usize, keywords: Vec<KeywordParam> },
+    Function {
+        id: usize,
+        keywords: Vec<KeywordParam>,
+        inline: Option<Box<InlineFunction>>,
+    },
     Method(Box<Val>, Vec<KeywordParam>),
     Offset {
         base: Option<Box<Val>>,
@@ -52,9 +56,25 @@ pub struct LambdaParameters {
     pub keywords: Vec<KeywordParam>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum InlineMode {
+    Preferred,
+    Allowed,
+}
+
+#[derive(Clone)]
+pub struct InlineFunction {
+    pub mode: InlineMode,
+    pub owner: Option<SymId>,
+    pub ty: TypeSpecId,
+    pub params: Vec<Symbol>,
+    pub body: Object,
+}
+
 #[derive(Default)]
 pub struct LambdaDeclarations {
     pub segment: usize,
+    pub inline: Option<InlineMode>,
     pub asm_func: bool,
     pub no_gp: bool,
     pub stack_reg: bool,

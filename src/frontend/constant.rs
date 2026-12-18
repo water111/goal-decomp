@@ -180,26 +180,21 @@ impl FileCompiler<'_> {
         let count = (op == sym!("ash")).then(|| constants.pop().unwrap());
         let (arg, mut c) = constants.pop().unwrap();
         let mode = self.math_mode(c.ty, arg)?;
-        if mode == MathMode::Float {
-            let message = match op {
-                sym!("ash") => "ash requires an integer",
-                sym!("abs") => "abs requires a signed integer",
-                _ => "expected an integer",
-            };
-            return Err(arg.err(message));
-        }
-        let Constant::Int(n) = c.value else { unreachable!() };
-        c.value = match op {
-            sym!("ash") => {
+        c.value = match (op, c.value) {
+            (sym!("abs"), Constant::Float(x)) => Constant::Float(x.abs()),
+            (sym!("abs"), Constant::Int(n)) if mode.is_signed() => Constant::Int(n.wrapping_abs()),
+            (sym!("abs"), _) => return Err(arg.err("abs requires a signed integer or float")),
+            (sym!("lognot"), Constant::Int(n)) => Constant::Int(!n),
+            (sym!("lognot"), _) => return Err(arg.err("expected an integer")),
+            (sym!("ash"), Constant::Int(_)) => {
                 let (shift, count) = count.unwrap();
                 let Constant::Int(count) = count.value else {
                     return Err(shift.err("expected an integer shift count"));
                 };
                 Self::fold_shift(c.value, count, mode)
             }
-            sym!("lognot") => Constant::Int(!n),
-            _ if mode.is_signed() => Constant::Int(n.wrapping_abs()),
-            _ => return Err(arg.err("abs requires a signed integer")),
+            (sym!("ash"), _) => return Err(arg.err("ash requires an integer")),
+            _ => unreachable!(),
         };
         Ok(c)
     }

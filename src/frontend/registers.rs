@@ -91,7 +91,12 @@ impl FileCompiler<'_> {
             {
                 return self.load_memory(dst, op, *addr, form);
             }
-            (IrReg::VReg(reg), ValKind::Constant(c)) => return self.load_constant(*reg, &c, form),
+            (IrReg::VReg(reg), ValKind::Constant(c))
+                if self.current.function.regs[reg.index()].kind == RegKind::Gpr
+                    || matches!(c, Constant::Float(_)) =>
+            {
+                return self.load_constant(*reg, &c, form);
+            }
             (_, ValKind::None) => IrReg::Hreg(gprr(Gpr::R0)),
             (_, ValKind::Symbol(sym!("#f"))) => IrReg::Hreg(gprr(Gpr::S7)),
             (_, ValKind::Hreg(reg)) => IrReg::Hreg(reg),
@@ -122,6 +127,11 @@ impl FileCompiler<'_> {
     fn load_constant(&mut self, dst: VRegId, c: &Constant, form: Object) -> Result<(), Error> {
         match *c {
             Constant::Int(n) => self.load_integer(dst, n, form),
+            Constant::Float(n)
+                if n.to_bits() == 0 && self.current.function.regs[dst.index()].kind == RegKind::Fpr =>
+            {
+                self.emit(Ir::copy(IrReg::VReg(dst), IrReg::Hreg(gprr(Gpr::R0))), form)
+            }
             Constant::Float(n) => self.emit(Ir::Float(dst, n), form),
         }
     }

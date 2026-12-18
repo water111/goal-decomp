@@ -925,8 +925,12 @@ fn coalesce(
                 continue;
             }
 
-            let s = resolve(node_instr.src[0].unwrap());
-            let d = resolve(node_instr.dst.unwrap());
+            // Registers outside the allocator's register files have no graph node.
+            let (Some(src), Some(dst)) = (node_instr.src[0], node_instr.dst) else {
+                continue;
+            };
+            let s = resolve(src);
+            let d = resolve(dst);
 
             let (src, dst) = if s.is_web() { (s, d) } else { (d, s) };
             try_merge(src, dst, graph, &mut merges, &nodes.web_kinds);

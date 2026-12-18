@@ -7,6 +7,7 @@ use crate::project::Project;
 use crate::read::{FileId, SpanRef};
 use crate::scheme_object::{ClosureId, Error, Heap, KeywordParam, Object, Value};
 use crate::type_system::{Type, TypeSpecId};
+use crate::val::InlineFunction;
 
 use std::collections::BTreeMap;
 
@@ -18,7 +19,7 @@ pub enum DefKey {
     Global(SymId),
     TypeParent(SymId),
     Type(SymId),
-    InlineFunction(SymId),
+    InlineFunction(Option<SymId>, SymId),
     Function(SymId),
 }
 
@@ -30,7 +31,7 @@ impl DefKey {
             | Self::Global(name)
             | Self::TypeParent(name)
             | Self::Type(name)
-            | Self::InlineFunction(name)
+            | Self::InlineFunction(_, name)
             | Self::Function(name) => name,
         }
     }
@@ -42,7 +43,7 @@ impl DefKey {
             Self::Global(_) => "global",
             Self::TypeParent(_) => "type parent",
             Self::Type(_) => "type",
-            Self::InlineFunction(_) => "inline function",
+            Self::InlineFunction(..) => "inline function",
             Self::Function(_) => "function",
         }
     }
@@ -62,7 +63,7 @@ enum DefValue {
     TypeParent(Option<SymId>),
     Type(Box<Type>),
     Function(FunctionDef),
-    InlineFunction(TypeSpecId, Object),
+    InlineFunction(Box<InlineFunction>),
 }
 
 impl DefValue {
@@ -74,7 +75,7 @@ impl DefValue {
             Self::TypeParent(_) => DefKey::TypeParent(name),
             Self::Type(_) => DefKey::Type(name),
             Self::Function(_) => DefKey::Function(name),
-            Self::InlineFunction(..) => DefKey::InlineFunction(name),
+            Self::InlineFunction(f) => DefKey::InlineFunction(f.owner, name),
         }
     }
 
@@ -110,8 +111,9 @@ impl DefValue {
             (Self::Function(a), Self::Function(b)) => {
                 a.ty == b.ty && KeywordParam::equal(&a.keywords, &b.keywords, heap)
             }
-            (Self::InlineFunction(ta, a), Self::InlineFunction(tb, b)) => {
-                ta == tb && a.value.scheme_equal(&b.value, heap)
+            (Self::InlineFunction(a), Self::InlineFunction(b)) => {
+                a.ty == b.ty && a.mode == b.mode && a.params == b.params
+                    && a.body.value.scheme_equal(&b.body.value, heap)
             }
             _ => self.compatible(other),
         }
@@ -447,18 +449,25 @@ impl DefinitionContext<'_> {
         }
     }
 
-    pub fn try_lookup_inline_function(&mut self, name: SymId, at: SpanRef) -> Option<Object> {
-        match self.try_lookup(DefKey::InlineFunction(name), Some(at))? {
-            DefValue::InlineFunction(_, form) => Some(*form),
+    pub fn try_lookup_inline_function(
+        &mut self,
+        owner: Option<SymId>,
+        name: SymId,
+        at: SpanRef,
+    ) -> Option<&InlineFunction> {
+        match self.try_lookup(DefKey::InlineFunction(owner, name), Some(at))? {
+            DefValue::InlineFunction(f) => Some(f),
             _ => unreachable!(),
         }
     }
 
-    pub fn lookup_inline_function(&mut self, st: &SymbolTable, name: SymId, at: SpanRef) -> Result<Object, Error> {
-        match self.lookup(st, DefKey::InlineFunction(name), at)? {
-            DefValue::InlineFunction(_, form) => Ok(*form),
-            _ => unreachable!(),
-        }
+    pub fn define_inline_function(
+        &mut self,
+        name: SymId,
+        function: Box<InlineFunction>,
+        at: SpanRef,
+    ) -> Result<(), Error> {
+        self.define(name, DefValue::InlineFunction(function), at)
     }
 
     pub fn define_function(
@@ -467,7 +476,7 @@ impl DefinitionContext<'_> {
         ty: TypeSpecId,
         keywords: Vec<KeywordParam>,
         external: bool,
-        inline_form: Option<Object>,
+        inline: Option<Box<InlineFunction>>,
         at: SpanRef,
     ) -> Result<(), Error> {
         self.define_global(name, ty, at)?;
@@ -480,8 +489,8 @@ impl DefinitionContext<'_> {
             }),
             at,
         )?;
-        if let Some(form) = inline_form {
-            self.define(name, DefValue::InlineFunction(ty, form), at)?;
+        if let Some(f) = inline {
+            self.define_inline_function(name, f, at)?;
         }
         Ok(())
     }
@@ -689,7 +698,8 @@ impl CompilerDefs {
         };
         for def in self.definitions.values().filter_map(|d| d.value.as_ref()) {
             match def {
-                DefValue::Constant(obj) | DefValue::InlineFunction(_, obj) => roots.push(obj.value),
+                DefValue::Constant(obj) => roots.push(obj.value),
+                DefValue::InlineFunction(f) => roots.push(f.body.value),
                 DefValue::Macro(id) => roots.push(Value::Closure(*id)),
                 DefValue::Function(f) => defaults(&f.keywords, &mut roots),
                 DefValue::Type(ty) => {

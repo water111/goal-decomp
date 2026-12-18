@@ -57,7 +57,7 @@ impl FileCompiler<'_> {
             return Err(arg.err(message));
         }
         let ty = input.ty;
-        Ok((self.to_reg(input, arg)?, ty, mode))
+        Ok((self.to_vreg(input, RegKind::Gpr, arg)?, ty, mode))
     }
 
     /// Compile an argument that should be an address.
@@ -149,7 +149,7 @@ impl FileCompiler<'_> {
             (true, _) => Opcode::Dsrl,
         };
         let ty = input.ty;
-        let src = self.to_reg(input, form)?;
+        let src = self.to_vreg(input, RegKind::Gpr, form)?;
         let dst = self.shift_gpr(src, op, (count.unsigned_abs() & 63) as u8, form)?;
         Ok(Val::reg(ty, dst))
     }
@@ -175,13 +175,13 @@ impl FileCompiler<'_> {
             && let Ok(n) = u16::try_from(n)
         {
             let value = self.math_arg(arg, mode)?;
-            let lhs = self.to_reg(value, arg)?;
+            let lhs = self.to_vreg(value, RegKind::Gpr, arg)?;
             let imm = imm(Immediate::U16(n));
             (op, lhs, imm)
         } else {
-            let lhs = self.to_reg(result, first)?;
+            let lhs = self.to_vreg(result, RegKind::Gpr, first)?;
             let rhs = self.math_arg(arg, mode)?;
-            (op, lhs, VReg(self.to_reg(rhs, arg)?))
+            (op, lhs, VReg(self.to_vreg(rhs, RegKind::Gpr, arg)?))
         };
         let dst = self.gpr_op(opcode, [VReg(lhs), operand], form)?;
         Ok(Val::reg(ty, dst))
@@ -386,10 +386,19 @@ impl FileCompiler<'_> {
         mut args: ListIterator,
     ) -> Result<Val, Error> {
         let [arg] = args.collect_exact(&self.goos.heap)?;
-        let (src, ty, mode) = self.integer_operand(arg, "abs requires a signed integer")?;
-        if !mode.is_signed() {
-            return Err(arg.err("abs requires a signed integer"));
+        let value = self.compile_form(arg, false)?;
+        let ty = value.ty;
+        let mode = self.math_mode(ty, arg)?;
+        if mode == MathMode::Float {
+            let src = self.to_vreg(value, RegKind::Fpr, arg)?;
+            let dst = self.new_reg(RegKind::Fpr);
+            self.asm(Opcode::Abss, [VReg(dst), VReg(src)], form)?;
+            return Ok(Val::reg(ty, dst));
         }
+        if !mode.is_signed() {
+            return Err(arg.err("abs requires a signed integer or float"));
+        }
+        let src = self.to_vreg(value, RegKind::Gpr, arg)?;
         let dst = self.gpr_copy(IrReg::VReg(src), form)?;
         let done = self.current.function.new_label();
         self.emit(Ir::branch(BranchCondition::LtZero(IrReg::VReg(dst)), done, true), form)?;
@@ -413,7 +422,7 @@ impl FileCompiler<'_> {
             return self.fixed_ash(Val::reg(ty, src), mode, n, form);
         }
         // Shift left for a nonnegative count, otherwise right by its negation.
-        let amount = self.to_reg(count, shift)?;
+        let amount = self.to_vreg(count, RegKind::Gpr, shift)?;
         let dst = self.gpr_copy(IrReg::VReg(src), form)?;
         let done = self.current.function.new_label();
         self.emit(Ir::branch(BranchCondition::GeZero(IrReg::VReg(amount)), done, true), form)?;
