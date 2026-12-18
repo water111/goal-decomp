@@ -363,17 +363,17 @@ impl FileCompiler<'_> {
                     self.defs.try_lookup_type_or_parent(base, None)?
                 };
                 let value = info.and_then(|t| t.kind.value_type());
+                let unboxed = matches!(info.map(|t| &t.kind), Some(TypeKind::Structure(s)) if s.tag_offset == 0);
                 let directive = match print_as {
                     Some(sym!("hex")) => "#x~X".into(),
-                    Some(sym!("meters")) => "~M".into(),
-                    Some(sym!("deg")) => "~R".into(),
+                    Some(sym!("meters")) => "(meters ~m)".into(),
+                    Some(sym!("deg")) => "(deg ~r)".into(),
+                    Some(sym!("seconds")) => "(seconds ~e)".into(),
                     Some(other) => format!("~`{}`P", self.goos.st.lookup(other)),
-                    None if base == sym!("pointer") => "#x~X".into(),
+                    None if self.defs.is_subtype(base, sym!("pointer"))? => "#x~X".into(),
                     None if value.is_some_and(|v| v.fpr) => "~f".into(),
                     None if value.is_some_and(|v| v.integer) => "~D".into(),
-                    None if inline
-                        || matches!(info.map(|t| &t.kind), Some(TypeKind::Structure(s)) if s.tag_offset == 0) =>
-                    {
+                    None if inline || unboxed => {
                         format!("#<{} @ #x~X>", self.goos.st.lookup(base))
                     }
                     None => "~A".into(),

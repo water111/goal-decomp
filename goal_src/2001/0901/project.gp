@@ -24,4 +24,8 @@
                   ("quaternion-h" "vector-h" kernel)
                   ("euler-h" "vector-h" kernel)
                   ("transform-h" "vector-h" kernel)
+                  ("geometry-h" "vector-h" kernel)
+                  ("trigonometry-h" "vector-h" kernel)
+                  ("transformq-h" "types-h" "vector-h" "transform-h" "quaternion-h" kernel)
+                  ("bounding-box" "bounding-box-h")
                   ))

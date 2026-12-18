@@ -256,16 +256,35 @@ fn label_name(label: Label, label_ids: &BTreeMap<Label, u32>) -> String {
     }
 }
 
+/// A GOAL string stores its capacity followed by null-terminated bytes.
+fn string_contents(data: &[u8]) -> Option<&[u8]> {
+    let (size, bytes) = data.split_first_chunk::<4>()?;
+    let capacity = u32::from_le_bytes(*size) as usize;
+    let storage = bytes.get(..=capacity)?;
+    let end = storage.iter().position(|&b| b == 0)?;
+    Some(&storage[..end])
+}
+
 /// Write the disassembly for a word in the data section.
 fn disasm_data_word(
     word: &LinkedWord,
+    word_idx: usize,
     out: &mut String,
     segment: &Segment,
     label_ids: &BTreeMap<Label, u32>,
 ) {
     match word.link {
         WordLink::None => writeln!(out, "  .word 0x{:08x}", word.value),
-        WordLink::Type(i) => writeln!(out, "  .type {}", segment.types[i].name),
+        WordLink::Type(i) => {
+            let name = &segment.types[i].name;
+            write!(out, "  .type {name}").unwrap();
+            if name == "string"
+                && let Some(text) = string_contents(&segment.data[(word_idx + 1) * 4..])
+            {
+                write!(out, "  ;; \"{}\"", text.escape_ascii()).unwrap();
+            }
+            writeln!(out)
+        }
         WordLink::Symbol(i) => writeln!(out, "  .symbol {}", segment.symbols[i].name),
         WordLink::Bt(_) => writeln!(out, "unexpected bt in data"),
         WordLink::Fp(_) => writeln!(out, "unexpected fp in data"),
@@ -496,7 +515,7 @@ fn objdump(obj: &goalc::ObjectFile) {
         }
 
         // write words
-        for word in &segment_words[seg_idx] {
+        for (word_idx, word) in segment_words[seg_idx].iter().enumerate() {
             if let Some(i) = word.label_id {
                 writeln!(out, "L{}:", i).unwrap();
             }
@@ -524,7 +543,7 @@ fn objdump(obj: &goalc::ObjectFile) {
             if word.in_function.is_some() {
                 disasm_func_word(word, &mut out, segment, &label_ids, &op_table, seg_idx);
             } else {
-                disasm_data_word(word, &mut out, segment, &label_ids);
+                disasm_data_word(word, word_idx, &mut out, segment, &label_ids);
             }
         }
 

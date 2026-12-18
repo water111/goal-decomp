@@ -1,0 +1,73 @@
+
+(deftype transformq (transform)
+  ((quat quaternion :inline #t :overlay-at rot))
+  (:documentation "transform specialized to use quaternion for rotation."))
+
+(deftype trsq (trs)
+  ((quat quaternion :inline #t :overlay-at rot))
+  (:documentation "trs specialized to use quaternion for rotation."))
+
+(deftype trsqv (trsq)
+  ;; Actor logic-pause distance adjustment (fits in padding)
+  ((pause-adjust-distance float :print-as meters :offset 4)
+   ;; Navigation bounding-sphere radius (fits in padding)
+   (nav-radius            float :print-as meters :offset 8)
+   ;; Linear velocity in meters per second.
+   (transv                vector :inline #t :print-as vector)
+   ;; Angular velocity in rotation units per second.
+   (rotv                  vector :inline #t :print-as vector)
+   ;; Scale velocity.
+   (scalev                vector :inline #t :print-as vector)
+   ;; Desired orientation for controller.
+   (dir-targ              quaternion :inline #t)
+   ;; Filter for changing directions, avoids turning 180 degrees
+   ;; all the time for noise when nearly stationary.
+   (angle-change-time     time-frame)
+   (old-y-angle-diff      float))
+  (:documentation
+   "Transform with velocity. This is used to describe the state
+    of game objects, so it has gained some odd extra fields.")
+  (:methods
+    (defmethod dummy9 () none)
+    (defmethod dummy10 () none)
+    (defmethod dummy11 () none)
+    (defmethod dummy12 () none)
+    (defmethod dummy13 () none)
+    (defmethod dummy14 () none)
+    (defmethod dummy15 () none)
+    (defmethod dummy16 () none)
+    (defmethod dummy17 () none)
+    (defmethod dummy18 () none)
+    (defmethod dummy19 () none)
+    (defmethod dummy20 () none)
+    (defmethod dummy21 () none)
+    (defmethod y-angle ((this _type_))
+      float)
+    (defmethod y-angle-to ((this _type_) (point vector))
+      float)
+    (defmethod delta-y-angle-to ((this _type_) (point vector))
+      float)
+    (defmethod dummy25 () none)
+    (defmethod dummy26 () none)
+    (defmethod dummy27 () none)))
+
+(defun-extern vector-! ((dst vector) (a vector) (b vector)) vector)
+(defun-extern vector-y-angle ((v vector)) float)
+
+(defmethod y-angle-to ((this trsqv) (point vector))
+  "Get the angle in the y-axis plane from this to point."
+  ;; TODO
+  ;; (declare (inline))
+  (vector-y-angle (vector-! (new 'stack-no-clear 'vector)
+                            point
+                            (-> this trans))))
+
+(defun-extern deg-diff ((a float) (b float)) float)
+
+(defmethod delta-y-angle-to ((this trsqv) (point vector))
+  ;; MATCH: Looks like above method is inlined, but introducing a
+  ;; copy of this's vreg changes coloring, so not inlining for now.
+  (deg-diff (y-angle this)
+            (vector-y-angle (vector-! (new 'stack-no-clear 'vector)
+                                      point
+                                      (-> this trans)))))

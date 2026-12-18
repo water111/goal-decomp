@@ -10,6 +10,8 @@ pub(super) enum AsmMath {
     Sub,
     Mul,
     Madd,
+    Min,
+    Max,
 }
 
 pub(super) enum Asm {
@@ -95,6 +97,8 @@ impl Asm {
             sym!("sub") => Self::Math(AsmMath::Sub),
             sym!("mul") => Self::Math(AsmMath::Mul),
             sym!("madd") => Self::Math(AsmMath::Madd),
+            sym!("min.vf") => Self::Math(AsmMath::Min),
+            sym!("max.vf") => Self::Math(AsmMath::Max),
             sym!("xor") => Self::Xor,
             sym!("sqrt") => Self::Sqrt,
             sym!("rnext") => Self::Rnext,
@@ -333,9 +337,7 @@ impl FileCompiler<'_> {
                     [r, b, o] => (r, b, Some(o)),
                     _ => return Err(form.err("expected a register, a base and an optional offset")),
                 };
-                let [reg, offset, base] = &self.codegen.ops().info(opcode).operands[..] else {
-                    unreachable!()
-                };
+                let reg = &self.codegen.ops().info(opcode).operands[0];
                 let (opcode, r) = match opcode {
                     Opcode::Lq if let (dst @ IrReg::Hreg(Register::Vf(_)), _) = self.asm_dst(r)? => {
                         (Opcode::Lqc2, dst.operand())
@@ -347,12 +349,14 @@ impl FileCompiler<'_> {
                     }
                     _ => (opcode, self.asm_operand(reg, r)?),
                 };
-                let b = self.asm_operand(base, b)?;
-                let o = match o {
-                    Some(o) => self.asm_operand(offset, o)?,
-                    None => imm(Immediate::AddrOffsetI16(0)),
-                };
-                Ir::Asm(opcode, [r, o, b].into())
+                let mut addr = self.compile_form(b, false)?;
+                if let Some(offset) = o {
+                    let delta = i16::try_from(self.constant_i64(offset)?)
+                        .map_err(|_| offset.err("immediate out of range"))?;
+                    addr = Val::new(addr.ty, addr.displaced(delta.into()));
+                }
+                let (base, offset) = self.memory_address(addr, b)?;
+                Ir::Asm(opcode, [r, imm(Immediate::AddrOffsetI16(offset)), base.operand()].into())
             }
             Asm::MoveToCop0 => {
                 // Written destination first, unlike mtc0.

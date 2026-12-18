@@ -254,12 +254,6 @@ impl<'a> FileCompiler<'a> {
 
     fn new_args(&self, args: &mut ListIterator) -> Result<(Object, Object, SymId), Error> {
         let heap = args.next_e(&self.goos.heap)?;
-        if !matches!(
-            self.quoted_symbol(heap),
-            Some(sym!("static") | sym!("global") | sym!("process") | sym!("stack") | sym!("debug"))
-        ) {
-            return Err(heap.err("expected 'static, 'global, 'process, 'stack or 'debug"));
-        }
         let spec = args.next_e(&self.goos.heap)?;
         let name = self
             .quoted_symbol(spec)
@@ -270,6 +264,7 @@ impl<'a> FileCompiler<'a> {
     fn new_inline_array(
         &mut self,
         heap: Object,
+        on_stack: bool,
         element: Object,
         count: Object,
         form: Object,
@@ -282,14 +277,12 @@ impl<'a> FileCompiler<'a> {
         let inline = self.value_type(ty)?.is_none();
         let stride = self.field_layout(ty, inline, form)?.stride;
         let array = self.specs.intern(sym!("inline-array"), &[ty], None);
-        if self.quoted_symbol(heap) == Some(sym!("stack")) {
+        if on_stack {
             let bytes = self
                 .constant_u32(count)?
                 .checked_mul(stride)
                 .ok_or_else(|| count.err("array size overflow"))?;
-            let offset = self.reserve_stack(bytes, STRUCTURE_ALIGNMENT.into(), form)?;
-            let sp = self.simple_val("pointer", ValKind::Hreg(gprr(Gpr::SP)));
-            return Ok(Val::new(array, sp.displaced(offset)));
+            return self.stack_address(array, bytes, form);
         }
         let malloc = self.goos.st.intern("malloc");
         let malloc = self.global(malloc, at)?;
@@ -667,21 +660,40 @@ impl<'a> FileCompiler<'a> {
         statement_position: bool,
     ) -> Result<Val, Error> {
         let (heap, spec, name) = self.new_args(&mut args)?;
-        if self.quoted_symbol(heap) == Some(sym!("static")) {
-            return self.new_static(name, args, form);
-        }
+        let allocation = self.quoted_symbol(heap);
+        let on_stack = match allocation {
+            Some(sym!("static")) => return self.new_static(name, args, form),
+            Some(sym!("global") | sym!("process") | sym!("debug")) => false,
+            Some(sym!("stack") | sym!("stack-no-clear")) => true,
+            _ => {
+                return Err(heap
+                    .err("expected 'static, 'global, 'process, 'stack, 'stack-no-clear or 'debug"));
+            }
+        };
         if name == sym!("inline-array") {
             let [element, count] = args.collect_exact(&self.goos.heap)?;
-            return self.new_inline_array(heap, element, count, form);
+            return self.new_inline_array(heap, on_stack, element, count, form);
+        }
+        if allocation == Some(sym!("stack-no-clear")) {
+            args.ended_e()?;
+            let ty = self.defs.lookup_type(&self.goos.st, name, at)?;
+            let TypeKind::Structure(s) = &ty.kind else {
+                return Err(spec.err("expected a structure"));
+            };
+            if s.dynamic || s.tag_offset != 0 {
+                return Err(spec.err("stack-no-clear requires a fixed-size unboxed structure"));
+            }
+            let size = s.size;
+            let result = self.specs.simple(name);
+            return self.stack_address(result, size, form);
         }
         let new = self.get_method_of_type(name, sym!("new"), form)?;
         let args = self.bind_keywords(&new, args, 2, form)?;
         let func = self.copy_to_gpr(new, form)?;
-        let heap_val = if self.quoted_symbol(heap) == Some(sym!("stack")) {
+        let heap_val = if on_stack {
             let size = self.defs.lookup_type(&self.goos.st, name, at)?.flag_size();
-            let offset = self.reserve_stack(size, STRUCTURE_ALIGNMENT.into(), form)?;
-            let sp = self.simple_val("pointer", ValKind::Hreg(gprr(Gpr::SP)));
-            self.simple_val("symbol", sp.displaced(offset))
+            let symbol = self.ty("symbol");
+            self.stack_address(symbol, size, form)?
         } else {
             self.compile_form(heap, false)?
         };
@@ -2289,6 +2301,12 @@ impl<'a> FileCompiler<'a> {
             params,
             body: args.p,
         })
+    }
+
+    fn stack_address(&mut self, ty: TypeSpecId, bytes: u32, form: Object) -> Result<Val, Error> {
+        let offset = self.reserve_stack(bytes, STRUCTURE_ALIGNMENT.into(), form)?;
+        let sp = self.simple_val("pointer", ValKind::Hreg(gprr(Gpr::SP)));
+        Ok(Val::new(ty, sp.displaced(offset)))
     }
 
     fn reserve_stack(&mut self, bytes: u32, align: u32, form: Object) -> Result<i32, Error> {

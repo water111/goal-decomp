@@ -133,14 +133,17 @@ impl FileCompiler<'_> {
         use Destination::*;
 
         let (vector, broadcast, scalar_q) = match (op, &dst) {
-            (Add, Vf(_)) => (Opcode::Vadd, Opcode::Vaddbc, Opcode::Vaddq),
-            (Sub, Vf(_)) => (Opcode::Vsub, Opcode::Vsubbc, Opcode::Vsubq),
-            (Mul, Vf(_)) => (Opcode::Vmul, Opcode::Vmulbc, Opcode::Vmulq),
-            (Madd, Vf(_)) => (Opcode::Vmadd, Opcode::Vmaddbc, Opcode::Vmaddq),
-            (Add, Acc) => (Opcode::Vadda, Opcode::Vaddabc, Opcode::Vaddaq),
-            (Sub, Acc) => (Opcode::Vsuba, Opcode::Vsubabc, Opcode::Vsubaq),
-            (Mul, Acc) => (Opcode::Vmula, Opcode::Vmulabc, Opcode::Vmulaq),
-            (Madd, Acc) => (Opcode::Vmadda, Opcode::Vmaddabc, Opcode::Vmaddaq),
+            (Add, Vf(_)) => (Opcode::Vadd, Opcode::Vaddbc, Some(Opcode::Vaddq)),
+            (Sub, Vf(_)) => (Opcode::Vsub, Opcode::Vsubbc, Some(Opcode::Vsubq)),
+            (Mul, Vf(_)) => (Opcode::Vmul, Opcode::Vmulbc, Some(Opcode::Vmulq)),
+            (Madd, Vf(_)) => (Opcode::Vmadd, Opcode::Vmaddbc, Some(Opcode::Vmaddq)),
+            (Min, Vf(_)) => (Opcode::Vmini, Opcode::Vminibc, None),
+            (Max, Vf(_)) => (Opcode::Vmax, Opcode::Vmaxbc, None),
+            (Add, Acc) => (Opcode::Vadda, Opcode::Vaddabc, Some(Opcode::Vaddaq)),
+            (Sub, Acc) => (Opcode::Vsuba, Opcode::Vsubabc, Some(Opcode::Vsubaq)),
+            (Mul, Acc) => (Opcode::Vmula, Opcode::Vmulabc, Some(Opcode::Vmulaq)),
+            (Madd, Acc) => (Opcode::Vmadda, Opcode::Vmaddabc, Some(Opcode::Vmaddaq)),
+            (Min | Max, Acc) => return Err(form.err("min.vf and max.vf cannot write acc")),
         };
         let dst = match dst {
             Vf(reg) => vf(reg),
@@ -158,12 +161,13 @@ impl FileCompiler<'_> {
         let lhs = self.vu_src(a)?;
         let rhs = self.compile_form(b, false)?;
         if let ValKind::Hreg(Register::Vi(ViReg::Q)) = rhs.kind {
+            let scalar_q = scalar_q.ok_or_else(|| b.err("expected a vector register"))?;
             args.ended_e()?;
             self.asm(scalar_q, [mask, dst, lhs, fixed(FixedKind::Q)], form)?;
             return Ok(self.none());
         }
         let ValKind::Hreg(Register::Vf(reg)) = rhs.kind else {
-            return Err(b.err("expected a vector register or Q"));
+            return Err(b.err("invalid VU arithmetic operand"));
         };
         let rhs = vf(reg);
         if args.ended() {
