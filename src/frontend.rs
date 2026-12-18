@@ -1409,6 +1409,13 @@ impl<'a> FileCompiler<'a> {
         }
     }
 
+    fn quad_store_source(&mut self, value: Val, form: Object) -> Result<(Opcode, IrReg), Error> {
+        match value.kind {
+            ValKind::Hreg(reg @ Register::Vf(_)) => Ok((Opcode::Sqc2, IrReg::Hreg(reg))),
+            _ => Ok((Opcode::Sq, self.to_gpr(value, form)?)),
+        }
+    }
+
     fn store_memory(
         &mut self,
         addr: Val,
@@ -1417,15 +1424,17 @@ impl<'a> FileCompiler<'a> {
         form: Object,
     ) -> Result<Val, Error> {
         let layout = self.value_type(ty)?;
+        let size = layout.map_or(POINTER_SIZE, |v| v.size);
         let (op, src) = if layout.is_some_and(|v| v.fpr) {
             (Opcode::Swc1, self.to_reg_of(value, RegKind::Fpr, form)?)
+        } else if size == 16 {
+            self.quad_store_source(value, form)?
         } else {
-            let op = match layout.map_or(POINTER_SIZE, |v| v.size) {
+            let op = match size {
                 1 => Opcode::Sb,
                 2 => Opcode::Sh,
                 4 => Opcode::Sw,
                 8 => Opcode::Sd,
-                16 => Opcode::Sq,
                 _ => return Err(form.err("unsupported store size")),
             };
             (op, self.to_gpr(value, form)?)

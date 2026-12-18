@@ -988,6 +988,14 @@
   (:methods
     (defmethod new ((heap symbol) (type type) (count int)) _type_)))
 
+(defmacro make-inline-array-class (type-name)
+  "Create an inline-array-class for the given type."
+  (let ((array-name (string->symbol (string-append (symbol->string type-name) "-array"))))
+    `(begin
+      (deftype ,array-name (inline-array-class)
+        ((data ,type-name :inline #t 0 :overlay-at storage)))
+      (set! (-> ,array-name heap-base) (size-of ,type-name)))))
+
 (defmethod new inline-array-class ((allocation symbol) (type-to-make type) (count int))
   "Allocate an inline array with count elements."
   (let ((this (object-new

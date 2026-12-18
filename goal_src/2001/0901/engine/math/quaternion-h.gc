@@ -1,0 +1,17 @@
+(deftype quaternion (structure)
+  ((data float 4)
+   (x    float :overlay-at (-> data 0))
+   (y    float :overlay-at (-> data 1))
+   (z    float :overlay-at (-> data 2))
+   (w    float :overlay-at (-> data 3))
+   (vec  vector :inline #t :overlay-at x)
+   (quad uint128 :overlay-at x))
+  (:documentation
+   "Quaternion in x, y, z, w order.
+    This is a compact and efficient representation of a rotation."))
+
+
+(define *unity-quaternion*
+    (new 'static 'quaternion :w 1.0))
+
+(none)

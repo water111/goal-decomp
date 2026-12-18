@@ -55,7 +55,7 @@ impl VRegDef {
 }
 
 /// Register identifier for IR.
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq)]
 pub enum IrReg {
     VReg(VRegId),
     Hreg(ee::Register),

@@ -20,6 +20,11 @@ pub(crate) fn vu_register(name: &str) -> Option<Register> {
     }
 }
 
+pub(super) enum Destination {
+    Vf(VfReg),
+    Acc,
+}
+
 fn vf(reg: VfReg) -> AsmOperand {
     Ee(Operand::Register(Register::Vf(reg)))
 }
@@ -112,23 +117,49 @@ impl FileCompiler<'_> {
         }
     }
 
-    pub(super) fn vu_add(
+    pub(super) fn is_vu_acc(&mut self, arg: Object) -> bool {
+        let acc = Symbol::Interned(sym!("acc"));
+        matches!(arg.value, Value::Symbol(name) if name == acc) && self.lookup_local(acc).is_none()
+    }
+
+    pub(super) fn vu_math(
         &mut self,
-        op: Opcode,
-        dst: VfReg,
+        op: AsmMath,
+        dst: Destination,
         mut args: ListIterator,
         form: Object,
     ) -> Result<Val, Error> {
+        use AsmMath::*;
+        use Destination::*;
+
+        let (vector, broadcast, scalar_q) = match (op, &dst) {
+            (Add, Vf(_)) => (Opcode::Vadd, Opcode::Vaddbc, Opcode::Vaddq),
+            (Sub, Vf(_)) => (Opcode::Vsub, Opcode::Vsubbc, Opcode::Vsubq),
+            (Mul, Vf(_)) => (Opcode::Vmul, Opcode::Vmulbc, Opcode::Vmulq),
+            (Madd, Vf(_)) => (Opcode::Vmadd, Opcode::Vmaddbc, Opcode::Vmaddq),
+            (Add, Acc) => (Opcode::Vadda, Opcode::Vaddabc, Opcode::Vaddaq),
+            (Sub, Acc) => (Opcode::Vsuba, Opcode::Vsubabc, Opcode::Vsubaq),
+            (Mul, Acc) => (Opcode::Vmula, Opcode::Vmulabc, Opcode::Vmulaq),
+            (Madd, Acc) => (Opcode::Vmadda, Opcode::Vmaddabc, Opcode::Vmaddaq),
+        };
+        let dst = match dst {
+            Vf(reg) => vf(reg),
+            Acc => fixed(FixedKind::Acc),
+        };
         let mask = imm(self.vu_mask(&mut args)?);
+        if op == Madd {
+            let addend = args.next_e(&self.goos.heap)?;
+            if !self.is_vu_acc(addend) {
+                return Err(addend.err("madd requires acc as its first source"));
+            }
+        }
         let a = args.next_e(&self.goos.heap)?;
         let b = args.next_e(&self.goos.heap)?;
         let lhs = self.vu_src(a)?;
-        let add = matches!(op, Opcode::Daddu);
         let rhs = self.compile_form(b, false)?;
         if let ValKind::Hreg(Register::Vi(ViReg::Q)) = rhs.kind {
             args.ended_e()?;
-            let op = if add { Opcode::Vaddq } else { Opcode::Vsubq };
-            self.asm(op, [mask, vf(dst), lhs, fixed(FixedKind::Q)], form)?;
+            self.asm(scalar_q, [mask, dst, lhs, fixed(FixedKind::Q)], form)?;
             return Ok(self.none());
         }
         let ValKind::Hreg(Register::Vf(reg)) = rhs.kind else {
@@ -136,12 +167,10 @@ impl FileCompiler<'_> {
         };
         let rhs = vf(reg);
         if args.ended() {
-            let op = if add { Opcode::Vadd } else { Opcode::Vsub };
-            self.asm(op, [mask, vf(dst), lhs, rhs], form)?;
+            self.asm(vector, [mask, dst, lhs, rhs], form)?;
         } else {
             let [selector] = args.collect_exact(&self.goos.heap)?;
-            let op = if add { Opcode::Vaddbc } else { Opcode::Vsubbc };
-            self.asm(op, [lane(selector)?, mask, vf(dst), lhs, rhs], form)?;
+            self.asm(broadcast, [lane(selector)?, mask, dst, lhs, rhs], form)?;
         }
         Ok(self.none())
     }

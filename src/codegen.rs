@@ -15,60 +15,6 @@ use crate::regalloc::*;
 use crate::type_system::{BASIC_ALIGNMENT, OBJECT_METHOD_COUNT, PAIR_TAG_OFFSET};
 
 impl Ir {
-    fn replace_read(&mut self, ops: &OpcodeTable, from: VRegId, to: VRegId) -> Result<(), String> {
-        use BranchCondition::*;
-        let replace = |v: &mut VRegId| {
-            if *v == from {
-                *v = to;
-            }
-        };
-        let replace_reg = |reg: &mut IrReg| {
-            if let IrReg::VReg(id) = reg {
-                replace(id);
-            }
-        };
-        match self {
-            Ir::Move { src, .. } | Ir::StoreGlobal(_, src) => replace_reg(src),
-            Ir::AddressLo(_, hi) => replace(hi),
-            Ir::Branch { condition, .. } => match condition {
-                Truthy(r) | Falsy(r) | Zero(r) | Nonzero(r) | GtZero(r) | GeZero(r) | LtZero(r) => {
-                    replace_reg(r)
-                }
-                Eq(a, b) | Ne(a, b) => {
-                    replace_reg(a);
-                    replace_reg(b);
-                }
-                Always | Cop1(_) => return Err("branch has no register read".into()),
-            },
-            Ir::Asm(op, args) => {
-                for (arg, spec) in args.iter_mut().zip(&ops.info(*op).operands) {
-                    let OperandKind::Register { access, .. } = &spec.kind else {
-                        continue;
-                    };
-                    if matches!(access, RegAccess::ReadWrite) {
-                        return Err("cannot spill a read-write instruction".into());
-                    }
-                    if matches!(access, RegAccess::Read)
-                        && let AsmOperand::VReg(v) = arg
-                    {
-                        replace(v);
-                    }
-                }
-            }
-            Ir::Align(_)
-            | Ir::Call(_)
-            | Ir::Integer(..)
-            | Ir::Float(..)
-            | Ir::Symbol(..)
-            | Ir::Static(..)
-            | Ir::LoadGlobal(..)
-            | Ir::AddressHi(..) => {
-                return Err("expected a virtual register read for spill".into());
-            }
-        }
-        Ok(())
-    }
-
     fn reg_info(&self, ops: &OpcodeTable, in_delay_slot: bool) -> Result<RaInstruction, String> {
         use IrReg::VReg;
         let mut src = ArrayVec::new();
@@ -192,7 +138,7 @@ impl Function {
         reg: VRegId,
         gpr_op: Opcode,
         fpr_op: Opcode,
-    ) -> Result<(), String> {
+    ) -> Result<Ir, String> {
         let info = &self.regs[reg.index()];
         if info.single_web {
             return Err("cannot spill a fixed web".into());
@@ -206,9 +152,7 @@ impl Function {
             RegKind::Fpr => fpr_op,
         };
         let offset = AsmOperand::Ee(Operand::Immediate(Immediate::AddrOffsetI16(addr)));
-        self.code
-            .push(Ir::Asm(op, [AsmOperand::VReg(reg), offset, gpr(Gpr::SP)].into()));
-        Ok(())
+        Ok(Ir::Asm(op, [AsmOperand::VReg(reg), offset, gpr(Gpr::SP)].into()))
     }
 }
 
@@ -249,8 +193,9 @@ fn find_basic_blocks(function: &Function) -> Vec<BasicBlock> {
                 },
                 _,
             ] if start < end => {
-                successors.push(starts.binary_search(&function.label_pos(*target)).unwrap());
-                if !likely && !matches!(condition, BranchCondition::Always) {
+                let target = starts.binary_search(&function.label_pos(*target)).unwrap();
+                successors.push(target);
+                if !likely && !matches!(condition, BranchCondition::Always) && target != i + 1 {
                     successors.push(i + 1);
                 }
             }
@@ -678,19 +623,35 @@ impl Codegen {
         Ok(())
     }
 
-    fn allocate(&self, function: &mut Function) -> Result<RegisterAllocation, String> {
-        const MAX_SPILL_PASSES: usize = 3;
-        for pass in 0..=MAX_SPILL_PASSES {
-            match self.try_allocate(function, pass > 0)? {
+    /// Allocate registers, printing each attempt in the regression test format
+    /// when dump is set.
+    fn allocate(&self, function: &mut Function, dump: bool) -> Result<RegisterAllocation, String> {
+        const MAX_SPILL_ROUNDS: usize = 3;
+        let mut instructions = self.ra_instructions(function)?;
+        for round in 0..=MAX_SPILL_ROUNDS {
+            let blocks = find_basic_blocks(function);
+            let input = RegisterAllocationInput {
+                instructions: &instructions,
+                vregs: &function.regs,
+                blocks: &blocks,
+            };
+            let result = allocate_registers(&input, &self.alloc)?;
+            if dump {
+                eprintln!("; attempt {round}\n{}", crate::regalloc::text::dump(&input, &result));
+            }
+            match result {
                 Allocation::Done(alloc) => return Ok(alloc),
-                Allocation::Spill(_) if pass == MAX_SPILL_PASSES => break,
-                Allocation::Spill(spills) => self.spill(function, spills)?,
+                Allocation::Spill(..) if round == MAX_SPILL_ROUNDS => break,
+                // Spill the instructions as coalescing renamed them.
+                Allocation::Spill(spills, renamed) => {
+                    instructions = self.spill(function, spills, renamed)?
+                }
             }
         }
         Err("failed to allocate after spilling".into())
     }
 
-    fn try_allocate(&self, function: &Function, retry: bool) -> Result<Allocation, String> {
+    fn ra_instructions(&self, function: &Function) -> Result<Vec<RaInstruction>, String> {
         let mut instructions = Vec::with_capacity(function.code.len());
         let mut in_delay_slot = false;
         for ir in &function.code {
@@ -704,16 +665,16 @@ impl Codegen {
         if in_delay_slot {
             return Err("missing instruction in the delay slot".into());
         }
-        let blocks = find_basic_blocks(function);
-        let input = RegisterAllocationInput {
-            instructions: &instructions,
-            vregs: &function.regs,
-            blocks: &blocks,
-        };
-        allocate_registers(&input, &self.alloc, retry)
+        Ok(instructions)
     }
 
-    fn spill(&self, function: &mut Function, spills: Vec<Spill>) -> Result<(), String> {
+    /// Insert stack accesses into the code, returning the matching register info.
+    fn spill(
+        &self,
+        function: &mut Function,
+        spills: Vec<Spill>,
+        renamed: Vec<RaInstruction>,
+    ) -> Result<Vec<RaInstruction>, String> {
         if function.asm {
             return Err("cannot spill registers in an asm-func".into());
         }
@@ -722,7 +683,8 @@ impl Codegen {
         let mut in_slot = false;
         let code = std::mem::take(&mut function.code);
         assert_eq!(code.len(), spills.len());
-        for (mut ir, spill) in code.into_iter().zip(spills) {
+        let mut instructions = Vec::with_capacity(code.len());
+        for ((ir, spill), mut info) in code.into_iter().zip(spills).zip(renamed) {
             positions.push(function.code.len());
             if spill.eliminate {
                 continue;
@@ -731,25 +693,49 @@ impl Codegen {
                 return Err("cannot spill in a delay slot".into());
             }
             in_slot = ir.has_delay_slot();
+            if let Ir::Asm(op, _) = &ir
+                && !spill.loads.is_empty()
+                && self.ops.info(*op).operands.iter().any(|spec| {
+                    matches!(spec.kind, OperandKind::Register { access: RegAccess::ReadWrite, .. })
+                })
+            {
+                return Err("cannot spill a read-write instruction".into());
+            }
             for (src, slot) in spill.loads {
                 let reg = function.new_reg(function.regs[src.index()]);
-                ir.replace_read(&self.ops, src, reg)?;
-                function.spill_access(base, slot, reg, Opcode::Lq, Opcode::Lwc1)?;
+                for operand in info.src.iter_mut() {
+                    if *operand == IrReg::VReg(src) {
+                        *operand = IrReg::VReg(reg);
+                    }
+                }
+                let load = function.spill_access(base, slot, reg, Opcode::Lq, Opcode::Lwc1)?;
+                instructions.push(load.reg_info(&self.ops, false)?);
+                function.code.push(load);
             }
             function.code.push(ir);
+            instructions.push(info);
             if let Some((dst, slot)) = spill.store {
-                function.spill_access(base, slot, dst, Opcode::Sq, Opcode::Swc1)?;
+                let store = function.spill_access(base, slot, dst, Opcode::Sq, Opcode::Swc1)?;
+                instructions.push(store.reg_info(&self.ops, false)?);
+                function.code.push(store);
             }
         }
         positions.push(function.code.len());
         function.remap_labels(&positions);
-        Ok(())
+        Ok(instructions)
     }
 
     /// Return the byte offset of the function's first instruction in its segment.
     fn function(&self, seg: &mut SegmentBuilder, function: &mut Function) -> Result<u32, String> {
         use Operand::Immediate as Imm;
-        let allocated = self.allocate(function)?;
+        // GOALC_DUMP_RA=name prints the allocation of a function, or of all with *.
+        let dump = std::env::var("GOALC_DUMP_RA").is_ok_and(|want| {
+            want == "*" || function.name.is_some_and(|name| seg.st.lookup(name) == want)
+        });
+        if dump {
+            eprintln!("; {}", function.name.map_or("(top level)", |name| seg.st.lookup(name)));
+        }
+        let allocated = self.allocate(function, dump)?;
         let frame = StackFrame::new(function, allocated.saved)?;
 
         // GOAL gp is the MIPS fp register.
@@ -992,7 +978,7 @@ mod tests {
                 let blocks = find_basic_blocks(&f);
                 let jump = blocks.iter().find(|b| b.instructions.end == dead).unwrap();
                 assert_eq!(jump.successors.iter().len(), 0);
-                let alloc = codegen.allocate(&mut f).unwrap();
+                let alloc = codegen.allocate(&mut f, false).unwrap();
                 // A single path supplies its value directly. At a join all
                 // incoming definitions participate in the result web.
                 let expected = if paths == 1 { Gpr::V1 } else { Gpr::V0 };

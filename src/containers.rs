@@ -42,6 +42,16 @@ impl<T: Default, const N: usize> ArrayVec<T, N> {
     }
 }
 
+impl<T: Default, const N: usize> FromIterator<T> for ArrayVec<T, N> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        let mut result = Self::new();
+        for obj in iter {
+            result.push(obj);
+        }
+        result
+    }
+}
+
 impl<T, const N: usize> std::ops::Index<usize> for ArrayVec<T, N> {
     type Output = T;
 

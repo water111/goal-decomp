@@ -1,0 +1,30 @@
+
+(deftype bounding-box (structure)
+  ((min vector :inline #t :print-as vector)
+   (max vector :inline #t :print-as vector))
+  (:documentation
+   "Floating-point axis-aligned bounding box. min and max hold the lowest and
+    highest xyz coordinates, and both vectors conventionally keep w at 1.0.")
+  (:methods
+    (defmethod add-spheres! ((this _type_) (spheres (inline-array sphere)) (count int))
+      int)
+    (defmethod add-point! ((this _type_) (point vector3s))
+      int)
+    (defmethod set-from-point-offset! ((this _type_) (point vector3s) (offset vector3s))
+      int)
+    (defmethod set-from-point-offset-pad! ((this _type_) (point vector3s) (offset vector3s) (pad float))
+      int)
+    (defmethod set-from-sphere! ((this _type_) (s sphere))
+      int)
+    (defmethod set-from-spheres! ((this _type_) (spheres (inline-array sphere)) (count int))
+      int)))
+
+(deftype bounding-box4w (structure)
+  ((min vector4w :inline #t :print-as vector4w)
+   (max vector4w :inline #t :print-as vector4w))
+  (:documentation "Integer axis-aligned bounding box."))
+
+(deftype bounding-box-both (structure)
+  ((box   bounding-box :inline #t)
+   (box4w bounding-box4w :inline #t))
+  (:documentation "Copy of bounding box in both integer and floating point."))

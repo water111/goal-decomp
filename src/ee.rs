@@ -2343,7 +2343,13 @@ fn c2_2d_da_sfs_bsft(mips_name: &'static str, op: MacF2Op) -> OpcodeInfo {
         mips_name,
         encoding_mask: COP2_2_MASK,
         encoding: encode_c2_2_op(op),
-        operands: vec![bc(), dest(), src_vf(FS_FIELD), src_vf(FT_FIELD)],
+        operands: vec![
+            bc(),
+            dest(),
+            fixed(FixedKind::Acc),
+            src_vf(FS_FIELD),
+            src_vf(FT_FIELD),
+        ],
     }
 }
 
@@ -3368,7 +3374,7 @@ impl OpcodeTable {
                 operands: vec![
                     dst_vf(FT_FIELD),
                     OperandInfo {
-                        kind: OperandKind::Immediate(ImmediateKind::I16),
+                        kind: OperandKind::Immediate(ImmediateKind::AddrOffsetI16),
                         field: LOW16_FIELD,
                     },
                     src_gpr(RS_FIELD),
@@ -3388,7 +3394,7 @@ impl OpcodeTable {
                 operands: vec![
                     src_vf(FT_FIELD),
                     OperandInfo {
-                        kind: OperandKind::Immediate(ImmediateKind::I16),
+                        kind: OperandKind::Immediate(ImmediateKind::AddrOffsetI16),
                         field: LOW16_FIELD,
                     },
                     src_gpr(RS_FIELD),

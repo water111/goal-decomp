@@ -1,0 +1,11 @@
+;; Euler angles
+
+;; From Shoemake's EulerAngles in Game Programming Gems.
+;; these are lookup tables for decoding euler angle
+;; orders. Unused.
+(define EulSafe (new 'static 'array int32 4 0 1 2 0))
+(define EulNext (new 'static 'array int32 4 1 2 0 1))
+
+;; TODO document axis convention.
+(deftype euler-angles (vector)
+  ())

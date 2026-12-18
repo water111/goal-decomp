@@ -1,0 +1,14 @@
+
+(deftype transform (structure)
+  ((trans vector :inline #t :print-as vector)
+   (rot   vector :inline #t :print-as vector)
+   (scale vector :inline #t :print-as vector))
+  (:documentation "coordinate transform, represented as translation, euler-angle rotation, scale."))
+
+(deftype trs (basic)
+  ((trans vector :inline #t :print-as vector)
+   (rot   vector :inline #t :print-as vector)
+   (scale vector :inline #t :print-as vector))
+  (:documentation
+   "coordinate transform, with runtime type info,
+    represented as translation, euler-angle rotation, scale."))

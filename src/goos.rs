@@ -172,63 +172,59 @@ impl Goos {
     fn eval_pair(&mut self, pair: PairId, env: EnvId) -> Result<Object, Error> {
         let p = &self.heap.pairs.get(pair);
         let (car, rest) = (p.car, p.cdr);
-        if let Value::Symbol(Symbol::Interned(sid)) = car.value {
-            match sid {
-                sym!("define") => return self.eval_define(car, rest, env),
-                sym!("set!") => return self.eval_set(car, rest, env),
-                sym!("let") => return self.eval_let(car, rest, env),
-                sym!("let*") => return self.eval_letstar(car, rest, env),
-                sym!("lambda") => return self.eval_lambda(car, rest, env),
-                sym!("macro") => return self.eval_macro(car, rest, env),
-                sym!("cond") => return self.eval_cond(car, rest, env),
-                sym!("or") => return self.eval_or(car, rest, env),
-                sym!("and") => return self.eval_and(car, rest, env),
-                sym!("while") => return self.eval_while(car, rest, env),
-                sym!("quote") => return self.eval_quote(car, rest, env),
-                sym!("quasiquote") => return self.eval_quasiquote(car, rest, env),
-
-                // Non-special
-                sym!("begin") => return self.eval_body(rest, env),
-                sym!("read") => return self.eval_read(car, rest, env),
-                sym!("print") => return self.eval_print(car, rest, env),
-                sym!("error") => return self.eval_error(car, rest, env),
-                sym!("exit") => return self.eval_exit(car, rest, env),
-                sym!("eq?") => return self.eval_eq(car, rest, env),
-                sym!("equal?") => return self.eval_equal(car, rest, env),
-                sym!("+") => return self.eval_add(car, rest, env),
-                sym!("*") => return self.eval_mul(car, rest, env),
-                sym!("-") => return self.eval_sub(car, rest, env),
-                sym!("/") => return self.eval_div(car, rest, env),
-                sym!("=") => return self.eval_num_equal(car, rest, env),
-                sym!("<") => return self.eval_num_less(car, rest, env),
-                sym!(">") => return self.eval_num_greater(car, rest, env),
-                sym!("<=") => return self.eval_num_less_equal(car, rest, env),
-                sym!(">=") => return self.eval_num_greater_equal(car, rest, env),
-                sym!("eval") => return self.eval_eval(car, rest, env),
-                sym!("car") => return self.eval_car(car, rest, env),
-                sym!("cdr") => return self.eval_cdr(car, rest, env),
-                sym!("set-car!") => return self.eval_set_car(car, rest, env),
-                sym!("set-cdr!") => return self.eval_set_cdr(car, rest, env),
-                sym!("cons") => return self.eval_cons(car, rest, env),
-                sym!("get-enum-vals") => return self.eval_get_enum_vals(car, rest, env),
-                sym!("keyword->symbol") => return self.eval_keyword_to_symbol(car, rest, env),
-                sym!("symbol->string") => return self.eval_symbol_to_string(car, rest, env),
-                sym!("string-append") => return self.eval_string_append(car, rest, env),
-                sym!("current-method-type") => {
-                    return self.eval_current_method_type(car, rest, env);
-                }
-                sym!("current-method-name") => {
-                    return self.eval_current_method_name(car, rest, env);
-                }
-                sym!("gensym") => return self.eval_gensym(car, rest, env),
-                sym!("null?") => return self.eval_null(car, rest, env),
-                sym!("type?") => return self.eval_type(car, rest, env),
-                sym!("type-of") => return self.eval_type_of(car, rest, env),
-                _ => (),
-            }
-        }
-
-        self.eval_application(car, rest, env)
+        let Value::Symbol(Symbol::Interned(sid)) = car.value else {
+            return self.eval_application(car, rest, env);
+        };
+        let eval: fn(&mut Self, Object, Object, EnvId) -> Result<Object, Error> = match sid {
+            sym!("define") => Self::eval_define,
+            sym!("set!") => Self::eval_set,
+            sym!("let") => Self::eval_let,
+            sym!("let*") => Self::eval_letstar,
+            sym!("lambda") => Self::eval_lambda,
+            sym!("macro") => Self::eval_macro,
+            sym!("cond") => Self::eval_cond,
+            sym!("or") => Self::eval_or,
+            sym!("and") => Self::eval_and,
+            sym!("while") => Self::eval_while,
+            sym!("quote") => Self::eval_quote,
+            sym!("quasiquote") => Self::eval_quasiquote,
+            // Non-special
+            sym!("begin") => return self.eval_body(rest, env),
+            sym!("read") => Self::eval_read,
+            sym!("print") => Self::eval_print,
+            sym!("error") => Self::eval_error,
+            sym!("exit") => Self::eval_exit,
+            sym!("eq?") => Self::eval_eq,
+            sym!("equal?") => Self::eval_equal,
+            sym!("+") => Self::eval_add,
+            sym!("*") => Self::eval_mul,
+            sym!("-") => Self::eval_sub,
+            sym!("/") => Self::eval_div,
+            sym!("=") => Self::eval_num_equal,
+            sym!("<") => Self::eval_num_less,
+            sym!(">") => Self::eval_num_greater,
+            sym!("<=") => Self::eval_num_less_equal,
+            sym!(">=") => Self::eval_num_greater_equal,
+            sym!("eval") => Self::eval_eval,
+            sym!("car") => Self::eval_car,
+            sym!("cdr") => Self::eval_cdr,
+            sym!("set-car!") => Self::eval_set_car,
+            sym!("set-cdr!") => Self::eval_set_cdr,
+            sym!("cons") => Self::eval_cons,
+            sym!("get-enum-vals") => Self::eval_get_enum_vals,
+            sym!("keyword->symbol") => Self::eval_keyword_to_symbol,
+            sym!("symbol->string") => Self::eval_symbol_to_string,
+            sym!("string->symbol") => Self::eval_string_to_symbol,
+            sym!("string-append") => Self::eval_string_append,
+            sym!("current-method-type") => return self.eval_current_method_type(car, rest, env),
+            sym!("current-method-name") => return self.eval_current_method_name(car, rest, env),
+            sym!("gensym") => Self::eval_gensym,
+            sym!("null?") => Self::eval_null,
+            sym!("type?") => Self::eval_type,
+            sym!("type-of") => Self::eval_type_of,
+            _ => Self::eval_application,
+        };
+        eval(self, car, rest, env)
     }
 
     fn eval_application(&mut self, car: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
@@ -772,6 +768,17 @@ impl Goos {
         Ok(self.heap.alloc_string(text, car.span_e()?))
     }
 
+    fn eval_string_to_symbol(
+        &mut self,
+        car: Object,
+        rest: Object,
+        env: EnvId,
+    ) -> Result<Object, Error> {
+        let [text] = it(rest).collect_exact_eval(self, env)?;
+        let id = self.st.intern(self.heap.strings.get(text.str_e()?));
+        Ok(Object::make_symbol(id, car.span_e()?))
+    }
+
     fn eval_string_append(
         &mut self,
         car: Object,
@@ -1052,7 +1059,6 @@ impl Goos {
     // string-ends-with?
     // string-split
     // string-substr
-    // string->symbol
     // get-environment-variable
     // make-string-hash-table,
     // hash-table-set!

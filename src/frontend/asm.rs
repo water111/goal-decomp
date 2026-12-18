@@ -4,11 +4,18 @@ use super::*;
 pub(super) use vu::vu_register;
 use crate::ee::{Cop0Reg, Fpr, ImmediateKind, OperandInfo, OperandKind, RegAccess, ViReg};
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum AsmMath {
+    Add,
+    Sub,
+    Mul,
+    Madd,
+}
+
 pub(super) enum Asm {
     /// An instruction with its operands written in MIPS order.
     Generic(Opcode),
-    /// `(add dst a b)`: an immediate form when `b` is a constant.
-    Add(Opcode),
+    Math(AsmMath),
     Shift { immediate: Opcode, variable: Opcode },
     Xor,
     Sqrt,
@@ -84,8 +91,10 @@ impl Asm {
             sym!("eret") => Self::Generic(Opcode::Eret),
             sym!("mult.w") => Self::Generic(Opcode::Mult),
             sym!("syscall") => Self::Generic(Opcode::Syscall),
-            sym!("add") => Self::Add(Opcode::Daddu),
-            sym!("sub") => Self::Add(Opcode::Dsubu),
+            sym!("add") => Self::Math(AsmMath::Add),
+            sym!("sub") => Self::Math(AsmMath::Sub),
+            sym!("mul") => Self::Math(AsmMath::Mul),
+            sym!("madd") => Self::Math(AsmMath::Madd),
             sym!("xor") => Self::Xor,
             sym!("sqrt") => Self::Sqrt,
             sym!("rnext") => Self::Rnext,
@@ -265,18 +274,26 @@ impl FileCompiler<'_> {
     ) -> Result<Val, Error> {
         let ir = match op {
             Asm::Generic(opcode) => self.generic_asm(opcode, &args.collect_vec(&self.goos.heap)?, form)?,
-            Asm::Add(opcode) => {
+            Asm::Math(op) => {
                 let dst = args.next_e(&self.goos.heap)?;
-                if let (IrReg::Hreg(Register::Vf(reg)), _) = self.asm_dst(dst)? {
-                    return self.vu_add(opcode, reg, args, form);
+                if self.is_vu_acc(dst) {
+                    return self.vu_math(op, vu::Destination::Acc, args, form);
                 }
+                if let (IrReg::Hreg(Register::Vf(reg)), _) = self.asm_dst(dst)? {
+                    return self.vu_math(op, vu::Destination::Vf(reg), args, form);
+                }
+                let opcode = match op {
+                    AsmMath::Add => Opcode::Daddu,
+                    AsmMath::Sub => Opcode::Dsubu,
+                    _ => return Err(dst.err("expected a vector register or acc")),
+                };
                 let [a, b] = args.collect_exact(&self.goos.heap)?;
                 let (b, constant) = self.fold(b)?;
                 match constant.and_then(|c| c.into_val().integer()) {
                     None => self.generic_asm(opcode, &[dst, a, b], form)?,
                     Some(n) => {
                         // A constant operand uses daddiu, negated for subtraction.
-                        let n = if matches!(opcode, Opcode::Dsubu) { n.wrapping_neg() } else { n };
+                        let n = if op == AsmMath::Sub { n.wrapping_neg() } else { n };
                         let n = i16::try_from(n).map_err(|_| b.err("immediate out of range"))?;
                         let dst = self.asm_gpr_dst(dst)?.operand();
                         let lhs = self.asm_gpr_src(a)?.operand();
@@ -310,16 +327,26 @@ impl FileCompiler<'_> {
             Asm::Rnext => return self.vu_rnext(args, form),
             Asm::Memory(opcode) => {
                 // The operands of `lw reg offset(base)`, written as (l.w reg base [offset]).
-                let [reg, offset, base] = &self.codegen.ops().info(opcode).operands[..] else {
-                    unreachable!()
-                };
                 let args = args.collect_vec(&self.goos.heap)?;
                 let (r, b, o) = match args[..] {
                     [r, b] => (r, b, None),
                     [r, b, o] => (r, b, Some(o)),
                     _ => return Err(form.err("expected a register, a base and an optional offset")),
                 };
-                let r = self.asm_operand(reg, r)?;
+                let [reg, offset, base] = &self.codegen.ops().info(opcode).operands[..] else {
+                    unreachable!()
+                };
+                let (opcode, r) = match opcode {
+                    Opcode::Lq if let (dst @ IrReg::Hreg(Register::Vf(_)), _) = self.asm_dst(r)? => {
+                        (Opcode::Lqc2, dst.operand())
+                    }
+                    Opcode::Sq => {
+                        let value = self.compile_form(r, false)?;
+                        let (op, src) = self.quad_store_source(value, r)?;
+                        (op, src.operand())
+                    }
+                    _ => (opcode, self.asm_operand(reg, r)?),
+                };
                 let b = self.asm_operand(base, b)?;
                 let o = match o {
                     Some(o) => self.asm_operand(offset, o)?,
