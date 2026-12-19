@@ -104,8 +104,7 @@
     ,@messages
     (format 0 "======================================================================~%")
     (format 0 "~%Alternatively, try removing pskernel.gc and debug-handlers.gc from project.cl, do an (lg) and then (:r) again~%")
-    (s.l r0 r0 2)
-    (none)))
+    (s.l r0 r0 2)))
 
 (defun kernel-check-hardwired-addresses ()
   "Check the addresses used by the debug handlers before installing them."
@@ -262,8 +261,7 @@
 (defun kernel-set-interrupt-vector ((interrupt int) handler)
   "Set the handler for an interrupt."
   (m v1 15)
-  (syscall 0)
-  (none))
+  (syscall 0))
 
 (defun kernel-set-level2-vector ((vector int) (handler uint))
   "Set the jump at the level 2 exception vector to point to handler."

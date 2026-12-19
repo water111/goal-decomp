@@ -313,7 +313,7 @@ impl FileCompiler<'_> {
         let key = DefKey::Type(ty.name);
         self.defs.define_type(ty, name.span_e()?)?;
         if let Some(method) = inspector {
-            self.defmethod(it(method), name, crate::DEBUG_SEGMENT)?;
+            self.defmethod(it(method), name, crate::DEBUG_SEGMENT, true)?;
         }
         if let Some(doc) = opts.documentation {
             self.defs.document(key, doc);
@@ -518,9 +518,20 @@ impl FileCompiler<'_> {
                     sym!(":inspector") => {
                         opts.inspector = Some(rest.next_e(&self.goos.heap)?.bool_e()?)
                     }
-                    sym!(":allow-array-access") | sym!(":inline-new") => {
-                        // TODO: use these options during code generation.
-                        rest.next_e(&self.goos.heap)?;
+                    sym!(":inline-new") => {
+                        let init = rest.next_e(&self.goos.heap)?;
+                        self.define_inline_new(ty.name, init)?;
+                    }
+                    sym!(":allow-array-access") => {
+                        let TypeKind::Structure(s) = &mut ty.kind else {
+                            return Err(opt.err("expected a structure"));
+                        };
+                        s.allow_array_access = rest.next_e(&self.goos.heap)?.bool_e()?;
+                        if s.allow_array_access
+                            && !s.fields.iter().any(|f| f.name == sym!("data") && f.array.is_some())
+                        {
+                            return Err(opt.err(":allow-array-access requires an array field named data"));
+                        }
                     }
                     _ => return Err(opt.err("unknown deftype option")),
                 }

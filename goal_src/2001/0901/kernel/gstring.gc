@@ -296,8 +296,7 @@
         (set! (-> str-ptr 0) (-> location 0))
         (&+! str-ptr 1)
         (&+! location 1))
-      (set! (-> str-ptr 0) 0)
-      (none)))
+      (set! (-> str-ptr 0) 0)))
   #f)
 
 (defun string-strip-leading-whitespace! ((str string))
@@ -313,8 +312,7 @@
            (ptr (&+ data (1- (length str)))))
       (while (and (>= (the int ptr) (the int (-> str data))) (is-whitespace-char? (-> ptr 0)))
         (&-! ptr 1))
-      (set! (-> ptr 1) 0)
-      (none)))
+      (set! (-> ptr 1) 0)))
   #f)
 
 (defun string-strip-whitespace! ((str string))

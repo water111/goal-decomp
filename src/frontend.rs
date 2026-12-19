@@ -27,6 +27,7 @@ use crate::type_system::{
 };
 use crate::val::{Constant, InlineFunction, InlineMode, Lambda, LambdaDeclarations, LambdaParameters, Val, ValKind};
 use constant::Arithmetic;
+use registers::Access;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -278,11 +279,31 @@ impl<'a> FileCompiler<'a> {
         let stride = self.field_layout(ty, inline, form)?.stride;
         let array = self.specs.intern(sym!("inline-array"), &[ty], None);
         if on_stack {
-            let bytes = self
-                .constant_u32(count)?
+            let length = self.constant_u32(count)?;
+            let bytes = length
                 .checked_mul(stride)
                 .ok_or_else(|| count.err("array size overflow"))?;
-            return self.stack_address(array, bytes, form);
+            let base = self.stack_address(array, bytes, form)?;
+            if !inline || bytes == 0 || self.quoted_symbol(heap) == Some(sym!("stack-no-clear")) {
+                return Ok(base);
+            }
+
+            let base = self.to_reg(base, form)?;
+            let init = self.inline_constructor(name, form)?;
+            for i in 0..length {
+                let element = Val::reg(ty, base);
+                let addr = if i == 0 { element.kind } else { element.displaced((i * stride) as i32) };
+                if let Some(f) = &init {
+                    let args = it(Object::empty_list());
+                    self.call_inline_constructor(f.clone(), Val::new(ty, addr), args, form)?;
+                } else {
+                    let new = self.get_method_of_type(name, sym!("new"), form)?;
+                    let allocation = self.simple_val("symbol", addr);
+                    let runtime_type = self.simple_val("type", ValKind::Global(name));
+                    self.call_values(new, vec![allocation, runtime_type], form, true)?;
+                }
+            }
+            return Ok(Val::reg(array, base));
         }
         let malloc = self.goos.st.intern("malloc");
         let malloc = self.global(malloc, at)?;
@@ -300,7 +321,7 @@ impl<'a> FileCompiler<'a> {
             }
             None => {
                 let scale = i32::try_from(stride).map_err(|_| count.err("array stride out of range"))?;
-                Val::new(int, size.scaled(scale))
+                Val::reg(int, self.scaled_index(size, scale, form)?)
             }
         };
         let mut result = self.call_values(malloc, vec![heap, size], form, false)?;
@@ -491,7 +512,7 @@ impl<'a> FileCompiler<'a> {
             sym!("deftype") => self.deftype(args).map(|()| self.none()),
             sym!("deftype-extern") => self.deftype_extern(args).map(|()| self.none()),
             sym!("defun-extern") => self.defun_extern(args).map(|()| self.none()),
-            sym!("defmethod") => self.defmethod(args, form, MAIN_SEGMENT).map(|()| self.none()),
+            sym!("defmethod") => self.defmethod(args, form, MAIN_SEGMENT, statement_position),
             sym!("defenum") => self.defenum(args).map(|()| self.none()),
             sym!("define-extern") | sym!("defconstant") | sym!("defmacro") => {
                 self.define_name(op, args, at).map(|()| self.none())
@@ -521,7 +542,7 @@ impl<'a> FileCompiler<'a> {
             sym!("&+") => self.compile_pointer_add(form, args),
             sym!("car") | sym!("cdr") => self.compile_car_cdr(op, args, form),
             sym!("lognot") => self.compile_lognot(form, args),
-            sym!("abs") => self.compile_abs(form, args),
+            sym!("abs") | sym!("sqrtf") => self.compile_abs_or_sqrt(op, form, args),
             sym!("ash") => self.compile_ash(form, args),
             sym!("set!") => self.compile_set(args, form),
             sym!("begin") => self.compile_begin(args.p, statement_position),
@@ -676,16 +697,13 @@ impl<'a> FileCompiler<'a> {
         }
         if allocation == Some(sym!("stack-no-clear")) {
             args.ended_e()?;
-            let ty = self.defs.lookup_type(&self.goos.st, name, at)?;
-            let TypeKind::Structure(s) = &ty.kind else {
-                return Err(spec.err("expected a structure"));
-            };
-            if s.dynamic || s.tag_offset != 0 {
-                return Err(spec.err("stack-no-clear requires a fixed-size unboxed structure"));
-            }
-            let size = s.size;
-            let result = self.specs.simple(name);
-            return self.stack_address(result, size, form);
+            return self.stack_structure(name, spec, form);
+        }
+        if on_stack
+            && let Some(init) = self.inline_constructor(name, form)?
+        {
+            let addr = self.stack_structure(name, spec, form)?;
+            return self.call_inline_constructor(init, addr, args, form);
         }
         let new = self.get_method_of_type(name, sym!("new"), form)?;
         let args = self.bind_keywords(&new, args, 2, form)?;
@@ -1107,6 +1125,10 @@ impl<'a> FileCompiler<'a> {
         Ok(Test::Comparison(BranchCondition::Eq(lhs, rhs).inverted_if(!equal)))
     }
 
+    fn load_false(dst: VRegId) -> Ir {
+        Ir::Asm(Opcode::Or, [VReg(dst), gpr(Gpr::S7), gpr(Gpr::R0)].into())
+    }
+
     fn load_true(dst: VRegId) -> Ir {
         let offset = imm(Immediate::I16(8));
         Ir::Asm(Opcode::Daddiu, [VReg(dst), gpr(Gpr::S7), offset].into())
@@ -1123,7 +1145,7 @@ impl<'a> FileCompiler<'a> {
                 let dst = self.new_gpr();
                 let end = self.current.function.new_label();
                 self.branch(condition, end, Some(Self::load_true(dst)), form)?;
-                self.emit(Ir::copy(IrReg::VReg(dst), IrReg::Hreg(gprr(Gpr::S7))), form)?;
+                self.emit(Self::load_false(dst), form)?;
                 self.current.function.bind_label(end);
                 return Ok(Val::reg(self.specs.simple(sym!("symbol")), dst));
             }
@@ -1194,7 +1216,7 @@ impl<'a> FileCompiler<'a> {
             let (condition, slot) = match test {
                 Test::Predicate(c) if !last => {
                     let slot = if and {
-                        Ir::copy(IrReg::VReg(dst), IrReg::Hreg(gprr(Gpr::S7)))
+                        Self::load_false(dst)
                     } else {
                         Self::load_true(dst)
                     };
@@ -1287,11 +1309,11 @@ impl<'a> FileCompiler<'a> {
         let address = self.is_address(lhs.ty)?;
         let mode = if address { MathMode::Uint } else { self.math_mode(lhs.ty, a)? };
         if mode == MathMode::Float {
-            let lhs = self.to_vreg(lhs, RegKind::Fpr, a)?;
+            let lhs = self.to_reg_of(lhs, RegKind::Fpr, a)?;
             let rhs = self.math_arg(b, mode)?;
-            let rhs = self.to_vreg(rhs, RegKind::Fpr, b)?;
+            let rhs = self.to_reg_of(rhs, RegKind::Fpr, b)?;
             let cmp = if op == sym!("<=") { Opcode::Cles } else { Opcode::Clts };
-            self.asm(cmp, [VReg(lhs), VReg(rhs)], test)?;
+            self.asm(cmp, [lhs.operand(), rhs.operand()], test)?;
             return Ok(Test::Comparison(BranchCondition::Cop1(op != sym!(">="))));
         }
         let lhs = self.to_gpr(lhs, a)?.operand();
@@ -1371,8 +1393,7 @@ impl<'a> FileCompiler<'a> {
         let dst = self.new_gpr_for_type(ty)?;
         if !has_else {
             for i in slots {
-                self.current.function.code[i] =
-                    Ir::copy(IrReg::VReg(dst), IrReg::Hreg(gprr(Gpr::S7)));
+                self.current.function.code[i] = Self::load_false(dst);
             }
         }
         for i in moves {
@@ -1451,7 +1472,7 @@ impl<'a> FileCompiler<'a> {
             };
             (op, self.to_gpr(value, form)?)
         };
-        let (base, offset) = self.memory_address(addr, form)?;
+        let (base, offset) = self.memory_address(addr, Access::Store, form)?;
         let offset = imm(Immediate::AddrOffsetI16(offset));
         self.asm(op, [src.clone().operand(), offset, base.operand()], form)?;
         Ok(Val::in_reg(self.register_type(ty), src))
@@ -1504,6 +1525,12 @@ impl<'a> FileCompiler<'a> {
         }
     }
 
+    fn allows_array_access(&mut self, name: SymId) -> bool {
+        self.defs.try_lookup_type(name, None).is_some_and(|ty| {
+            matches!(&ty.kind, TypeKind::Structure(s) if s.allow_array_access)
+        })
+    }
+
     fn compile_deref(&mut self, mut args: ListIterator) -> Result<Val, Error> {
         let base = args.next_e(&self.goos.heap)?;
         let mut value = self.compile_form(base, false)?;
@@ -1538,6 +1565,12 @@ impl<'a> FileCompiler<'a> {
                     };
                     Slot { ty: element, inline: false, array: Some(Array::Dynamic), ..data }
                 }
+                _ if self.allows_array_access(base) && !named(self, value.ty) => {
+                    let Member::Slot(data) = self.member(value.ty, sym!("data"), field)? else {
+                        unreachable!("only structures allow array access")
+                    };
+                    data
+                }
                 _ => {
                     value = self.field_value(value, field.symi_e()?, Some(&mut args), field)?;
                     continue;
@@ -1569,8 +1602,14 @@ impl<'a> FileCompiler<'a> {
             base.displaced(offset)
         } else {
             let scale = i32::try_from(stride).map_err(|_| arg.err("array stride out of range"))?;
+            // Indexing an inline-array gives the element address directly.
+            // Array fields and memory operands also have a byte displacement.
+            let addr = Val::new(slot.ty, base.indexed(index, scale));
+            if slot.inline && slot.array.is_none() {
+                return Ok(addr);
+            }
             let offset = i32::try_from(offset).map_err(|_| arg.err("array offset out of range"))?;
-            base.indexed(index, scale, offset)
+            addr.displaced(offset)
         };
         if slot.inline {
             Ok(Val::new(slot.ty, addr))
@@ -2105,7 +2144,8 @@ impl<'a> FileCompiler<'a> {
         mut args: ListIterator,
         form: Object,
         segment: usize,
-    ) -> Result<(), Error> {
+        statement_position: bool,
+    ) -> Result<Val, Error> {
         let name = args.next_e(&self.goos.heap)?;
         let method = name.symi_e()?;
         let mut list = args.next_e(&self.goos.heap)?;
@@ -2195,8 +2235,7 @@ impl<'a> FileCompiler<'a> {
         let target = self.global(setter, at)?;
         let owner = self.global(owner, at)?;
         let slot = self.simple_val("int", ValKind::Constant(Constant::Int(slot as i64)));
-        self.call_values(target, vec![owner, slot, implementation], form, true)?;
-        Ok(())
+        self.call_values(target, vec![owner, slot, implementation], form, statement_position)
     }
 
     fn declarations(
@@ -2301,6 +2340,19 @@ impl<'a> FileCompiler<'a> {
             params,
             body: args.p,
         })
+    }
+
+    fn stack_structure(&mut self, name: SymId, spec: Object, form: Object) -> Result<Val, Error> {
+        let ty = self.defs.lookup_type(&self.goos.st, name, form.span_e()?)?;
+        let TypeKind::Structure(s) = &ty.kind else {
+            return Err(spec.err("expected a structure"));
+        };
+        if s.dynamic || s.tag_offset != 0 {
+            return Err(spec.err("expected a fixed-size unboxed structure"));
+        }
+        let size = s.size;
+        let result = self.specs.simple(name);
+        self.stack_address(result, size, form)
     }
 
     fn stack_address(&mut self, ty: TypeSpecId, bytes: u32, form: Object) -> Result<Val, Error> {

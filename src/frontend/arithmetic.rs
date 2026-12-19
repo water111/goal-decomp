@@ -234,7 +234,8 @@ impl FileCompiler<'_> {
                     return Ok(Val::new(ty, rhs.displaced(delta)));
                 }
                 (MathOp::Mul, Ok(scale)) => {
-                    return Ok(Val::new(ty, right(self)?.scaled(scale)));
+                    let rhs = right(self)?;
+                    return Ok(Val::reg(ty, self.scaled_index(rhs, scale, form)?));
                 }
                 (MathOp::Mul, _) if (n as u64).is_power_of_two() => {
                     let rhs = right(self)?;
@@ -247,7 +248,7 @@ impl FileCompiler<'_> {
         }
         if matches!(result.kind, ValKind::Offset { .. }) && self.is_address(ty)? {
             let index = right(self)?;
-            return Ok(Val::new(ty, result.indexed(index, 1, 0)));
+            return Ok(Val::new(ty, result.indexed(index, 1)));
         }
 
         let lhs = self.to_vreg(result, kind, first)?;
@@ -380,8 +381,9 @@ impl FileCompiler<'_> {
         Ok(Val::reg(ty, self.gpr_op(Opcode::Nor, [VReg(src), gpr(Gpr::R0)], form)?))
     }
 
-    pub(super) fn compile_abs(
+    pub(super) fn compile_abs_or_sqrt(
         &mut self,
+        op: SymId,
         form: Object,
         mut args: ListIterator,
     ) -> Result<Val, Error> {
@@ -392,8 +394,12 @@ impl FileCompiler<'_> {
         if mode == MathMode::Float {
             let src = self.to_vreg(value, RegKind::Fpr, arg)?;
             let dst = self.new_reg(RegKind::Fpr);
-            self.asm(Opcode::Abss, [VReg(dst), VReg(src)], form)?;
+            let opcode = if op == sym!("abs") { Opcode::Abss } else { Opcode::Sqrts };
+            self.asm(opcode, [VReg(dst), VReg(src)], form)?;
             return Ok(Val::reg(ty, dst));
+        }
+        if op == sym!("sqrtf") {
+            return Err(arg.err("sqrtf requires a float"));
         }
         if !mode.is_signed() {
             return Err(arg.err("abs requires a signed integer or float"));

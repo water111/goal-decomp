@@ -137,12 +137,14 @@ impl FileCompiler<'_> {
             (Sub, Vf(_)) => (Opcode::Vsub, Opcode::Vsubbc, Some(Opcode::Vsubq)),
             (Mul, Vf(_)) => (Opcode::Vmul, Opcode::Vmulbc, Some(Opcode::Vmulq)),
             (Madd, Vf(_)) => (Opcode::Vmadd, Opcode::Vmaddbc, Some(Opcode::Vmaddq)),
+            (Msub, Vf(_)) => (Opcode::Vmsub, Opcode::Vmsubbc, Some(Opcode::Vmsubq)),
             (Min, Vf(_)) => (Opcode::Vmini, Opcode::Vminibc, None),
             (Max, Vf(_)) => (Opcode::Vmax, Opcode::Vmaxbc, None),
             (Add, Acc) => (Opcode::Vadda, Opcode::Vaddabc, Some(Opcode::Vaddaq)),
             (Sub, Acc) => (Opcode::Vsuba, Opcode::Vsubabc, Some(Opcode::Vsubaq)),
             (Mul, Acc) => (Opcode::Vmula, Opcode::Vmulabc, Some(Opcode::Vmulaq)),
             (Madd, Acc) => (Opcode::Vmadda, Opcode::Vmaddabc, Some(Opcode::Vmaddaq)),
+            (Msub, Acc) => (Opcode::Vmsuba, Opcode::Vmsubabc, Some(Opcode::Vmsubaq)),
             (Min | Max, Acc) => return Err(form.err("min.vf and max.vf cannot write acc")),
         };
         let dst = match dst {
@@ -150,10 +152,10 @@ impl FileCompiler<'_> {
             Acc => fixed(FixedKind::Acc),
         };
         let mask = imm(self.vu_mask(&mut args)?);
-        if op == Madd {
+        if matches!(op, Madd | Msub) {
             let addend = args.next_e(&self.goos.heap)?;
             if !self.is_vu_acc(addend) {
-                return Err(addend.err("madd requires acc as its first source"));
+                return Err(addend.err("expected acc as the first source"));
             }
         }
         let a = args.next_e(&self.goos.heap)?;

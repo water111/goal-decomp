@@ -537,6 +537,9 @@
 (defmacro +! (place inc)
   `(set! ,place (+ ,place ,inc)))
 
+(defmacro *! (place scale)
+  `(set! ,place (* ,place ,scale)))
+
 (defmacro logior! (place value)
   `(set! ,place (logior ,place ,value)))
 
@@ -549,9 +552,7 @@
 
 (defmacro align (value alignment)
   "Round an integer up to a power-of-two boundary."
-  (with-gensyms (mask)
-    `(let ((,mask (- ,alignment)))
-       (logand ,mask (+ ,value (- ,alignment 1))))))
+  `(logand (- ,alignment) (+ ,value (- ,alignment 1))))
 
 (defmacro align& (address alignment)
   "Round an address up to a power-of-two boundary."
@@ -609,8 +610,8 @@
          (current-function-param 0)
          (current-function-param 1)
          ,(if (null? size)
-              '(the int (-> (current-function-param 1) size))
-              `(the int ,(car size))))))
+              '(-> (current-function-param 1) size)
+              (car size)))))
 
 
 ;; misc
@@ -833,7 +834,7 @@
 
 (defmethod asize-of ((this pair))
   "Return the size of a pair in bytes."
-  (the int (-> pair size)))
+  (-> pair size))
 
 (defun last ((list object))
   "Return the final pair in a list."
@@ -909,9 +910,8 @@
          (nop!)
          (nop!)
          (set! cursor (cdr cursor)))
-       (if (not (null? cursor))
-           (let ((new-tail (set! (cdr cursor) back)))
-             new-tail))
+       (unless (null? cursor)
+         (set! (cdr cursor) back))
        front))))
 
 (defun delete! ((item object) (list object))
@@ -967,8 +967,7 @@
                        (!= comparison #t))
               (+! unsorted-count 1)
               (set! (car cursor) second)
-              (let ((assigned (set! (cadr cursor) first)))
-                assigned)))
+              (set! (cadr cursor) first)))
           (set! cursor (the pair (cdr cursor))))
         #f)))
   list)
@@ -990,9 +989,8 @@
 
 (defmethod new inline-array-class ((allocation symbol) (type-to-make type) (count int))
   "Allocate an inline array with count elements."
-  (let ((this (object-new
-               (the int (+ (-> type-to-make size)
-                           (* (the uint count) (-> type-to-make heap-base)))))))
+  (let ((this (object-new (+ (-> type-to-make size)
+                             (* (the uint count) (-> type-to-make heap-base))))))
     (when (nonzero? this)
       (set! (-> this length) count)
       (set! (-> this allocated-length) count))
@@ -1004,19 +1002,15 @@
 
 (defmethod asize-of ((this inline-array-class))
   "Return the size in memory of this object."
-  (the int (+ (-> this type size)
-              (the uint (* (-> this allocated-length)
-                           (the int (-> this type heap-base)))))))
+  (+ (-> this type size)
+     (* (-> this allocated-length) (-> this type heap-base))))
 
 (defmethod new array ((allocation symbol) (type-to-make type) (content-type type) (count int))
   "Allocate an array containing count elements of content-type."
-  (let ((this (object-new
-               (the int
-                    (+ (-> type-to-make size)
-                       (* count
-                          (if (type-type? content-type number)
-                              (the int (-> content-type size))
-                              4)))))))
+  (let ((this (object-new (+ (-> type-to-make size)
+                             (* count (if (type-type? content-type number)
+                                          (-> content-type size)
+                                          4))))))
     (set! (-> this allocated-length) count)
     (set! (-> this length) count)
     (set! (-> this content-type) content-type)
@@ -1127,12 +1121,11 @@
 
 (defmethod asize-of ((this array))
   "Return the size of this object in memory."
-  (the int
-       (+ (-> array size)
-          (* (-> this allocated-length)
-             (if (type-type? (-> this content-type) number)
-                 (the int (-> this content-type size))
-                 4)))))
+  (+ (-> array size)
+     (* (-> this allocated-length)
+        (if (type-type? (-> this content-type) number)
+            (-> this content-type size)
+            4))))
 
 ;; Memory operations
 
@@ -1227,8 +1220,7 @@
       (sub count count 1)
       (s.q tail dcur -16))
 
-    (label copy-done)
-    (none)))
+    (label copy-done)))
 
 (defun-recursive fact int ((number int))
   "Return the factorial of number. Demo of recursive functions."
@@ -1292,14 +1284,13 @@
     (if (not (logtest? bits 1))
         (format #t "    ")
         (format #t "|   "))
-    (set! bits (the int (ash (the uint bits) -1)))))
+    (set! bits (ash (the uint bits) -1))))
 
 (defun breakpoint-range-set! ((debug-control uint) (break-address uint) (address-mask uint))
   "Configure the EE data-address breakpoint registers."
   (m.c0 cop0 debug-control)
   (m.c0 dab break-address)
-  (m.c0 dabm address-mask)
-  (none))
+  (m.c0 dabm address-mask))
 
 ;; PS2 devkit memory is 128 MB
 (defconstant END_OF_MEMORY (the pointer #x8000000))

@@ -75,6 +75,7 @@ pub enum BranchCondition {
     Eq(IrReg, IrReg),
     Ne(IrReg, IrReg),
     GtZero(IrReg),
+    LeZero(IrReg),
     GeZero(IrReg),
     LtZero(IrReg),
     Cop1(bool),

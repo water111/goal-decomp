@@ -30,11 +30,12 @@ pub enum ValKind {
         inline: Option<Box<InlineFunction>>,
     },
     Method(Box<Val>, Vec<KeywordParam>),
+    // base + sum(index * stride) + offset, in source order.
     Offset {
-        base: Option<Box<Val>>,
-        index: Option<Box<Val>>,
-        scale: i32,
-        offset: i32,
+        base: Box<Val>,
+        indices: Vec<(Val, i32)>,
+        // A field at offset zero still has a displacement. A bare index has none.
+        offset: Option<i32>,
     },
     // The element type determines memory width. Val.ty is the type after loading.
     Deref { addr: Box<Val>, element: TypeSpecId },
@@ -113,61 +114,29 @@ impl Val {
         }
     }
 
-    pub fn scaled(mut self, factor: i32) -> ValKind {
-        if let ValKind::Offset { base, index, scale, offset } = &mut self.kind
-            && (base.is_none() || index.is_none())
-            && let Some(product) = scale.checked_mul(factor)
-            && let Some(delta) = offset.checked_mul(factor)
-        {
-            if base.is_some() {
-                *index = base.take();
-            }
-            *scale = product;
-            *offset = delta;
+    pub fn indexed(mut self, index: Val, scale: i32) -> ValKind {
+        if let ValKind::Offset { indices, .. } = &mut self.kind {
+            indices.push((index, scale));
             return self.kind;
         }
         ValKind::Offset {
-            base: None,
-            index: Some(Box::new(self)),
-            scale: factor,
-            offset: 0,
-        }
-    }
-
-    pub fn indexed(mut self, index: Val, scale: i32, offset: i32) -> ValKind {
-        if let ValKind::Offset {
-            index: slot @ None,
-            scale: stride,
-            offset: displacement,
-            ..
-        } = &mut self.kind
-            && let Some(sum) = displacement.checked_add(offset)
-        {
-            *slot = Some(Box::new(index));
-            *stride = scale;
-            *displacement = sum;
-            return self.kind;
-        }
-        ValKind::Offset {
-            base: Some(Box::new(self)),
-            index: Some(Box::new(index)),
-            scale,
-            offset,
+            base: Box::new(self),
+            indices: vec![(index, scale)],
+            offset: None,
         }
     }
 
     pub fn displaced(mut self, delta: i32) -> ValKind {
         if let ValKind::Offset { offset, .. } = &mut self.kind
-            && let Some(sum) = offset.checked_add(delta)
+            && let Some(sum) = offset.unwrap_or(0).checked_add(delta)
         {
-            *offset = sum;
+            *offset = Some(sum);
             return self.kind;
         }
         ValKind::Offset {
-            base: Some(Box::new(self)),
-            index: None,
-            scale: 1,
-            offset: delta,
+            base: Box::new(self),
+            indices: Vec::new(),
+            offset: Some(delta),
         }
     }
 

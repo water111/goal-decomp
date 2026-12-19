@@ -1,3 +1,6 @@
+(defun-extern quaternion-from-two-vectors-max-angle!
+    ((dst quaternion) (from vector) (to vector) (max-angle float))
+  quaternion)
 
 (deftype curve (structure)
   ((cverts     (inline-array vector))

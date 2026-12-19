@@ -2,8 +2,8 @@
 (defmacro square (x)
   "x * x"
   (with-gensyms (value)
-    (let ((,value ,x))
-      (* ,value ,value))))
+    `(let ((,value ,x))
+       (* ,value ,value))))
 
 (defun truncate ((x float))
   "Truncate x toward zero, returning a float
@@ -86,10 +86,9 @@
 
 (defun seekl ((x int) (target int) (diff int))
   "Move x toward target by at most diff without going past."
-  (let* ((delta (- target x))
-         (distance (abs delta)))
+  (let ((delta (- target x)))
     (cond
-      ((>= diff distance)
+      ((>= diff (abs delta))
        target)
       ((>= delta 0)
        (+ x diff))

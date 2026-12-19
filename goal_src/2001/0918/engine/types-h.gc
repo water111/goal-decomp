@@ -1,5 +1,14 @@
 ;; Shared engine types
 
+(defconstant UNITS_PER_METER 4096.0)
+(defconstant ANGLE_UNITS_PER_TURN 65536.0)
+
+(defmacro meters (x)
+  `(* UNITS_PER_METER ,(* 1.0 x)))
+
+(defmacro deg (x)
+  `(* ANGLE_UNITS_PER_TURN ,(* (/ 1.0 360.0) x)))
+
 (deftype time-frame (int64)
   ()
   (:documentation

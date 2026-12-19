@@ -1,6 +1,58 @@
 use super::*;
 
 impl FileCompiler<'_> {
+    pub(crate) fn define_inline_new(&mut self, owner: SymId, init: Object) -> Result<(), Error> {
+        if init.symi_e().ok() == Some(sym!("#f")) {
+            return Ok(());
+        }
+        let mut args = it(init);
+        if args.next_e(&self.goos.heap)?.symi_e()? != sym!("lambda") {
+            return Err(init.err("expected a lambda or #f for :inline-new"));
+        }
+        let lambda = self.compile_lambda(args)?;
+        if !lambda.params.keywords.is_empty() || lambda.declarations.asm_func {
+            return Err(init.err("inline constructors do not support &key or asm-func"));
+        }
+        let mut params = Vec::new();
+        let mut types = Vec::new();
+        for (name, ty) in lambda.params.all {
+            params.push(name);
+            types.push(ty.ok_or_else(|| init.err("expected typed constructor parameters"))?);
+        }
+        let obj = self.specs.simple(owner);
+        if types.first() != Some(&obj) {
+            return Err(init.err("first parameter must be the object being initialized"));
+        }
+        types.push(obj);
+        let f = InlineFunction {
+            owner: Some(owner),
+            mode: InlineMode::Preferred,
+            ty: self.specs.intern(sym!("function"), &types, None),
+            params,
+            body: lambda.body,
+        };
+        self.defs.define_inline_function(sym!(":inline-new"), Box::new(f), init.span_e()?)
+    }
+
+    pub(super) fn inline_constructor(
+        &mut self,
+        name: SymId,
+        form: Object,
+    ) -> Result<Option<InlineFunction>, Error> {
+        self.inline_candidate(Some(name), sym!(":inline-new"), self.inline_preference, form)
+    }
+
+    pub(super) fn call_inline_constructor(
+        &mut self,
+        init: InlineFunction,
+        addr: Val,
+        args: ListIterator,
+        form: Object,
+    ) -> Result<Val, Error> {
+        let reg = self.copy_parameter(addr, form)?;
+        self.inline_call(sym!(":inline-new"), init, vec![reg], args, form)
+    }
+
     pub(super) fn compile_with_inline(
         &mut self,
         mut args: ListIterator,
@@ -109,6 +161,9 @@ impl FileCompiler<'_> {
         let mut value = result?;
         if self.specs.get(ret).base == sym!("none") {
             return Ok(self.none());
+        }
+        if name == sym!(":inline-new") && !self.typespec_matches(ret, value.ty)? {
+            return Err(form.err("inline constructor must return the initialized object"));
         }
         value.ty = ret;
         Ok(value)

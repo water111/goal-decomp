@@ -11,12 +11,23 @@
 ;; For matrix functions, beware that some operations assume the matrix is
 ;; affine, or that the matrix doesn't have scale or shear.
 
+(defmacro matrix-clear! (mat)
+  `(begin
+     (set! (-> ,mat quad 0) 0)
+     (set! (-> ,mat quad 1) 0)
+     (set! (-> ,mat quad 2) 0)
+     (set! (-> ,mat quad 3) 0)))
+
 (deftype matrix (structure)
   ((data   float 16)
    (vector vector 4 :inline #t :overlay-at (-> data 0))
    (quad   uint128 4 :overlay-at (-> data 0)))
   (:documentation
    "A row-major 4x4 matrix.")
+  (:allow-array-access #t)
+  (:inline-new (lambda ((obj matrix))
+                 (matrix-clear! obj)
+                 obj))
   (:methods
     (defmethod transform-vectors! ((this _type_)
                                    (dst (inline-array vector))

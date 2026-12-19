@@ -1,0 +1,19 @@
+(defun vector-cross! ((dst vector) (a vector) (b vector))
+  "Cross product of a and b. Leaves w undefined."
+  (declare (inline))
+  (l.q vf1 a)
+  (l.q vf2 b)
+  (opmul acc vf1 vf2)
+  (opmsub vf3 acc vf2 vf1)
+  (s.q vf3 dst)
+  dst)
+
+(defun vector-float*! ((dst vector) (src vector) (scale float))
+  "Scale xyz and set w to 1."
+  (declare (inline))
+  (l.q vf1 src)
+  (m vf2 scale)
+  (add vf1 :w vf0 vf0 :x)
+  (mul vf1 :xyz vf1 vf2 :x)
+  (s.q vf1 dst)
+  dst)

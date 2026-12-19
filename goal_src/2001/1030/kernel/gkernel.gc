@@ -164,7 +164,7 @@
   "Allocate a process. Accepts either a heap, or a 16-byte aligned address."
   (let ((this (if (symbol? allocation)
                   (object-new (+ (-> process size) stack-size))
-                  (the process (&+ (the pointer allocation) *gtype-basic-offset*)))))
+                  (the process (&+ allocation *gtype-basic-offset*)))))
     (set! (-> this name) name)
     (set! (-> this status) 'dead)
     (set! (-> this pid) 0)
@@ -618,7 +618,7 @@
   "Allocate a process in the first suitable gap, falling back to the debug pool."
   (let ((rec (-> this dead-list next))
         (proc (the process #f))
-        (insert (find-gap-by-size this (+ (the int (-> process size)) stack-size))))
+        (insert (find-gap-by-size this (+ (-> process size) stack-size))))
     (cond
       ((and rec insert)
        ;; we have space after rec
@@ -743,7 +743,7 @@
          (set! count (* count 4)))
         ((< perc 0.3)
          (set! count (* count 2))))))
-  (set! (-> this compact-count-targ) (the uint count))
+  (set! (-> this compact-count-targ) count)
   (set! (-> this compact-count) #x0)
 
   (countdown (ii count)
@@ -1008,7 +1008,7 @@
 (defun-recursive inspect-process-tree process-tree
   ((this process-tree) &key (level int 0) (mask uint 0) (detail boolean #f))
   "Print out a process tree in tree format, inspecting each process if detail is #t."
-  (print-tree-bitmask (the int mask) level)
+  (print-tree-bitmask mask level)
   (cond
     (detail
      (format #t "__________________~%")
@@ -1111,7 +1111,7 @@
 (defmethod new protect-frame ((allocation symbol) (type-to-make type) (func (function object)))
   "Push a cleanup function stack frame.
    Must be called with stack allocation."
-  (let ((this (the protect-frame (&+ (the pointer allocation) *gtype-basic-offset*))))
+  (let ((this (the protect-frame (&+ allocation *gtype-basic-offset*))))
     (set! (-> this type) type-to-make)
     (set! (-> this name) 'protect-frame)
     (set! (-> this exit) func)
@@ -1127,11 +1127,11 @@
            (let ((child (-> parent child)))
              ;; BUG: ppointer vs process comparison.
              (when (= child proc)
-               (return (the process-tree #f)))
+               (return #f))
              (while child
                ;; BUG: ppointer vs process comparison.
-               (when (= (the process-tree (-> child brother)) proc)
-                 (return (the process-tree child)))
+               (when (= (-> child brother) proc)
+                 (return child))
                (set! child (-> child brother))))))))
 
 (defun change-parent ((this process-tree) (new-parent process-tree))
@@ -1156,7 +1156,7 @@
 (defun change-brother ((this process-tree) (dest process-tree))
   "Put this object in front of dest, such that this.brother = dest.
    This function has ppointer vs. process bugs and doesn't work."
-  (when (and this (!= (the process-tree (-> this brother)) dest) (!= this dest))
+  (when (and this (!= (-> this brother) dest) (!= this dest))
     (let ((parent (-> this parent)))
       (when parent
         (let ((proc (-> parent child))
@@ -1167,9 +1167,9 @@
           (when (= (as-process proc) dest)
             (set! before-dest parent))
           (while (and (-> proc brother) (or (not before-this) (not before-dest)))
-            (when (= (the process-tree (-> (as-process proc) brother)) dest)
+            (when (= (-> (as-process proc) brother) dest)
               (set! before-dest proc))
-            (when (= (the process-tree (-> (as-process proc) brother)) this)
+            (when (= (-> (as-process proc) brother) this)
               (set! before-this proc))
             (set! proc (-> proc brother)))
           (cond

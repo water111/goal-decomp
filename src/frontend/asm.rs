@@ -10,6 +10,7 @@ pub(super) enum AsmMath {
     Sub,
     Mul,
     Madd,
+    Msub,
     Min,
     Max,
 }
@@ -18,9 +19,12 @@ pub(super) enum Asm {
     /// An instruction with its operands written in MIPS order.
     Generic(Opcode),
     Math(AsmMath),
+    Merge { lo: Opcode, hi: Opcode },
     Shift { immediate: Opcode, variable: Opcode },
     Xor,
-    Sqrt,
+    WriteQ(Opcode),
+    OpMul,
+    OpMsub,
     Rnext,
     /// `(l.w dst base [offset])` and `(s.w src base [offset])`.
     Memory(Opcode),
@@ -28,6 +32,7 @@ pub(super) enum Asm {
     MoveToCop0,
     Move,
     MoveQuad,
+    Branch { likely: bool },
     BranchZero(fn(IrReg) -> BranchCondition),
     BranchSign(fn(IrReg) -> BranchCondition),
 }
@@ -97,10 +102,20 @@ impl Asm {
             sym!("sub") => Self::Math(AsmMath::Sub),
             sym!("mul") => Self::Math(AsmMath::Mul),
             sym!("madd") => Self::Math(AsmMath::Madd),
+            sym!("msub") => Self::Math(AsmMath::Msub),
             sym!("min.vf") => Self::Math(AsmMath::Min),
             sym!("max.vf") => Self::Math(AsmMath::Max),
             sym!("xor") => Self::Xor,
-            sym!("sqrt") => Self::Sqrt,
+            sym!("sqrt") => Self::WriteQ(Opcode::Vsqrt),
+            sym!("rsqrt") => Self::WriteQ(Opcode::Vrsqrt),
+            sym!("div") => Self::WriteQ(Opcode::Vdiv),
+            sym!("wait.q") => Self::Generic(Opcode::Vwaitq),
+            sym!("nop.vf") => Self::Generic(Opcode::Vnop),
+            sym!("opmul") => Self::OpMul,
+            sym!("opmsub") => Self::OpMsub,
+            sym!("mer.vh") => Self::Merge { lo: Opcode::Pextlh, hi: Opcode::Pextuh },
+            sym!("mer.vw") => Self::Merge { lo: Opcode::Pextlw, hi: Opcode::Pextuw },
+            sym!("mer.vl") => Self::Merge { lo: Opcode::Pcpyld, hi: Opcode::Pcpyud },
             sym!("rnext") => Self::Rnext,
             sym!("l.b") => Self::Memory(Opcode::Lb),
             sym!("l.bu") => Self::Memory(Opcode::Lbu),
@@ -117,9 +132,12 @@ impl Asm {
             sym!("s.q") => Self::Memory(Opcode::Sq),
             sym!("m") => Self::Move,
             sym!("m.q") => Self::MoveQuad,
+            sym!("b") => Self::Branch { likely: false },
+            sym!("b.likely") => Self::Branch { likely: true },
             sym!("b.z") => Self::BranchZero(BranchCondition::Zero),
             sym!("b.nz") => Self::BranchZero(BranchCondition::Nonzero),
             sym!("b.lt") => Self::BranchSign(BranchCondition::LtZero),
+            sym!("b.le") => Self::BranchSign(BranchCondition::LeZero),
             sym!("b.ge") => Self::BranchSign(BranchCondition::GeZero),
             sym!("m.c0") => Self::MoveToCop0,
             _ => return None,
@@ -244,6 +262,12 @@ impl FileCompiler<'_> {
                 Ee(Operand::Register(Register::Cop0(reg)))
             }
             OperandKind::Register { kind: Kind::Vf, access: RegAccess::Read } => self.vu_src(arg)?,
+            OperandKind::Register { kind: Kind::Vf, .. } => {
+                let (IrReg::Hreg(Register::Vf(reg)), _) = self.asm_dst(arg)? else {
+                    return Err(arg.err("expected a vector register"));
+                };
+                Ee(Operand::Register(Register::Vf(reg)))
+            }
             OperandKind::Immediate(ImmediateKind::Lane) => vu::lane(arg)?,
             OperandKind::Immediate(kind) => imm(self.asm_immediate(kind, arg)?),
             OperandKind::Fixed(_) | OperandKind::Register { .. } => {
@@ -305,6 +329,23 @@ impl FileCompiler<'_> {
                     }
                 }
             }
+            Asm::Merge { lo, hi } => {
+                let [half, dst, a, b] = args.collect_exact(&self.goos.heap)?;
+                let opcode = match half.symi_e()? {
+                    sym!("lo") => lo,
+                    sym!("hi") => hi,
+                    _ => return Err(half.err("expected lo or hi")),
+                };
+                let dst = self.asm_gpr_dst(dst)?.operand();
+                let a = self.asm_gpr_src(a)?.operand();
+                let b = self.asm_gpr_src(b)?.operand();
+                // Only pcpyud puts its first source in the low lane.
+                let operands = match opcode {
+                    Opcode::Pcpyud => [dst, b, a],
+                    _ => [dst, a, b],
+                };
+                Ir::Asm(opcode, operands.into())
+            }
             Asm::Shift { immediate, variable } => {
                 let [dst, src, count] = args.collect_exact(&self.goos.heap)?;
                 let (count, constant) = self.fold(count)?;
@@ -320,13 +361,26 @@ impl FileCompiler<'_> {
                     _ => self.generic_asm(Opcode::Xor, &[dst, a, b], form)?,
                 }
             }
-            Asm::Sqrt => {
+            Asm::WriteQ(opcode) => {
                 let dst = args.next_e(&self.goos.heap)?;
                 if !matches!(self.asm_dst(dst)?.0, IrReg::Hreg(Register::Vi(ViReg::Q))) {
-                    return Err(dst.err("sqrt requires Q as the destination"));
+                    return Err(dst.err("expected Q as the destination"));
                 }
-                let [src, lane] = args.collect_exact(&self.goos.heap)?;
-                self.generic_asm(Opcode::Vsqrt, &[src, lane], form)?
+                self.generic_asm(opcode, &args.collect_vec(&self.goos.heap)?, form)?
+            }
+            Asm::OpMul => {
+                let [dst, a, b] = args.collect_exact(&self.goos.heap)?;
+                if !self.is_vu_acc(dst) {
+                    return Err(dst.err("opmul requires acc as the destination"));
+                }
+                self.generic_asm(Opcode::Vopmula, &[a, b], form)?
+            }
+            Asm::OpMsub => {
+                let [dst, acc, a, b] = args.collect_exact(&self.goos.heap)?;
+                if !self.is_vu_acc(acc) {
+                    return Err(acc.err("opmsub requires acc as its first source"));
+                }
+                self.generic_asm(Opcode::Vopmsub, &[dst, a, b], form)?
             }
             Asm::Rnext => return self.vu_rnext(args, form),
             Asm::Memory(opcode) => {
@@ -338,6 +392,11 @@ impl FileCompiler<'_> {
                     _ => return Err(form.err("expected a register, a base and an optional offset")),
                 };
                 let reg = &self.codegen.ops().info(opcode).operands[0];
+                let access = match reg.kind {
+                    OperandKind::Register { access: RegAccess::Read, .. } => Access::Store,
+                    OperandKind::Register { access: RegAccess::Write, .. } => Access::Load,
+                    _ => unreachable!("expected a load or store register"),
+                };
                 let (opcode, r) = match opcode {
                     Opcode::Lq if let (dst @ IrReg::Hreg(Register::Vf(_)), _) = self.asm_dst(r)? => {
                         (Opcode::Lqc2, dst.operand())
@@ -355,7 +414,7 @@ impl FileCompiler<'_> {
                         .map_err(|_| offset.err("immediate out of range"))?;
                     addr = Val::new(addr.ty, addr.displaced(delta.into()));
                 }
-                let (base, offset) = self.memory_address(addr, b)?;
+                let (base, offset) = self.memory_address(addr, access, b)?;
                 Ir::Asm(opcode, [r, imm(Immediate::AddrOffsetI16(offset)), base.operand()].into())
             }
             Asm::MoveToCop0 => {
@@ -393,6 +452,17 @@ impl FileCompiler<'_> {
                 };
                 self.move_to(dst, value, policy, form)?;
                 return Ok(result);
+            }
+            Asm::Branch { likely } => {
+                let first = args.next_e(&self.goos.heap)?;
+                let (condition, name) = if !likely && args.ended() {
+                    (BranchCondition::Always, first)
+                } else {
+                    let [name] = args.collect_exact(&self.goos.heap)?;
+                    (self.compile_branch_condition(first, false)?, name)
+                };
+                let target = self.label_reference(name, form.span_e()?)?;
+                Ir::branch(condition, target, likely)
             }
             Asm::BranchZero(condition) | Asm::BranchSign(condition) => {
                 let reg = self.asm_gpr_src(args.next_e(&self.goos.heap)?)?;

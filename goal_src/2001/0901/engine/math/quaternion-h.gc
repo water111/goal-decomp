@@ -8,7 +8,11 @@
    (quad uint128 :overlay-at x))
   (:documentation
    "Quaternion in x, y, z, w order.
-    This is a compact and efficient representation of a rotation."))
+    This is a compact and efficient representation of a rotation.")
+  (:allow-array-access #t)
+  (:inline-new (lambda ((q quaternion))
+                 (set! (-> q quad) 0)
+                 q)))
 
 
 (define *unity-quaternion*

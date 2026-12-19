@@ -51,18 +51,15 @@
     (defmethod dummy26 () none)
     (defmethod dummy27 () none)))
 
-(defun-extern vector-! ((dst vector) (a vector) (b vector)) vector)
 (defun-extern vector-y-angle ((v vector)) float)
 
 (defmethod y-angle-to ((this trsqv) (point vector))
   "Get the angle in the y-axis plane from this to point."
-  ;; TODO
+  ;; MATCH, suspect inline
   ;; (declare (inline))
   (vector-y-angle (vector-! (new 'stack-no-clear 'vector)
                             point
                             (-> this trans))))
-
-(defun-extern deg-diff ((a float) (b float)) float)
 
 (defmethod delta-y-angle-to ((this trsqv) (point vector))
   ;; MATCH: Looks like above method is inlined, but introducing a
@@ -71,3 +68,5 @@
             (vector-y-angle (vector-! (new 'stack-no-clear 'vector)
                                       point
                                       (-> this trans)))))
+
+(none)

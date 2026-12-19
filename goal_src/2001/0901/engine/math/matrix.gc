@@ -1,0 +1,825 @@
+(defmethod inspect ((this matrix))
+  (format #t "[~8x] matrix~%" this)
+  (format #t "~T[~F] [~F] [~F] [~F]~%"
+          (-> this vector 0 x) (-> this vector 0 y) (-> this vector 0 z) (-> this vector 0 w))
+  (format #t "~T[~F] [~F] [~F] [~F]~%"
+          (-> this vector 1 x) (-> this vector 1 y) (-> this vector 1 z) (-> this vector 1 w))
+  (format #t "~T[~F] [~F] [~F] [~F]~%"
+          (-> this vector 2 x) (-> this vector 2 y) (-> this vector 2 z) (-> this vector 2 w))
+  (format #t "~T[~F] [~F] [~F] [~F]~%"
+          (-> this vector 3 x) (-> this vector 3 y) (-> this vector 3 z) (-> this vector 3 w))
+  this)
+
+(defmethod inspect ((this matrix3))
+  (format #t "[~8x] matrix3~%" this)
+  (format #t "~T[~F] [~F] [~F]~%"
+          (-> this vector 0 x) (-> this vector 0 y) (-> this vector 0 z))
+  (format #t "~T[~F] [~F] [~F]~%"
+          (-> this vector 1 x) (-> this vector 1 y) (-> this vector 1 z))
+  (format #t "~T[~F] [~F] [~F]~%"
+          (-> this vector 2 x) (-> this vector 2 y) (-> this vector 2 z))
+  this)
+
+(defun matrix-identity! ((dst matrix))
+  "Set dst to the identity matrix."
+  (matrix-clear! dst)
+  (let ((one 1.0))
+    (set! (-> dst vector 3 w) one)
+    (set! (-> dst vector 2 z) one)
+    (set! (-> dst vector 1 y) one)
+    (set! (-> dst vector 0 x) one)
+    dst))
+
+(define *identity-matrix* (new 'global 'matrix))
+(matrix-identity! *identity-matrix*)
+
+(defun matrix+! ((dst matrix) (a matrix) (b matrix))
+  "Add matrices."
+  (dotimes (i 16)
+    (set! (-> dst i) (+ (-> a i) (-> b i))))
+  dst)
+
+(defun matrix-! ((dst matrix) (a matrix) (b matrix))
+  "Subtract matrices."
+  (dotimes (i 16)
+    (set! (-> dst i) (- (-> a i) (-> b i))))
+  dst)
+
+(defmacro row-times-matrix! (dst row x y z w)
+  "Use accumulator to multiply a row vector row by matrix with the rows x, y, z, w."
+  `(begin
+     (mul acc ,x ,row :x)
+     (madd acc acc ,y ,row :y)
+     (madd acc acc ,z ,row :z)
+     (madd ,dst acc ,w ,row :w)))
+
+(defun matrix*! ((dst matrix) (a matrix) (b matrix))
+  "Multiply a by b. Either input can also be the destination."
+  (rlet ((ax :reg vf10)
+         (ay :reg vf11)
+         (az :reg vf12)
+         (aw :reg vf13)
+         (bx :reg vf14)
+         (by :reg vf15)
+         (bz :reg vf16)
+         (bw :reg vf17)
+         (out-x :reg vf18)
+         (out-y :reg vf19)
+         (out-z :reg vf20)
+         (out-w :reg vf21))
+    (l.q ax (-> a vector 0))
+    (l.q bx (-> b vector 0))
+    (l.q by (-> b vector 1))
+    (l.q bz (-> b vector 2))
+    (l.q bw (-> b vector 3))
+    (l.q ay (-> a vector 1))
+    (l.q az (-> a vector 2))
+    (l.q aw (-> a vector 3))
+
+    ;; compute each row
+    (row-times-matrix! out-x ax bx by bz bw)
+    (row-times-matrix! out-y ay bx by bz bw)
+    (row-times-matrix! out-z az bx by bz bw)
+    (row-times-matrix! out-w aw bx by bz bw)
+
+    (s.q out-x (-> dst vector 0))
+    (s.q out-y (-> dst vector 1))
+    (s.q out-z (-> dst vector 2))
+    (s.q out-w (-> dst vector 3)))
+  dst)
+
+(defun matrixp*! ((dst matrix) (a matrix) (b matrix))
+  "Multiply a by b. Either input can be the destination."
+  ;; this is probably a leftover from when matrix*! didn't let
+  ;; the output and input alias. It's not needed.
+  (let ((temp (new 'stack 'matrix)))
+    (matrix*! temp a b)
+    (set! (-> dst quad 0) (-> temp quad 0))
+    (set! (-> dst quad 1) (-> temp quad 1))
+    (set! (-> dst quad 2) (-> temp quad 2))
+    (set! (-> dst quad 3) (-> temp quad 3)))
+  dst)
+
+(defun vector-matrix*! ((dst vector) (v vector) (mat matrix))
+  "Multiply vector by matrix. This is an actual matrix-vector product, no assumptions."
+  (rlet ((x :reg vf1)
+         (y :reg vf2)
+         (z :reg vf3)
+         (w :reg vf4)
+         (point :reg vf5))
+    (l.q x (-> mat vector 0))
+    (l.q y (-> mat vector 1))
+    (l.q z (-> mat vector 2))
+    (l.q w (-> mat vector 3))
+    (l.q point v)
+
+    (row-times-matrix! point point x y z w)
+    (s.q point dst))
+  dst)
+
+(defun vector-rotate*! ((dst vector) (v vector) (mat matrix))
+  "Rotate vector by matrix. Multiply by the upper 3x3 of the matrix,
+   as if w = 0. Do not write w."
+  (rlet ((x :reg vf1)
+         (y :reg vf2)
+         (z :reg vf3)
+         (w :reg vf4)
+         (dir :reg vf5))
+    (l.q x (-> mat vector 0))
+    (l.q y (-> mat vector 1))
+    (l.q z (-> mat vector 2))
+    (l.q w (-> mat vector 3))
+    (l.q dir v)
+
+    (mul acc x dir :x)
+    (madd acc acc y dir :y)
+    (madd dir acc z dir :z)
+
+    (s.q dir dst))
+  dst)
+
+(defun vector3s-matrix*! ((dst vector3s) (v vector3s) (mat matrix))
+  "Multiply [vector; 1] by the matrix. Includes translation."
+  (let ((temp (new 'stack 'vector)))
+    (vector-set! temp (-> v x) (-> v y) (-> v z) 1.0)
+    (vector-matrix*! temp temp mat)
+    (vector3s-copy! dst temp))
+  dst)
+
+(defun vector3s-rotate*! ((dst vector3s) (v vector3s) (mat matrix))
+  "Multiply [vector; 0] by the matrix."
+  (let ((temp (new 'stack 'vector)))
+    (vector-set! temp (-> v x) (-> v y) (-> v z) 1.0)
+    (vector-rotate*! temp temp mat)
+    (vector3s-copy! dst temp))
+  dst)
+
+(defun matrix-transpose! ((dst matrix) (src matrix))
+  "Transpose src into dst. The two matrices may be the same."
+  (let ((x (-> src quad 0))  ;; [xx xy xz xw]
+        (y (-> src quad 1))  ;; [yx yy yz yw]
+        (z (-> src quad 2))  ;; [zx zy zz zw]
+        (w (-> src quad 3))) ;; [wx wy wz ww]
+    (rlet ((xy-lo)
+           (xy-hi)
+           (zw-lo)
+           (zw-hi))
+      ;; done in two sets of permutations
+      (mer.vw lo xy-lo y x) ;; [xx yx xy yy]
+      (mer.vw hi xy-hi y x) ;; [xz yz xw yw]
+      (mer.vw lo zw-lo w z) ;; [zx wx zy wy]
+      (mer.vw hi zw-hi w z) ;; [zz wz zw ww]
+
+      (mer.vl lo x zw-lo xy-lo) ;; [xx yx zx wx]
+      (mer.vl hi y zw-lo xy-lo) ;; [xy yy zy wy]
+      (mer.vl lo z zw-hi xy-hi) ;; [xz yz zz wz]
+      (mer.vl hi w zw-hi xy-hi) ;; [xw yw zw ww]
+      (s.q x (-> dst vector 0))
+      (s.q y (-> dst vector 1))
+      (s.q z (-> dst vector 2))
+      (s.q w (-> dst vector 3))))
+  dst)
+
+(defun matrix-inverse-of-rot-trans! ((dst matrix) (src matrix))
+  "Invert a rigid transform. Must be rotation + translation."
+  ;; We need to transpose the upper 3x3 to invert the rotation,
+  ;; the set the new translation to -trans * R_new
+  
+  ;; transpose the whole matrix, which correctly transposes
+  ;; the upper 3x3, leaves ww as 1, and puts the translation
+  ;; along the right-most column
+  (matrix-transpose! dst src)
+  (rlet ((x :reg vf1)
+         (y :reg vf2)
+         (z :reg vf3)
+         (inverse-trans :reg vf4)
+         (trans :reg vf8))
+    ;; load inverse rotation
+    (l.q x (-> dst vector 0))
+    (l.q y (-> dst vector 1))
+    (l.q z (-> dst vector 2))
+    ;; zero out the transposed position
+    (sub x :w x x)
+    (sub y :w y y)
+    (sub z :w z z)
+
+    ;; load the old translation and rotate it
+    (l.q trans (-> src vector 3))
+    (mul acc x trans :x)
+    (madd acc acc y trans :y)
+    (madd inverse-trans acc z trans :z)
+    ;; then invert it and fix w
+    (sub inverse-trans vf0 inverse-trans)
+    (m inverse-trans :w vf0)
+
+    (s.q x (-> dst vector 0))
+    (s.q y (-> dst vector 1))
+    (s.q z (-> dst vector 2))
+    (s.q inverse-trans (-> dst vector 3)))
+  dst)
+
+(defun matrix-4x4-inverse! ((dst matrix) (src matrix))
+  "Invert an affine matrix. This _must_ have a non-singular upper 3x3, right column of 0, 0, 0, 1.
+   Despite the name this isn't a general matrix inverse."
+  (rlet ((trans :reg vf1)
+         (inv-det :reg vf2)
+         (out-x :reg vf3)
+         (out-y :reg vf4)
+         (out-z :reg vf5)
+         (out-w :reg vf6)
+         (xx-y :reg vf7)
+         (xy-y :reg vf8)
+         (xz-y :reg vf9)
+         (xx-z :reg vf10)
+         (xy-z :reg vf11)
+         (xz-z :reg vf12)
+         (yx-z :reg vf13)
+         (yy-z :reg vf14)
+         (yz-z :reg vf15)
+         (pos-sum :reg vf16)
+         (neg-sum :reg vf17)
+         (diff :reg vf18)
+         (diff-sum :reg vf19)
+         (det :reg vf20))
+    (aop-align 64)
+    (rlet ((x :reg vf23)
+           (y :reg vf24)
+           (z :reg vf25)
+           (pos1 :reg vf26)
+           (pos2 :reg vf27)
+           (pos3 :reg vf28)
+           (neg1 :reg vf29)
+           (neg2 :reg vf30)
+           (neg3 :reg vf31))
+      ;; load matrix
+      (nop)                                    (l.q x (-> src vector 0))
+      (nop)                                    (l.q y (-> src vector 1))
+      (nop)                                    (l.q z (-> src vector 2))
+      (nop)                                    (l.q trans (-> src vector 3))
+
+      ;; compute row * scalar products
+      (mul xx-y y x :x)                        (nop)
+      (mul xy-y y x :y)                        (nop)
+      (mul xz-y y x :z)                        (nop)
+      (mul xx-z z x :x)                        (nop)
+      (mul xy-z z x :y)                        (nop)
+      (mul xz-z z x :z)                        (nop)
+      (mul yx-z z y :x)                        (nop)
+      (mul yy-z z y :y)                        (nop)
+      (mul yz-z z y :z)                        (nop)
+
+      ;; compute triple products involved in determinant
+      (mul pos1 :y xx-y z :z)                  (nop)
+      (mul pos2 :x xy-z y :z)                  (nop)
+      (mul pos3 :x xz-y z :y)                  (nop)
+      (mul neg1 :x yy-z x :z)                  (nop)
+      (mul neg2 :x xy-y z :z)                  (nop)
+      (mul neg3 :z xx-y z :y)                  (nop)
+      ;; add/subtract products to get determinant
+      (add pos-sum :x pos2 pos1 :y)            (nop)
+      ;; sneak in negation of translation here
+      (sub trans vf0 trans)                    (nop)
+      (add neg-sum :x neg1 neg2 :x)            (nop)
+      (sub diff :x pos3 neg3 :z)               (nop))
+
+    ;; compute adjugate
+    (rlet ((adj-xx :reg vf23)
+           (adj-xy :reg vf24)
+           (adj-xz :reg vf25)
+           (adj-yx :reg vf26)
+           (adj-yy :reg vf27)
+           (adj-yz :reg vf28)
+           (adj-zx :reg vf29)
+           (adj-zy :reg vf30)
+           (adj-zz :reg vf31))
+      (sub adj-xx :z yy-z yz-z :y)             (nop)
+      (sub adj-yx :x yz-z yx-z :z)             (nop)
+      (sub adj-zx :y yx-z yy-z :x)             (nop)
+      (sub diff-sum :x pos-sum neg-sum)        (nop)
+      (sub adj-xy :y xz-z xy-z :z)             (nop)
+      (sub adj-yy :z xx-z xz-z :x)             (nop)
+      (sub adj-zy :x xy-z xx-z :y)             (nop)
+      (add det :x diff-sum diff)               (nop)
+      (sub adj-xz :z xy-y xz-y :y)             (nop)
+      (sub adj-yz :x xz-y xx-y :z)             (nop)
+      (sub adj-zz :y xx-y xy-y :x)             (nop)
+
+      ;; Divide the adjugate by the determinant.
+      (div Q vf0 :w det :x)                    (nop)
+      (sub out-x :w out-x out-x :w)            (nop)
+      (sub out-y :w out-y out-y :w)            (nop)
+      (sub out-z :w out-z out-z :w)            (nop)
+      (m out-w :w vf0)                         (nop)
+      (wait.q)                                 (nop)
+      (m inv-det :x Q)                         (nop)
+      (add inv-det :xyz vf0 inv-det :x)        (nop)
+      (mul out-x :x inv-det adj-xx :z)         (nop)
+      (mul out-y :x inv-det adj-yx :x)         (nop)
+      (mul out-z :x inv-det adj-zx :y)         (nop)
+      (mul out-x :y inv-det adj-xy :y)         (nop)
+      (mul out-y :y inv-det adj-yy :z)         (nop)
+      (mul out-z :y inv-det adj-zy :x)         (nop)
+      (mul out-x :z inv-det adj-xz :z)         (nop)
+      (mul out-y :z inv-det adj-yz :x)         (nop)
+      (mul out-z :z inv-det adj-zz :y)         (nop)
+
+      ;; Transform the negated translation by the inverse upper 3x3.
+      (mul acc out-x trans :x)                 (s.q out-x (-> dst vector 0))
+      (madd acc acc out-y trans :y)            (s.q out-y (-> dst vector 1))
+      (madd out-w :xyz acc out-z trans :z)     (s.q out-z (-> dst vector 2))
+      (nop)                                    (s.q out-w (-> dst vector 3))))
+  dst)
+
+(defun matrix-translate! ((dst matrix) (translation vector))
+  "Build a translation matrix from the given translation."
+  (matrix-identity! dst)
+  (set! (-> dst vector 3 x) (-> translation x))
+  (set! (-> dst vector 3 y) (-> translation y))
+  (set! (-> dst vector 3 z) (-> translation z))
+  dst)
+
+(defun matrix-translate+! ((dst matrix) (src matrix) (offset vector))
+  "Add offset to the translation of src."
+  (set! (-> dst vector 3 x) (+ (-> src vector 3 x) (-> offset x)))
+  (set! (-> dst vector 3 y) (+ (-> src vector 3 y) (-> offset y)))
+  (set! (-> dst vector 3 z) (+ (-> src vector 3 z) (-> offset z)))
+  (when (!= dst src)
+    (set! (-> dst quad 0) (-> src quad 0))
+    (set! (-> dst quad 1) (-> src quad 1))
+    (set! (-> dst quad 2) (-> src quad 2)))
+  dst)
+
+(defun matrix-scale! ((dst matrix) (scale vector))
+  "Build a diagonal scale matrix with ww = 1."
+  (matrix-clear! dst)
+  (set! (-> dst vector 0 x) (-> scale x))
+  (set! (-> dst vector 1 y) (-> scale y))
+  (set! (-> dst vector 2 z) (-> scale z))
+  (set! (-> dst vector 3 w) 1.0)
+  dst)
+
+(defun scale-matrix! ((dst matrix) (scale vector) (src matrix))
+  "Scale each row of src by the corresponding component of scale."
+  (rlet ((factors :reg vf4)
+         (x :reg vf5)
+         (y :reg vf6)
+         (z :reg vf7)
+         (w :reg vf8))
+    (l.q factors scale)
+    (l.q x (-> src vector 0))
+    (l.q y (-> src vector 1))
+    (l.q z (-> src vector 2))
+    (l.q w (-> src vector 3))
+
+    (mul x x factors :x)
+    (mul y y factors :y)
+    (mul z z factors :z)
+    (mul w w factors :w)
+
+    (s.q x (-> dst vector 0))
+    (s.q y (-> dst vector 1))
+    (s.q z (-> dst vector 2))
+    (s.q w (-> dst vector 3)))
+  dst)
+
+(defun matrix-inv-scale! ((dst matrix) (scale vector))
+  "Build the inverse of a scale matrix. All three scale factors must be nonzero."
+  (matrix-clear! dst)
+  (set! (-> dst vector 0 x) (/ 1.0 (-> scale x)))
+  (set! (-> dst vector 1 y) (/ 1.0 (-> scale y)))
+  (set! (-> dst vector 2 z) (/ 1.0 (-> scale z)))
+  (set! (-> dst vector 3 w) 1.0)
+  dst)
+
+(defun column-scale-matrix! ((dst matrix) (scale vector) (src matrix))
+  "Scale each column of src by the corresponding component of scale."
+  (rlet ((factors :reg vf4)
+         (x :reg vf5)
+         (y :reg vf6)
+         (z :reg vf7)
+         (w :reg vf8))
+    (l.q factors scale)
+    (l.q x (-> src vector 0))
+    (l.q y (-> src vector 1))
+    (l.q z (-> src vector 2))
+    (l.q w (-> src vector 3))
+
+    (mul x x factors)
+    (mul y y factors)
+    (mul z z factors)
+    (mul w w factors)
+
+    (s.q x (-> dst vector 0))
+    (s.q y (-> dst vector 1))
+    (s.q z (-> dst vector 2))
+    (s.q w (-> dst vector 3)))
+  dst)
+
+(defun matrix-rotate-x! ((dst matrix) (angle float))
+  "Build a rotation about the X axis."
+  (let ((s (sin angle))
+        (c (cos angle)))
+    (matrix-clear! dst)
+    (set! (-> dst vector 0 x) 1.0)
+    (set! (-> dst vector 1 y) c)
+    (set! (-> dst vector 1 z) s)
+    (set! (-> dst vector 2 y) (- s))
+    (set! (-> dst vector 2 z) c)
+    (set! (-> dst vector 3 w) 1.0)
+    dst))
+
+(defun matrix-rotate-y! ((dst matrix) (angle float))
+  "Build a rotation about the Y axis."
+  (let ((s (sin angle))
+        (c (cos angle)))
+    (matrix-clear! dst)
+    (set! (-> dst vector 0 x) c)
+    (set! (-> dst vector 0 z) (- s))
+    (set! (-> dst vector 1 y) 1.0)
+    (set! (-> dst vector 2 x) s)
+    (set! (-> dst vector 2 z) c)
+    (set! (-> dst vector 3 w) 1.0)
+    dst))
+
+(defun matrix-rotate-z! ((dst matrix) (angle float))
+  "Build a rotation about the Z axis."
+  (let ((s (sin angle))
+        (c (cos angle)))
+    (matrix-clear! dst)
+    (set! (-> dst vector 0 x) c)
+    (set! (-> dst vector 0 y) s)
+    (set! (-> dst vector 1 x) (- s))
+    (set! (-> dst vector 1 y) c)
+    (set! (-> dst vector 2 z) 1.0)
+    (set! (-> dst vector 3 w) 1.0)
+    dst))
+
+(defun matrix-rotate-zyx! ((dst matrix) (angles vector))
+  "Compose rotations in Z-Y-X order."
+  (let ((rotation (new 'stack 'matrix))
+        (product (new 'stack 'matrix)))
+    (matrix-rotate-x! dst (-> angles x))
+    (matrix-rotate-y! rotation (-> angles y))
+    (matrix*! product rotation dst)
+    (matrix-rotate-z! rotation (-> angles z))
+    (matrix*! dst rotation product)
+    dst))
+
+(defun matrix-rotate-xyz! ((dst matrix) (angles vector))
+  "Compose rotations in X-Y-Z order."
+  (let ((rotation (new 'stack 'matrix))
+        (product (new 'stack 'matrix)))
+    (matrix-rotate-z! dst (-> angles z))
+    (matrix-rotate-y! rotation (-> angles y))
+    (matrix*! product rotation dst)
+    (matrix-rotate-x! rotation (-> angles x))
+    (matrix*! dst rotation product)
+    dst))
+
+(defun matrix-rotate-zxy! ((dst matrix) (angles vector))
+  "Compose rotations in Z-X-Y order."
+  (let ((rotation (new 'stack 'matrix))
+        (product (new 'stack 'matrix)))
+    (matrix-rotate-y! dst (-> angles y))
+    (matrix-rotate-x! rotation (-> angles x))
+    (matrix*! product rotation dst)
+    (matrix-rotate-z! rotation (-> angles z))
+    (matrix*! dst rotation product)
+    dst))
+
+(defun matrix-rotate-yxz! ((dst matrix) (angles vector))
+  "Compose rotations in Y-X-Z order."
+  (let ((rotation (new 'stack 'matrix))
+        (product (new 'stack 'matrix)))
+    (matrix-rotate-z! dst (-> angles z))
+    (matrix-rotate-x! rotation (-> angles x))
+    (matrix*! product rotation dst)
+    (matrix-rotate-y! rotation (-> angles y))
+    (matrix*! dst rotation product)
+    dst))
+
+(defun matrix-rotate-yzx! ((dst matrix) (angles vector))
+  "Compose rotations in Y-Z-X order."
+  (let ((rotation (new 'stack 'matrix))
+        (product (new 'stack 'matrix)))
+    ;; BUG: The X and Z angles are swapped, so this builds YXZ instead of YZX.
+    (matrix-rotate-z! dst (-> angles x))
+    (matrix-rotate-x! rotation (-> angles z))
+    (matrix*! product rotation dst)
+    (matrix-rotate-y! rotation (-> angles y))
+    (matrix*! dst rotation product)
+    dst))
+
+(defun matrix-rotate-yxy! ((dst matrix) (angles vector))
+  "Rotate about Y by y - z, then X by x, then Y by z."
+  (let ((rot (new 'stack-no-clear 'vector))
+        (s (new 'stack-no-clear 'vector))
+        (c (new 'stack-no-clear 'vector)))
+    (vector-set! rot (-> angles x) (- (-> angles y) (-> angles z)) (-> angles z) 1.0)
+    (vector-sincos! s c rot)
+    (let ((cy (-> c y)) (sy (-> s y))
+          (cx (-> c x)) (sx (-> s x))
+          (cz (-> c z)) (sz (-> s z)))
+      (set! (-> dst vector 0 x) (- (* cy cz) (* sy cx sz)))
+      (set! (-> dst vector 0 y) (* sy sx))
+      (set! (-> dst vector 0 z) (- (+ (* cy sz) (* sy cx cz))))
+      (set! (-> dst vector 0 w) 0.0)
+      (set! (-> dst vector 1 x) (* sx sz))
+      (set! (-> dst vector 1 y) cx)
+      (set! (-> dst vector 1 z) (* sx cz))
+      (set! (-> dst vector 1 w) 0.0)
+      (set! (-> dst vector 2 x) (+ (* sy cz) (* cy cx sz)))
+      (set! (-> dst vector 2 y) (- (* cy sx)))
+      (set! (-> dst vector 2 z) (- (* cy cx cz) (* sy sz)))
+      (set! (-> dst vector 2 w) 0.0)
+      (set! (-> dst vector 3 x) 0.0)
+      (set! (-> dst vector 3 y) 0.0)
+      (set! (-> dst vector 3 z) 0.0)
+      (set! (-> dst vector 3 w) 1.0)))
+  dst)
+
+(defun matrix-rotate-yx! ((dst matrix) (y float) (x float))
+  "Apply the X rotation followed by the Y rotation."
+  (matrix-rotate-y! dst y)
+  (let ((rotation (matrix-rotate-x! (new 'stack 'matrix) x)))
+    (matrix*! dst rotation dst))
+  dst)
+
+(defun matrix-axis-sin-cos! ((dst matrix) (axis vector) (s float) (c float))
+  "Build a rotation from a unit axis and the sine and cosine of the angle."
+  (matrix-identity! dst)
+  (when (and (= (-> axis x) 0.0) (= (-> axis y) 0.0) (= (-> axis z) 0.0))
+    (return dst))
+  ;; Rodrigues' rotation formula
+  (let ((k (- 1.0 c)))
+    (set! (-> dst vector 0 x) (+ (* k (-> axis x) (-> axis x)) c))
+    (set! (-> dst vector 1 x) (+ (* k (-> axis x) (-> axis y)) (* s (-> axis z))))
+    (set! (-> dst vector 2 x) (- (* k (-> axis x) (-> axis z)) (* s (-> axis y))))
+    (set! (-> dst vector 0 y) (- (* k (-> axis y) (-> axis x)) (* s (-> axis z))))
+    (set! (-> dst vector 1 y) (+ (* k (-> axis y) (-> axis y)) c))
+    (set! (-> dst vector 2 y) (+ (* k (-> axis y) (-> axis z)) (* s (-> axis x))))
+    (set! (-> dst vector 0 z) (+ (* k (-> axis z) (-> axis x)) (* s (-> axis y))))
+    (set! (-> dst vector 1 z) (- (* k (-> axis z) (-> axis y)) (* s (-> axis x))))
+    (set! (-> dst vector 2 z) (+ (* k (-> axis z) (-> axis z)) c)))
+  dst)
+
+(defun matrix-axis-angle! ((dst matrix) (axis vector) (angle float))
+  "Build a rotation about a unit axis."
+  (matrix-axis-sin-cos! dst axis (sin angle) (cos angle)))
+
+(defun matrix-lerp! ((dst matrix) (a matrix) (b matrix) (alpha float))
+  "Interpolate each entry from a to b. Likely not what you want to interpolate transforms properly."
+  (rlet ((ax :reg vf1)
+         (ay :reg vf2)
+         (az :reg vf3)
+         (aw :reg vf4)
+         (dx :reg vf5)
+         (dy :reg vf6)
+         (dz :reg vf7)
+         (dw :reg vf8)
+         (weight :reg vf9))
+    (m weight alpha)
+    (l.q ax (-> a vector 0))
+    (l.q ay (-> a vector 1))
+    (l.q az (-> a vector 2))
+    (l.q aw (-> a vector 3))
+    (l.q dx (-> b vector 0))
+    (l.q dy (-> b vector 1))
+    (l.q dz (-> b vector 2))
+    (l.q dw (-> b vector 3))
+
+    (sub dx dx ax)
+    (sub dy dy ay)
+    (sub dz dz az)
+    (sub dw dw aw)
+    (mul dx dx weight :x)
+    (mul dy dy weight :x)
+    (mul dz dz weight :x)
+    (mul dw dw weight :x)
+    (add ax ax dx)
+    (add ay ay dy)
+    (add az az dz)
+    (add aw aw dw)
+
+    (s.q ax (-> dst vector 0))
+    (s.q ay (-> dst vector 1))
+    (s.q az (-> dst vector 2))
+    (s.q aw (-> dst vector 3)))
+  dst)
+
+(defmacro minor-3x3 (mat r0 r1 r2 c0 c1 c2)
+  `(let ((xx (-> ,mat vector ,r0 ,c0))
+         (xy (-> ,mat vector ,r0 ,c1))
+         (xz (-> ,mat vector ,r0 ,c2))
+         (yx (-> ,mat vector ,r1 ,c0))
+         (yy (-> ,mat vector ,r1 ,c1))
+         (yz (-> ,mat vector ,r1 ,c2))
+         (zx (-> ,mat vector ,r2 ,c0))
+         (zy (-> ,mat vector ,r2 ,c1))
+         (zz (-> ,mat vector ,r2 ,c2)))
+     (- (+ (* xx yy zz) (* xy yz zx) (* xz yx zy))
+        (+ (* xx yz zy) (* xz yy zx) (* xy yx zz)))))
+
+(defun matrix-3x3-determinant ((mat matrix))
+  "Return the determinant of the upper-left 3x3 block."
+  (minor-3x3 mat 0 1 2 x y z))
+
+(defun matrix3-determinant ((mat matrix3))
+  "Compute the determinant."
+  (rlet ((x :reg vf10)
+         (y :reg vf11)
+         (z :reg vf12)
+         (product :reg vf13))
+    (l.q y (-> mat vector 1))
+    (l.q z (-> mat vector 2))
+    (l.q x (-> mat vector 0))
+
+    ;; (y cross z) dot x
+    (opmul acc y z)
+    (opmsub product acc z y)
+    (mul product :xyz product x)
+    (add product :x product product :y)
+    (add product :x product product :z)
+    (the-as float product)))
+
+(defmacro minor-2x2 (mat r0 r1 c0 c1)
+  `(- (* (-> ,mat vector ,r0 ,c0) (-> ,mat vector ,r1 ,c1))
+      (* (-> ,mat vector ,r0 ,c1) (-> ,mat vector ,r1 ,c0))))
+
+(defun matrix-3x3-inverse! ((dst matrix) (src matrix))
+  "Invert the upper-left 3x3 block. dst and src should be different."
+  (let ((det (matrix-3x3-determinant src)))
+    (set! (-> dst vector 0 x) (/ (minor-2x2 src 1 2 y z) det))
+    (set! (-> dst vector 1 x) (/ (minor-2x2 src 1 2 z x) det))
+    (set! (-> dst vector 2 x) (/ (minor-2x2 src 1 2 x y) det))
+    (set! (-> dst vector 0 y) (/ (minor-2x2 src 2 0 y z) det))
+    (set! (-> dst vector 1 y) (/ (minor-2x2 src 2 0 z x) det))
+    (set! (-> dst vector 2 y) (/ (minor-2x2 src 2 0 x y) det))
+    (set! (-> dst vector 0 z) (/ (minor-2x2 src 0 1 y z) det))
+    (set! (-> dst vector 1 z) (/ (minor-2x2 src 0 1 z x) det))
+    (set! (-> dst vector 2 z) (/ (minor-2x2 src 0 1 x y) det))
+    dst))
+
+(defun matrix-3x3-inverse-transpose! ((dst matrix) (src matrix))
+  "Get the inverse transpose of the upper 3x3."
+  (let ((det (matrix-3x3-determinant src)))
+    (set! (-> dst vector 0 x) (/ (minor-2x2 src 1 2 y z) det))
+    (set! (-> dst vector 0 y) (/ (minor-2x2 src 1 2 z x) det))
+    (set! (-> dst vector 0 z) (/ (minor-2x2 src 1 2 x y) det))
+    (set! (-> dst vector 1 x) (/ (minor-2x2 src 2 0 y z) det))
+    (set! (-> dst vector 1 y) (/ (minor-2x2 src 2 0 z x) det))
+    (set! (-> dst vector 1 z) (/ (minor-2x2 src 2 0 x y) det))
+    (set! (-> dst vector 2 x) (/ (minor-2x2 src 0 1 y z) det))
+    (set! (-> dst vector 2 y) (/ (minor-2x2 src 0 1 z x) det))
+    (set! (-> dst vector 2 z) (/ (minor-2x2 src 0 1 x y) det))
+    dst))
+
+(defun matrix3-inverse-transpose! ((dst matrix3) (src matrix3))
+  "Get the inverse transpose of a matrix3."
+  (rlet ((x :reg vf10)
+         (y :reg vf11)
+         (z :reg vf12)
+         (yz :reg vf13)
+         (zx :reg vf14)
+         (xy :reg vf15)
+         (det :reg vf1))
+    (l.q x (-> src vector 0))
+    (l.q y (-> src vector 1))
+    (l.q z (-> src vector 2))
+
+    ;; compute cross products
+    (opmul acc y z)
+    (opmsub yz acc z y)
+    (opmul acc z x)
+    (opmsub zx acc x z)
+    (mul det :xyz x yz)
+    (opmul acc x y)
+    (opmsub xy acc y x)
+    (nop.vf)
+
+    ;; and the determinant
+    (add det :x det det :y)
+    (nop.vf) (nop.vf) (nop.vf)
+    (add det :x det det :z)
+    (nop.vf) (nop.vf) (nop.vf)
+
+    ;; invert determinant
+    (div Q vf0 :w det :x)
+    (nop.vf) (nop.vf) (nop.vf)
+    (nop.vf) (nop.vf) (nop.vf)
+    ;; multiply by inverse determinant.
+    (mul yz yz Q)
+    (mul zx zx Q)
+    (mul xy xy Q)
+    (nop.vf)
+
+    (s.q yz (-> dst vector 0))
+    (s.q zx (-> dst vector 1))
+    (s.q xy (-> dst vector 2)))
+  dst)
+
+(defun matrix-4x4-determinant ((mat matrix))
+  "Compute the determinant, incorrectly."
+  (let ((xx (-> mat vector 0 x))
+        (xy (-> mat vector 0 y))
+        (xz (-> mat vector 0 z))
+        (xw (-> mat vector 0 w))
+        (yx (-> mat vector 1 x))
+        (yy (-> mat vector 1 y))
+        (yz (-> mat vector 1 z))
+        (yw (-> mat vector 1 w))
+        (zx (-> mat vector 2 x))
+        (zy (-> mat vector 2 y))
+        (zz (-> mat vector 2 z))
+        (zw (-> mat vector 2 w))
+        (wx (-> mat vector 3 x))
+        (wy (-> mat vector 3 y))
+        (wz (-> mat vector 3 z))
+        (ww (-> mat vector 3 w)))
+    ;; BUG: A ww is replaced by wz.
+    ;; All six terms containing xw also have the wrong sign.
+    (- (+ (* xx yy zz ww) (* xx yz zw wy) (* xx yw zy wz)
+          (* xy yx zw wz) (* xy yz zx wz) (* xy yw zz wx)
+          (* xz yx zy ww) (* xz yy zw wx) (* xz yw zx wy)
+          (* xw yx zy wz) (* xw yy zz wx) (* xw yz zx wy))
+       (+ (* xx yy zw wz) (* xx yz zy ww) (* xx yw zz wy)
+          (* xy yx zz ww) (* xy yz zw wx) (* xy yw zx wz)
+          (* xz yx zw wy) (* xz yy zx ww) (* xz yw zy wx)
+          (* xw yx zz wy) (* xw yy zx wz) (* xw yz zy wx)))))
+
+(defun matrix-4x4-inverse-transpose! ((dst matrix) (src matrix))
+  "Compute the inverse transpose, incorrectly."
+  (let ((det (matrix-4x4-determinant src)))
+    (set! (-> dst vector 0 x) (/ (minor-3x3 src 1 2 3 y z w) det))
+    (set! (-> dst vector 0 y) (- (/ (minor-3x3 src 1 2 3 x z w) det)))
+    (set! (-> dst vector 0 z) (/ (minor-3x3 src 1 2 3 x y w) det))
+    (set! (-> dst vector 0 w) (- (/ (minor-3x3 src 1 2 3 x y z) det)))
+
+    (set! (-> dst vector 1 x) (- (/ (minor-3x3 src 0 2 3 y z w) det)))
+    (set! (-> dst vector 1 y) (/ (minor-3x3 src 0 2 3 x z w) det))
+    (set! (-> dst vector 1 z) (- (/ (minor-3x3 src 0 2 3 x y w) det)))
+    (set! (-> dst vector 1 w) (/ (minor-3x3 src 0 2 3 x y z) det))
+
+    (set! (-> dst vector 2 x) (/ (minor-3x3 src 0 1 3 y z w) det))
+    (set! (-> dst vector 2 y) (- (/ (minor-3x3 src 0 1 3 x z w) det)))
+    (set! (-> dst vector 2 z) (/ (minor-3x3 src 0 1 3 x y w) det))
+    (set! (-> dst vector 2 w) (- (/ (minor-3x3 src 0 1 3 x y z) det)))
+
+    (set! (-> dst vector 3 x) (- (/ (minor-3x3 src 0 1 2 y z w) det)))
+    (set! (-> dst vector 3 y) (/ (minor-3x3 src 0 1 2 x z w) det))
+    (set! (-> dst vector 3 z) (- (/ (minor-3x3 src 0 1 2 x y w) det)))
+    (set! (-> dst vector 3 w) (/ (minor-3x3 src 0 1 2 x y z) det))
+    dst))
+
+(defun matrix-y-angle ((mat matrix))
+  "Get the forward direction by projecting the y axis onto the xz plane and computing its angle."
+  (let ((forward (-> mat vector 2)))
+    (atan (-> forward x) (-> forward z))))
+
+(defmethod transform-vectors! ((this matrix) (dst (inline-array vector))
+                               (src (inline-array vector)) (count int))
+  "Transform points. This is fairly efficient."
+  (rlet ((x :reg vf1)
+         (y :reg vf2)
+         (z :reg vf3)
+         (trans :reg vf4)
+         (p0 :reg vf5)
+         (p1 :reg vf6)
+         (p2 :reg vf7)
+         (p3 :reg vf8))
+    (aop-align 64)
+    ;; Load the matrix and the first two points
+    (b.le count 0 done)             (l.q x (-> this vector 0))
+    (nop)                           (l.q y (-> this vector 1))
+    (nop)                           (l.q z (-> this vector 2))
+    (nop)                           (l.q trans (-> this vector 3))
+    (nop)                           (l.q p0 (-> src 0))
+    (nop)                           (l.q p1 (-> src 1))
+
+    ;; transform 4 points per iteration, using p0/p1 loaded
+    ;; from previous iteration. reads past the end of the array, but that's ok.
+    (label next)
+    (mul acc trans vf0 :w)          (l.q p2 (-> src 2))
+    (madd acc acc x p0 :x)          (l.q p3 (-> src 3))
+    (madd acc acc y p0 :y)          (add src src 64)
+    (madd p0 :xyz acc z p0 :z)      (sub count count 1)
+
+    (mul acc trans vf0 :w)          (nop)
+    (madd acc acc x p1 :x)          (nop)
+    (madd acc acc y p1 :y)          (nop)
+    (madd p1 :xyz acc z p1 :z)      (s.q p0 (-> dst 0))
+
+    (b.z count done)                (mul acc trans vf0 :w)
+    (madd acc acc x p2 :x)          (sub count count 1)
+    (madd acc acc y p2 :y)          (l.q p0 (-> src 0))
+    (madd p2 :xyz acc z p2 :z)      (s.q p1 (-> dst 1))
+
+    (b.z count done)                (mul acc trans vf0 :w)
+    (madd acc acc x p3 :x)          (sub count count 1)
+    (madd acc acc y p3 :y)          (l.q p1 (-> src 1))
+    (madd p3 :xyz acc z p3 :z)      (s.q p2 (-> dst 2))
+
+    (b.z count done)                (add dst dst 64)
+    (sub count count 1)             (nop)
+    (b.nz count next)               (s.q p3 (-> dst -1))
+    (label done)))

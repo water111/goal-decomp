@@ -200,6 +200,8 @@
    (w    float :overlay-at (-> data 3))
    (quad uint128 :overlay-at (-> data 0)))
   (:documentation "vector of 4 floats.")
+  (:inline-new (lambda ((obj vector))
+                 (vector-zero! obj)))
   (:allow-array-access #t))
 
 (defmethod inspect ((this vector))
@@ -318,8 +320,54 @@
   (:documentation "vector of 3 floats.")
   (:allow-array-access #t))
 
+(defmacro vector-set! (dst x y z w)
+  (with-gensyms (v)
+    `(let ((,v ,dst))
+       (set! (-> ,v x) ,x)
+       (set! (-> ,v y) ,y)
+       (set! (-> ,v z) ,z)
+       (set! (-> ,v w) ,w)
+       ,v)))
+
+(defmacro vector3s-copy! (dst src)
+  `(begin
+     (set! (-> ,dst x) (-> ,src x))
+     (set! (-> ,dst y) (-> ,src y))
+     (set! (-> ,dst z) (-> ,src z))
+     ,dst))
+
+(defmacro vector-cross-macro! (dst a b)
+  `(let ((out ,dst)
+         (left ,a)
+         (right ,b))
+     (l.q vf1 left)
+     (l.q vf2 right)
+     (opmul acc vf1 vf2)
+     (opmsub vf3 acc vf2 vf1)
+     (s.q vf3 out)
+     out))
+
+(defmacro vector-float*-macro! (dst src scale)
+  `(let ((out ,dst)
+         (v ,src)
+         (factor ,scale))
+     (l.q vf1 v)
+     (m vf2 factor)
+     (add vf1 :w vf0 vf0 :x)
+     (mul vf1 :xyz vf1 vf2 :x)
+     (s.q vf1 out)
+     out))
+
+(defmacro vu-hsum! (v)
+  "Sum all four lanes into w. Clobbers acc.w."
+  `(begin
+     (add acc :w ,v ,v :z)
+     (madd acc :w acc vf0 ,v :y)
+     (madd ,v :w acc vf0 ,v :x)))
+
 (defun vector-dot ((a vector) (b vector))
   "Compute dot product of two vectors. xyz component only"
+  (declare (inline))
   (l.q vf1 a)
   (l.q vf2 b)
   (mul vf1 vf1 vf2)
@@ -344,18 +392,35 @@
   (the-as float vf1))
 
 
+(defun-extern vector+! ((dst vector) (a vector) (b vector)) vector)
+(defun-extern vector-! ((dst vector) (a vector) (b vector)) vector)
+(defun-extern vector-negate! ((dst vector) (src vector)) vector)
+(defun-extern vector+float*! ((dst vector) (a vector) (b vector) (scale float)) vector)
+(defun-extern vector-normalize! ((v vector) (length float)) vector)
+(defun-extern vector-normalize-copy! ((dst vector) (v vector) (length float)) vector)
+(defun-extern vector-normalize-ret-len! ((v vector) (length float)) float)
+(defun-extern vector-vector-distance ((a vector) (b vector)) float)
+(defun-extern vector-vector-distance-squared ((a vector) (b vector)) float)
+(defun-extern vector-identity! ((dst vector)) vector)
+(defun-extern vector-length ((v vector)) float)
+(defun-extern vector-xz-length ((v vector)) float)
+(defun-extern vector-xz-normalize! ((v vector) (length float)) vector)
+
 (defun vector-zero! ((v vector))
   "Set a vector to zero."
+  (declare (inline))
   (set! (-> v quad) 0)
   v)
 
 (defun vector-reset! ((dst vector))
   "Set a vector to 0, 0, 0, 1"
+  (declare (inline))
   (s.q vf0 dst)
   dst)
 
 (defun vector-copy! ((dst vector) (src vector))
   "Copy from src to dst."
+  (declare (inline))
   (set! (-> dst quad) (-> src quad))
   dst)
 

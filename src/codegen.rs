@@ -109,6 +109,7 @@ impl Ir {
                         src.push(b.clone());
                     }
                     BranchCondition::GtZero(test)
+                    | BranchCondition::LeZero(test)
                     | BranchCondition::GeZero(test)
                     | BranchCondition::LtZero(test) => {
                         src.push(test.clone());
@@ -805,6 +806,8 @@ impl Codegen {
                         (Ne(..) | Nonzero(_) | Truthy(_), true) => Opcode::Bnel,
                         (GtZero(_), true) => Opcode::Bgtzl,
                         (GtZero(_), false) => Opcode::Bgtz,
+                        (LeZero(_), true) => Opcode::Blezl,
+                        (LeZero(_), false) => Opcode::Blez,
                         (GeZero(_), true) => Opcode::Bgezl,
                         (GeZero(_), false) => Opcode::Bgez,
                         (LtZero(_), true) => Opcode::Bltzl,

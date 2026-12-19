@@ -151,6 +151,7 @@ pub struct StructureType {
     pub array_stride: u32,
     pub tag_offset: u8,
     pub dynamic: bool,
+    pub allow_array_access: bool,
     pub final_type: bool,
     pub fields: Vec<Field>,
     pub process_size: Option<u32>,

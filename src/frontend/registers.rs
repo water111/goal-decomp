@@ -1,5 +1,11 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) enum Access {
+    Load,
+    Store,
+}
+
 impl FileCompiler<'_> {
     pub(super) fn copy_to_gpr(
         &mut self,
@@ -186,7 +192,7 @@ impl FileCompiler<'_> {
         self.add_gpr(VReg(reg), base, form)
     }
 
-    fn scaled_index(&mut self, index: Val, scale: i32, form: Object) -> Result<VRegId, Error> {
+    pub(super) fn scaled_index(&mut self, index: Val, scale: i32, form: Object) -> Result<VRegId, Error> {
         let ty = index.ty;
 
         if scale == 1 {
@@ -213,7 +219,7 @@ impl FileCompiler<'_> {
         addr: Val,
         form: Object,
     ) -> Result<(), Error> {
-        let (base, offset) = self.memory_address(addr, form)?;
+        let (base, offset) = self.memory_address(addr, Access::Load, form)?;
         let offset = imm(Immediate::AddrOffsetI16(offset));
         self.asm(op, [dst.operand(), offset, base.operand()], form)
     }
@@ -239,31 +245,50 @@ impl FileCompiler<'_> {
         })
     }
 
+    fn index_sum(
+        &mut self,
+        indices: impl IntoIterator<Item = (Val, i32)>,
+        form: Object,
+    ) -> Result<VRegId, Error> {
+        let mut terms = indices.into_iter();
+        let (first, scale) = terms.next().unwrap();
+        let mut sum = self.scaled_index(first, scale, form)?;
+        for (index, scale) in terms {
+            let term = self.scaled_index(index, scale, form)?;
+            sum = self.add_gpr(VReg(sum), VReg(term), form)?;
+        }
+        Ok(sum)
+    }
+
     pub(super) fn memory_address(
         &mut self,
         addr: Val,
+        access: Access,
         form: Object,
     ) -> Result<(IrReg, i16), Error> {
-        if let ValKind::Offset {
-            base: Some(base),
-            index,
-            scale,
-            offset: offset @ -32768..=32767,
-        } = addr.kind
-        {
-            let pointer = self.specs.get(base.ty).base == sym!("pointer");
-            let mut reg = self.to_gpr(*base, form)?;
-            if let Some(index) = index {
-                let i = self.scaled_index(*index, scale, form)?;
-                reg = IrReg::VReg(if pointer || !(scale as u32).is_power_of_two() {
-                    self.add_gpr(reg.operand(), VReg(i), form)?
-                } else {
-                    self.add_gpr(VReg(i), reg.operand(), form)?
-                });
-            }
-            return Ok((reg, offset as i16));
-        }
-        Ok((self.to_gpr(addr, form)?, 0))
+        let (base, indices, offset) = match addr.kind {
+            ValKind::Offset { base, indices, offset }
+                if let Ok(n) = i16::try_from(offset.unwrap_or(0)) => (*base, indices, n),
+            _ => return Ok((self.to_gpr(addr, form)?, 0)),
+        };
+        let Some(&(_, scale)) = indices.last() else {
+            return Ok((self.to_gpr(base, form)?, offset));
+        };
+
+        // Loads work outwards from the element. Stores walk the destination
+        // from the base down to the element.
+        let delta = match access {
+            Access::Load => self.index_sum(indices.into_iter().rev(), form)?,
+            Access::Store => self.index_sum(indices, form)?,
+        };
+        let pointer = self.specs.get(base.ty).base == sym!("pointer");
+        let reg = self.to_gpr(base, form)?.operand();
+        let sum = if pointer || !(scale as u32).is_power_of_two() {
+            self.add_gpr(reg, VReg(delta), form)?
+        } else {
+            self.add_gpr(VReg(delta), reg, form)?
+        };
+        Ok((IrReg::VReg(sum), offset))
     }
 
     /// A new GPR holding the address of a function or static object.
@@ -317,26 +342,24 @@ impl FileCompiler<'_> {
             ValKind::Symbol(sym!("#f")) => self.gpr_copy(IrReg::Hreg(gprr(Gpr::S7)), form)?,
             ValKind::Symbol(name) => self.gpr_ir(|dst| Ir::Symbol(dst, name), form)?,
             ValKind::Global(name) => self.gpr_ir(|dst| Ir::LoadGlobal(IrReg::VReg(dst), name), form)?,
-            ValKind::Offset { base, index, scale, offset } => {
-                let base = base.map(|b| self.to_gpr(*b, form).map(IrReg::operand)).transpose()?;
-                match (base, index) {
-                    // Observed order for hardware bases and integer sums. The original rule is uncertain.
-                    (Some(base), Some(index)) if matches!(base, Ee(_)) || !self.is_address(ty)? => {
-                        let base = self.add_displacement(base, offset, form)?;
-                        let index = self.scaled_index(*index, scale, form)?;
-                        self.add_gpr(VReg(base), VReg(index), form)?
+            ValKind::Offset { base, indices, offset } => {
+                let base = self.to_gpr(*base, form)?.operand();
+                match offset {
+                    None => {
+                        let delta = self.index_sum(indices, form)?;
+                        self.add_gpr(base, VReg(delta), form)?
                     }
-                    (Some(base), Some(index)) => {
-                        let index = self.scaled_index(*index, scale, form)?;
-                        let delta = self.add_displacement(VReg(index), offset, form)?;
+                    Some(n) if indices.is_empty() => self.add_displacement(base, n, form)?,
+                    Some(n) if matches!(base, Ee(_)) || !self.is_address(ty)? => {
+                        let base = self.add_displacement(base, n, form)?;
+                        let delta = self.index_sum(indices, form)?;
+                        self.add_gpr(VReg(base), VReg(delta), form)?
+                    }
+                    Some(n) => {
+                        let delta = self.index_sum(indices, form)?;
+                        let delta = self.add_displacement(VReg(delta), n, form)?;
                         self.add_gpr(VReg(delta), base, form)?
                     }
-                    (Some(base), None) => self.add_displacement(base, offset, form)?,
-                    (None, Some(index)) => {
-                        let index = self.scaled_index(*index, scale, form)?;
-                        if offset == 0 { index } else { self.add_displacement(VReg(index), offset, form)? }
-                    }
-                    (None, None) => self.new_integer(offset.into(), form)?,
                 }
             }
             ValKind::Deref { addr, element } => {
