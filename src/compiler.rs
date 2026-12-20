@@ -115,14 +115,43 @@ impl Compiler {
         let p = self.pair(p);
         if let Value::Symbol(Symbol::Interned(sid)) = p.car.value {
             match sid {
-                // (mg things...), remembers last
-                // (mgf things...), remembers last
                 sym!("m") => self.repl_eval_m(p.cdr),
+                sym!("collect-goal-nodes") => self.repl_eval_collect_goal_nodes(p.cdr),
                 _ => Err(p.car.err("unsupported REPL input")),
             }
         } else {
             Err(p.car.err("expected symbol"))
         }
+    }
+
+    fn project_target(&mut self, target: Object) -> Result<project::NodeId, Error> {
+        match target.value {
+            Value::Symbol(Symbol::Interned(name)) => Ok(project::NodeId::Library(name)),
+            Value::String(s) => {
+                let name = self.goos.st.intern(self.goos.heap.strings.get(s));
+                Ok(project::NodeId::File(name))
+            }
+            Value::Pair(p) if self.pair(p).car.symi_e()? == sym!("quote") => {
+                let [name] = it(self.pair(p).cdr).collect_exact(&self.goos.heap)?;
+                Ok(project::NodeId::Library(name.symi_e()?))
+            }
+            _ => Err(target.err("expected a library name or filename")),
+        }
+    }
+
+    /// (collect-goal-nodes node-name) lists every file in build order, even if up to date.
+    fn repl_eval_collect_goal_nodes(&mut self, rest: Object) -> Result<String, Error> {
+        let [node] = it(rest).collect_exact(&self.goos.heap)?;
+        let target = self.project_target(node)?;
+        let order = self
+            .project
+            .get_build_order(&[target], &self.goos.st)
+            .map_err(|e| node.err(e))?;
+        let names: Vec<_> = order
+            .into_iter()
+            .map(|name| project::NodeId::File(name).name(&self.goos.st))
+            .collect();
+        Ok(format!("({})", names.join(" ")))
     }
 
     /// Evaluate the make form.
@@ -137,20 +166,9 @@ impl Compiler {
                 return Err(rest.err("No target specified. Specify a target package name."));
             }
         } else {
-            let mut targets: Vec<project::NodeId> = Vec::new();
-            while let Some(it) = p.next(&self.goos.heap) {
-                let it = it?;
-                match it.value {
-                    Value::Symbol(Symbol::Interned(sid)) => {
-                        targets.push(project::NodeId::Library(sid));
-                    }
-                    Value::String(s) => {
-                        targets.push(project::NodeId::File(
-                            self.goos.st.intern(self.goos.heap.strings.get(s).as_str()),
-                        ));
-                    }
-                    _ => return Err(it.err("expected symbol or string")),
-                }
+            let mut targets = Vec::new();
+            while let Some(target) = p.next(&self.goos.heap) {
+                targets.push(self.project_target(target?)?);
             }
             self.last_targets = Some(targets.clone());
             targets

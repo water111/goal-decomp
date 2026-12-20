@@ -19,7 +19,7 @@
 (deftype time-frame (int64)
   ()
   (:documentation
-   "64-bit time counter."))
+   "Game time in 60ths of a second."))
 
 (deftype part-id (uint32)
   ()

@@ -43,13 +43,9 @@ impl FileCompiler<'_> {
         self.to_reg_of(value, RegKind::Gpr, form)
     }
 
-    pub(super) fn is_quadword(&mut self, ty: TypeSpecId) -> Result<bool, Error> {
-        Ok(self.value_type(ty)?.is_some_and(|v| v.size == 16))
-    }
-
     pub(super) fn new_gpr_for_type(&mut self, ty: TypeSpecId) -> Result<VRegId, Error> {
         let mut def = VRegDef::new(RegKind::Gpr);
-        def.wide = self.is_quadword(ty)?;
+        def.layout = self.memory_layout(ty)?;
         Ok(self.current.function.new_reg(def))
     }
 
@@ -88,20 +84,29 @@ impl FileCompiler<'_> {
     ) -> Result<(), Error> {
         let ty = value.ty;
         let src = match (&dst, value.kind) {
+            (_, ValKind::Stack { slot, .. })
+                if let Some(load) = slot.load_into(&dst, &self.current.function) =>
+            {
+                return self.emit(load, form);
+            }
             (IrReg::Hreg(Register::Gpr(_)), ValKind::Global(name)) => {
                 return self.emit(Ir::LoadGlobal(dst, name), form);
             }
             (IrReg::Hreg(reg), ValKind::Deref { addr, element })
-                if let (op, kind) = self.load_op(element, form)?
-                    && kind.matches(reg) =>
+                if let layout = self.memory_layout(element)?
+                    && layout.reg_kind().matches(reg) =>
             {
-                return self.load_memory(dst, op, *addr, form);
+                return self.load_memory(dst, layout, *addr, form);
             }
-            (IrReg::VReg(reg), ValKind::Constant(c))
-                if self.current.function.regs[reg.index()].kind == RegKind::Gpr
-                    || matches!(c, Constant::Float(_)) =>
+            (IrReg::VReg(reg), ValKind::Constant(Constant::Int(n)))
+                if self.current.function.regs[reg.index()].kind == RegKind::Gpr =>
             {
-                return self.load_constant(*reg, &c, form);
+                return self.load_integer(*reg, n, form);
+            }
+            (_, ValKind::Constant(Constant::Float(n)))
+                if dst == IrReg::None || self.current.function.reg_kind(&dst).is_some() =>
+            {
+                return self.load_float(dst, n, form);
             }
             (_, ValKind::None) => IrReg::Hreg(gprr(Gpr::R0)),
             (_, ValKind::Symbol(sym!("#f"))) => IrReg::Hreg(gprr(Gpr::S7)),
@@ -114,12 +119,18 @@ impl FileCompiler<'_> {
 
     /// Materialize `val` in a virtual register of the given kind.
     pub(super) fn to_vreg(&mut self, val: Val, kind: RegKind, form: Object) -> Result<VRegId, Error> {
+        let ty = val.ty;
         let src = self.to_reg(val, form)?;
         if self.current.function.regs[src.index()].kind == kind {
             return Ok(src);
         }
-        let dst = self.new_reg(kind);
-        self.emit(Ir::copy(IrReg::VReg(dst), IrReg::VReg(src)), form)?;
+        // This transfer prepares an operand. Only a move to a destination
+        // can be replaced by a direct load when its source spills.
+        let (dst, op) = match kind {
+            RegKind::Gpr => (self.new_gpr_for_type(ty)?, Opcode::Mfc1),
+            RegKind::Fpr => (self.new_reg(kind), Opcode::Mtc1),
+        };
+        self.asm(op, [VReg(dst), VReg(src)], form)?;
         Ok(dst)
     }
 
@@ -130,15 +141,11 @@ impl FileCompiler<'_> {
         Ok(dst)
     }
 
-    fn load_constant(&mut self, dst: VRegId, c: &Constant, form: Object) -> Result<(), Error> {
-        match *c {
-            Constant::Int(n) => self.load_integer(dst, n, form),
-            Constant::Float(n)
-                if n.to_bits() == 0 && self.current.function.regs[dst.index()].kind == RegKind::Fpr =>
-            {
-                self.emit(Ir::copy(IrReg::VReg(dst), IrReg::Hreg(gprr(Gpr::R0))), form)
-            }
-            Constant::Float(n) => self.emit(Ir::Float(dst, n), form),
+    fn load_float(&mut self, dst: IrReg, n: f32, form: Object) -> Result<(), Error> {
+        if n.to_bits() == 0 && self.current.function.reg_kind(&dst) == Some(RegKind::Fpr) {
+            self.emit(Ir::copy(dst, IrReg::Hreg(gprr(Gpr::R0))), form)
+        } else {
+            self.emit(Ir::Float(dst, n), form)
         }
     }
 
@@ -215,46 +222,26 @@ impl FileCompiler<'_> {
     fn load_memory(
         &mut self,
         dst: IrReg,
-        op: Opcode,
+        layout: MemoryLayout,
         addr: Val,
         form: Object,
     ) -> Result<(), Error> {
+        let op = layout.load_op(layout.reg_kind()).map_err(|e| form.err(e))?;
         let (base, offset) = self.memory_address(addr, Access::Load, form)?;
         let offset = imm(Immediate::AddrOffsetI16(offset));
         self.asm(op, [dst.operand(), offset, base.operand()], form)
     }
 
-    fn load_op(&mut self, ty: TypeSpecId, form: Object) -> Result<(Opcode, RegKind), Error> {
-        Ok(match self.value_type(ty)? {
-            None => (Opcode::Lwu, RegKind::Gpr),
-            Some(v) if v.fpr => (Opcode::Lwc1, RegKind::Fpr),
-            Some(v) => {
-                let op = match (v.size, v.sign_extend) {
-                    (1, true) => Opcode::Lb,
-                    (1, false) => Opcode::Lbu,
-                    (2, true) => Opcode::Lh,
-                    (2, false) => Opcode::Lhu,
-                    (4, true) => Opcode::Lw,
-                    (4, false) => Opcode::Lwu,
-                    (8, _) => Opcode::Ld,
-                    (16, _) => Opcode::Lq,
-                    _ => return Err(form.err("unsupported load size")),
-                };
-                (op, RegKind::Gpr)
-            }
-        })
-    }
-
     fn index_sum(
         &mut self,
-        indices: impl IntoIterator<Item = (Val, i32)>,
+        indices: impl IntoIterator<Item = Index>,
         form: Object,
     ) -> Result<VRegId, Error> {
         let mut terms = indices.into_iter();
-        let (first, scale) = terms.next().unwrap();
-        let mut sum = self.scaled_index(first, scale, form)?;
-        for (index, scale) in terms {
-            let term = self.scaled_index(index, scale, form)?;
+        let first = terms.next().unwrap();
+        let mut sum = self.scaled_index(first.value, first.stride, form)?;
+        for index in terms {
+            let term = self.scaled_index(index.value, index.stride, form)?;
             sum = self.add_gpr(VReg(sum), VReg(term), form)?;
         }
         Ok(sum)
@@ -271,9 +258,12 @@ impl FileCompiler<'_> {
                 if let Ok(n) = i16::try_from(offset.unwrap_or(0)) => (*base, indices, n),
             _ => return Ok((self.to_gpr(addr, form)?, 0)),
         };
-        let Some(&(_, scale)) = indices.last() else {
+        let Some(index) = indices.last() else {
             return Ok((self.to_gpr(base, form)?, offset));
         };
+
+        // Pointer arithmetic and inline elements form an address (base + index).
+        let address = index.inline || self.specs.get(base.ty).base == sym!("pointer");
 
         // Loads work outwards from the element. Stores walk the destination
         // from the base down to the element.
@@ -281,9 +271,8 @@ impl FileCompiler<'_> {
             Access::Load => self.index_sum(indices.into_iter().rev(), form)?,
             Access::Store => self.index_sum(indices, form)?,
         };
-        let pointer = self.specs.get(base.ty).base == sym!("pointer");
         let reg = self.to_gpr(base, form)?.operand();
-        let sum = if pointer || !(scale as u32).is_power_of_two() {
+        let sum = if address {
             self.add_gpr(reg, VReg(delta), form)?
         } else {
             self.add_gpr(VReg(delta), reg, form)?
@@ -318,6 +307,12 @@ impl FileCompiler<'_> {
         let ty = val.ty;
         Ok(match val.kind {
             ValKind::Local(reg) | ValKind::Reg(reg) => reg,
+            ValKind::Stack { slot, .. } => {
+                let dst = self.new_gpr_for_type(ty)?;
+                let op = slot.layout.load_op(RegKind::Gpr).map_err(|e| form.err(e))?;
+                self.emit(slot.access(op, IrReg::VReg(dst)), form)?;
+                dst
+            }
             ValKind::None => return Err(form.err("expected a value")),
             ValKind::Hreg(reg) => {
                 let dst = match reg {
@@ -327,9 +322,10 @@ impl FileCompiler<'_> {
                 self.emit(Ir::copy(IrReg::VReg(dst), IrReg::Hreg(reg)), form)?;
                 dst
             }
-            ValKind::Constant(c) => {
-                let dst = self.new_reg(if matches!(c, Constant::Float(_)) { RegKind::Fpr } else { RegKind::Gpr });
-                self.load_constant(dst, &c, form)?;
+            ValKind::Constant(Constant::Int(n)) => self.new_integer(n, form)?,
+            ValKind::Constant(Constant::Float(n)) => {
+                let dst = self.new_reg(RegKind::Fpr);
+                self.load_float(IrReg::VReg(dst), n, form)?;
                 dst
             }
             ValKind::String(_) | ValKind::Static(_) => {
@@ -363,10 +359,12 @@ impl FileCompiler<'_> {
                 }
             }
             ValKind::Deref { addr, element } => {
-                let (op, kind) = self.load_op(element, form)?;
-                let wide = matches!(op, Opcode::Lq);
-                let dst = self.current.function.new_reg(VRegDef { wide, ..VRegDef::new(kind) });
-                self.load_memory(IrReg::VReg(dst), op, *addr, form)?;
+                let layout = self.memory_layout(element)?;
+                let dst = self.current.function.new_reg(VRegDef {
+                    layout,
+                    ..VRegDef::new(layout.reg_kind())
+                });
+                self.load_memory(IrReg::VReg(dst), layout, *addr, form)?;
                 dst
             }
             ValKind::Method(value, _) => self.to_reg(*value, form)?,

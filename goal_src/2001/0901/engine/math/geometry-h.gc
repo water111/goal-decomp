@@ -2,6 +2,8 @@
     ((dst quaternion) (from vector) (to vector) (max-angle float))
   quaternion)
 
+(defconstant MAX-CURVE-CONTROL-POINTS 256)
+
 (deftype curve (structure)
   ((cverts     (inline-array vector))
    (num-cverts int32)

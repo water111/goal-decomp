@@ -158,14 +158,16 @@ impl FileCompiler<'_> {
         self.goos.current_method = previous;
         std::mem::swap(&mut caller.function, &mut self.current.function);
         self.current = caller;
-        let mut value = result?;
-        if self.specs.get(ret).base == sym!("none") {
-            return Ok(self.none());
-        }
+        let value = result?;
         if name == sym!(":inline-new") && !self.typespec_matches(ret, value.ty)? {
             return Err(form.err("inline constructor must return the initialized object"));
         }
-        value.ty = ret;
-        Ok(value)
+        // The inline return register takes the place of v0, even for (none).
+        let reg = self.new_gpr_for_type(ret)?;
+        self.move_to(IrReg::VReg(reg), value, MovePolicy::Coalesce, form)?;
+        if self.specs.get(ret).base == sym!("none") {
+            return Ok(self.none());
+        }
+        Ok(Val::reg(ret, reg))
     }
 }

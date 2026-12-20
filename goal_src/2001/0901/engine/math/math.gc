@@ -29,7 +29,7 @@
 
 (defmacro static-rgba (r g b a)
   "helper to make a new rgba constant."
-  `(new static 'rgba :r ,r :g ,g :b ,b :a ,a))
+  `(new 'static 'rgba :r ,r :g ,g :b ,b :a ,a))
 
 (deftype xyzw (uint128)
   ((x int32)

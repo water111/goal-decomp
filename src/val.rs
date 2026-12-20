@@ -1,7 +1,7 @@
 //! Values produced by the GOAL frontend.
 use crate::ee::Register;
 use crate::intern::SymId;
-use crate::ir::{IrReg, StaticData, VRegId};
+use crate::ir::{IrReg, StackSlot, StaticData, VRegId};
 use crate::scheme_object::{KeywordParam, Object, StringId, Symbol};
 use crate::type_system::TypeSpecId;
 
@@ -10,11 +10,18 @@ pub struct Val {
     pub kind: ValKind,
 }
 
+pub struct Index {
+    pub value: Val,
+    pub stride: i32,
+    pub inline: bool,
+}
+
 pub enum ValKind {
     None,
     Constant(Constant),
     /// A lexical place, assignable with set!. A temporary is just a value.
     Local(VRegId),
+    Stack { slot: StackSlot, element: TypeSpecId },
     Reg(VRegId),
     Hreg(Register),
     EmptyList,
@@ -33,7 +40,7 @@ pub enum ValKind {
     // base + sum(index * stride) + offset, in source order.
     Offset {
         base: Box<Val>,
-        indices: Vec<(Val, i32)>,
+        indices: Vec<Index>,
         // A field at offset zero still has a displacement. A bare index has none.
         offset: Option<i32>,
     },
@@ -102,7 +109,11 @@ impl Val {
     pub fn is_settable(&self) -> bool {
         matches!(
             self.kind,
-            ValKind::Local(_) | ValKind::Hreg(_) | ValKind::Global(_) | ValKind::Deref { .. }
+            ValKind::Local(_)
+                | ValKind::Stack { .. }
+                | ValKind::Hreg(_)
+                | ValKind::Global(_)
+                | ValKind::Deref { .. }
         )
     }
 
@@ -114,14 +125,14 @@ impl Val {
         }
     }
 
-    pub fn indexed(mut self, index: Val, scale: i32) -> ValKind {
+    pub fn indexed(mut self, index: Index) -> ValKind {
         if let ValKind::Offset { indices, .. } = &mut self.kind {
-            indices.push((index, scale));
+            indices.push(index);
             return self.kind;
         }
         ValKind::Offset {
             base: Box::new(self),
-            indices: vec![(index, scale)],
+            indices: vec![index],
             offset: None,
         }
     }

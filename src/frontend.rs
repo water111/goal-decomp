@@ -14,8 +14,8 @@ use crate::goos::Goos;
 use crate::intern::{SymId, sym};
 use crate::ir::AsmOperand::{self, Ee, VReg};
 use crate::ir::{
-    Address, BranchCondition, Function, Ir, IrReg, LabelId, MovePolicy, MoveWidth, RegKind,
-    STACK_HEADER_SIZE, StaticData, VRegDef, VRegId, gpr, imm,
+    Address, BranchCondition, Function, Ir, IrReg, LabelId, MemoryLayout, MovePolicy, MoveWidth, RegKind,
+    StackSlot, StaticData, VRegDef, VRegId, gpr, imm,
 };
 use crate::objectfile::{MAIN_SEGMENT, TOP_LEVEL_SEGMENT, segment_idx_from_nickname};
 use crate::read::SpanRef;
@@ -25,7 +25,9 @@ use crate::scheme_object::{
 use crate::type_system::{
     Array, BitField, POINTER_SIZE, STRUCTURE_ALIGNMENT, Type, TypeKind, TypeSpecId, TypeSpecTable, ValueType,
 };
-use crate::val::{Constant, InlineFunction, InlineMode, Lambda, LambdaDeclarations, LambdaParameters, Val, ValKind};
+use crate::val::{
+    Constant, Index, InlineFunction, InlineMode, Lambda, LambdaDeclarations, LambdaParameters, Val, ValKind,
+};
 use constant::Arithmetic;
 use registers::Access;
 use std::collections::BTreeMap;
@@ -77,18 +79,6 @@ enum Test {
     Value(Val),
     Predicate(BranchCondition),
     Comparison(BranchCondition),
-}
-
-struct StackSlot {
-    offset: i32,
-    pointer: TypeSpecId,
-}
-
-impl StackSlot {
-    fn address(&self) -> Val {
-        let sp = Val::new(self.pointer, ValKind::Hreg(gprr(Gpr::SP)));
-        Val::new(self.pointer, sp.displaced(self.offset))
-    }
 }
 
 enum Binding {
@@ -342,7 +332,10 @@ impl<'a> FileCompiler<'a> {
             .rev()
             .find_map(|scope| scope.get(&name))?;
         Some(match reg {
-            Binding::Stack(slot) => self.dereference(slot.address()),
+            Binding::Stack(slot) => {
+                let kind = ValKind::Stack { slot: *slot, element: *ty };
+                Val::new(self.register_type(*ty), kind)
+            }
             Binding::Register(IrReg::VReg(reg)) => Val::new(*ty, ValKind::Local(*reg)),
             Binding::Register(IrReg::Hreg(reg)) => Val::new(*ty, ValKind::Hreg(reg.clone())),
             _ => unreachable!(),
@@ -991,7 +984,7 @@ impl<'a> FileCompiler<'a> {
             let ty = self.common_type(ty, value.ty)?;
             self.move_to(IrReg::VReg(reg), value, MovePolicy::Coalesce, form)?;
             let ty = self.register_type(ty);
-            self.current.function.regs[reg.index()].wide = self.is_quadword(ty)?;
+            self.current.function.regs[reg.index()].layout = self.memory_layout(ty)?;
             Val::reg(ty, reg)
         } else if matches!(value.kind, ValKind::None) || self.current.function.asm {
             value
@@ -1167,12 +1160,21 @@ impl<'a> FileCompiler<'a> {
         test: BranchCondition,
         form: Object,
     ) -> Result<Val, Error> {
-        let (reg, op) = match test {
-            BranchCondition::Zero(reg) => (reg, Opcode::Movn),
-            BranchCondition::Nonzero(reg) => (reg, Opcode::Movz),
+        match test {
+            BranchCondition::Zero(reg) => {
+                self.asm(Opcode::Movn, [VReg(dst), gpr(Gpr::S7), reg.operand()], form)?;
+            }
+            BranchCondition::Nonzero(reg) => {
+                self.asm(Opcode::Movz, [VReg(dst), gpr(Gpr::S7), reg.operand()], form)?;
+            }
+            BranchCondition::Cop1(_) => {
+                let end = self.current.function.new_label();
+                self.branch(test, end, None, form)?;
+                self.emit(Self::load_false(dst), form)?;
+                self.current.function.bind_label(end);
+            }
             _ => unreachable!(),
-        };
-        self.asm(op, [VReg(dst), gpr(Gpr::S7), reg.operand()], form)?;
+        }
         Ok(Val::reg(self.specs.simple(sym!("symbol")), dst))
     }
 
@@ -1398,7 +1400,7 @@ impl<'a> FileCompiler<'a> {
         }
         for i in moves {
             match &mut self.current.function.code[i] {
-                Ir::Move { dst: target, .. } => *target = IrReg::VReg(dst),
+                Ir::Move { dst: target, .. } | Ir::Float(target, _) => *target = IrReg::VReg(dst),
                 _ => unreachable!(),
             }
         }
@@ -1437,6 +1439,10 @@ impl<'a> FileCompiler<'a> {
                 result.ty = dest.ty;
                 Ok(result)
             }
+            ValKind::Stack { slot, element } => {
+                let addr = self.slot_address(slot, element);
+                self.store_memory(addr, element, value, form)
+            }
             ValKind::Deref { addr, element } => self.store_memory(*addr, element, value, form),
             _ => unreachable!(),
         }
@@ -1456,21 +1462,12 @@ impl<'a> FileCompiler<'a> {
         value: Val,
         form: Object,
     ) -> Result<Val, Error> {
-        let layout = self.value_type(ty)?;
-        let size = layout.map_or(POINTER_SIZE, |v| v.size);
-        let (op, src) = if layout.is_some_and(|v| v.fpr) {
-            (Opcode::Swc1, self.to_reg_of(value, RegKind::Fpr, form)?)
-        } else if size == 16 {
+        let layout = self.memory_layout(ty)?;
+        let (op, src) = if layout.size() == 16 {
             self.quad_store_source(value, form)?
         } else {
-            let op = match size {
-                1 => Opcode::Sb,
-                2 => Opcode::Sh,
-                4 => Opcode::Sw,
-                8 => Opcode::Sd,
-                _ => return Err(form.err("unsupported store size")),
-            };
-            (op, self.to_gpr(value, form)?)
+            let op = layout.store_op().map_err(|e| form.err(e))?;
+            (op, self.to_reg_of(value, layout.reg_kind(), form)?)
         };
         let (base, offset) = self.memory_address(addr, Access::Store, form)?;
         let offset = imm(Immediate::AddrOffsetI16(offset));
@@ -1485,6 +1482,14 @@ impl<'a> FileCompiler<'a> {
         Ok(Val::in_reg(ty, src))
     }
 
+    fn memory_layout(&mut self, ty: TypeSpecId) -> Result<MemoryLayout, Error> {
+        Ok(match self.value_type(ty)? {
+            Some(v) if v.fpr => MemoryLayout::Float,
+            Some(v) => MemoryLayout::Integer { size: v.size, sign_extend: v.sign_extend },
+            None => MemoryLayout::Integer { size: POINTER_SIZE, sign_extend: false },
+        })
+    }
+
     fn value_type(&mut self, ty: TypeSpecId) -> Result<Option<ValueType>, Error> {
         let base = self.specs.get(ty).base;
         Ok(self.defs.try_lookup_type_or_parent(base, None)?.and_then(|t| t.kind.value_type()))
@@ -1493,6 +1498,7 @@ impl<'a> FileCompiler<'a> {
     fn address_of(&mut self, place: Object) -> Result<Val, Error> {
         let value = self.compile_form(place, false)?;
         match value.kind {
+            ValKind::Stack { slot, element } => Ok(self.slot_address(slot, element)),
             ValKind::Deref { addr, .. } => Ok(*addr),
             ValKind::Offset { .. }
                 if matches!(self.specs.get(value.ty).base, sym!("pointer") | sym!("inline-array")) =>
@@ -1604,7 +1610,8 @@ impl<'a> FileCompiler<'a> {
             let scale = i32::try_from(stride).map_err(|_| arg.err("array stride out of range"))?;
             // Indexing an inline-array gives the element address directly.
             // Array fields and memory operands also have a byte displacement.
-            let addr = Val::new(slot.ty, base.indexed(index, scale));
+            let index = Index { value: index, stride: scale, inline: slot.inline };
+            let addr = Val::new(slot.ty, base.indexed(index));
             if slot.inline && slot.array.is_none() {
                 return Ok(addr);
             }
@@ -1704,7 +1711,11 @@ impl<'a> FileCompiler<'a> {
         }
         // A float field sign-extends, as LW would load it.
         let signed = self.value_type(field.ty)?.is_some_and(|v| v.sign_extend || v.fpr);
-        let reg = if signed && offset == 0 && field.size == 32 {
+        // A word shift discards the upper half for fields ending at bit 31.
+        let reg = if offset + field.size == 32 && offset != 0 {
+            let op = if signed { Opcode::Sra } else { Opcode::Srl };
+            self.shift_gpr(src, op, offset as u8, form)?
+        } else if signed && offset == 0 && field.size == 32 {
             self.gpr_op(Opcode::Sllv, [VReg(src), gpr(Gpr::R0)], form)?
         } else {
             let left = 64 - field.size - offset;
@@ -2362,24 +2373,23 @@ impl<'a> FileCompiler<'a> {
     }
 
     fn reserve_stack(&mut self, bytes: u32, align: u32, form: Object) -> Result<i32, Error> {
-        if self.current.function.asm {
-            return Err(form.err("asm-func manages its own stack frame"));
-        }
-        let used = &mut self.current.function.local_bytes;
-        let start = used.next_multiple_of(align);
-        *used = start
-            .checked_add(bytes)
-            .filter(|&n| n <= i16::MAX as u32 - STACK_HEADER_SIZE)
-            .ok_or_else(|| form.err("stack frame too large"))?;
-        Ok((STACK_HEADER_SIZE + start) as i32)
+        self.current.function.reserve_stack(bytes, align).map(i32::from).map_err(|e| form.err(e))
+    }
+
+    fn slot_address(&mut self, slot: StackSlot, element: TypeSpecId) -> Val {
+        let pointer = self.specs.intern(sym!("pointer"), &[element], None);
+        let sp = Val::new(pointer, ValKind::Hreg(gprr(Gpr::SP)));
+        Val::new(pointer, sp.displaced(slot.offset.into()))
     }
 
     fn bind_stack(&mut self, ty: TypeSpecId, value: Val, form: Object) -> Result<Binding, Error> {
-        let layout = self.field_layout(ty, false, form)?;
-        let offset = self.reserve_stack(layout.size, layout.align.into(), form)?;
-        let pointer = self.specs.intern(sym!("pointer"), &[ty], None);
-        let slot = StackSlot { offset, pointer };
-        self.store_memory(slot.address(), ty, value, form)?;
+        if self.specs.get(ty).base == sym!("none") {
+            return Err(form.err("none cannot be stored on the stack"));
+        }
+        let layout = self.memory_layout(ty)?;
+        let slot = self.current.function.stack_slot(layout).map_err(|e| form.err(e))?;
+        let addr = self.slot_address(slot, ty);
+        self.store_memory(addr, ty, value, form)?;
         Ok(Binding::Stack(slot))
     }
 

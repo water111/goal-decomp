@@ -74,7 +74,7 @@ pub fn dump(input: &RegisterAllocationInput, result: &Allocation) -> String {
                 }
                 Allocation::Spill(spills, renamed) => {
                     let op = &renamed[i];
-                    let spill = &spills[i];
+                    let spill = &spills.accesses[i];
                     write!(out, " {}", operands(op.dst.as_ref().map(reg), op.src.iter().map(reg)))
                         .unwrap();
                     for (v, slot) in &spill.loads {

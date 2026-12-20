@@ -1,5 +1,5 @@
 //! GOAL Internal Representation.
-use crate::ee::{self, Gpr};
+use crate::ee::{self, Gpr, Opcode};
 use crate::intern::SymId;
 
 #[rustfmt::skip]
@@ -33,11 +33,67 @@ impl RegKind {
     }
 }
 
+/// How a value is stored in memory, independent of its current register.
+#[derive(Clone, Copy, PartialEq)]
+pub enum MemoryLayout {
+    Integer { size: u8, sign_extend: bool },
+    Float,
+}
+
+impl MemoryLayout {
+    pub const QUADWORD: Self = Self::Integer { size: 16, sign_extend: false };
+
+    pub fn size(self) -> u8 {
+        match self {
+            Self::Integer { size, .. } => size,
+            Self::Float => 4,
+        }
+    }
+
+    pub fn reg_kind(self) -> RegKind {
+        match self {
+            Self::Integer { .. } => RegKind::Gpr,
+            Self::Float => RegKind::Fpr,
+        }
+    }
+
+    pub fn load_op(self, dst: RegKind) -> Result<Opcode, &'static str> {
+        let signed = match self {
+            Self::Integer { sign_extend, .. } => sign_extend,
+            Self::Float => true, // LW sign-extends a float loaded into a GPR.
+        };
+        Ok(match (dst, self.size(), signed) {
+            (RegKind::Fpr, 4, _) => Opcode::Lwc1,
+            (RegKind::Gpr, 1, true) => Opcode::Lb,
+            (RegKind::Gpr, 1, false) => Opcode::Lbu,
+            (RegKind::Gpr, 2, true) => Opcode::Lh,
+            (RegKind::Gpr, 2, false) => Opcode::Lhu,
+            (RegKind::Gpr, 4, true) => Opcode::Lw,
+            (RegKind::Gpr, 4, false) => Opcode::Lwu,
+            (RegKind::Gpr, 8, _) => Opcode::Ld,
+            (RegKind::Gpr, 16, _) => Opcode::Lq,
+            _ => return Err("unsupported load size for register"),
+        })
+    }
+
+    pub fn store_op(self) -> Result<Opcode, &'static str> {
+        Ok(match self {
+            Self::Float => Opcode::Swc1,
+            Self::Integer { size: 1, .. } => Opcode::Sb,
+            Self::Integer { size: 2, .. } => Opcode::Sh,
+            Self::Integer { size: 4, .. } => Opcode::Sw,
+            Self::Integer { size: 8, .. } => Opcode::Sd,
+            Self::Integer { size: 16, .. } => Opcode::Sq,
+            _ => return Err("unsupported store size for register"),
+        })
+    }
+}
+
 /// Definition of a virtual register.
 #[derive(Clone, Copy)]
 pub struct VRegDef {
     pub kind: RegKind,
-    pub wide: bool,
+    pub layout: MemoryLayout,
     /// by default, the allocator may assign different
     /// registers to the same vreg, but the user can
     /// disable this feature if desired.
@@ -48,7 +104,10 @@ impl VRegDef {
     pub fn new(kind: RegKind) -> Self {
         Self {
             kind,
-            wide: false,
+            layout: match kind {
+                RegKind::Gpr => MemoryLayout::Integer { size: 8, sign_extend: true },
+                RegKind::Fpr => MemoryLayout::Float,
+            },
             single_web: false,
         }
     }
@@ -105,6 +164,24 @@ impl BranchCondition {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct StackSlot {
+    pub offset: i16,
+    pub layout: MemoryLayout,
+}
+
+impl StackSlot {
+    pub fn access(self, op: Opcode, reg: IrReg) -> Ir {
+        let offset = imm(ee::Immediate::AddrOffsetI16(self.offset));
+        Ir::Asm(op, [reg.operand(), offset, gpr(Gpr::SP)].into())
+    }
+
+    pub fn load_into(self, dst: &IrReg, function: &Function) -> Option<Ir> {
+        let kind = function.reg_kind(dst)?;
+        Some(self.access(self.layout.load_op(kind).ok()?, dst.clone()))
+    }
+}
+
 /// Space for ra and gp below the function's stack locals.
 pub const STACK_HEADER_SIZE: u32 = 16;
 pub const STACK_ALIGNMENT: u32 = 16;
@@ -122,10 +199,38 @@ pub struct Function {
 }
 
 impl Function {
+    pub fn reg_kind(&self, reg: &IrReg) -> Option<RegKind> {
+        match reg {
+            IrReg::VReg(id) => Some(self.regs[id.index()].kind),
+            IrReg::Hreg(ee::Register::Gpr(_)) => Some(RegKind::Gpr),
+            IrReg::Hreg(ee::Register::Fpr(_)) => Some(RegKind::Fpr),
+            _ => None,
+        }
+    }
+
     pub fn new_reg(&mut self, def: VRegDef) -> VRegId {
         let id = VRegId(self.regs.len() as u32);
         self.regs.push(def);
         id
+    }
+
+    /// Reserve a stack local or spill and return its byte offset from sp.
+    pub fn reserve_stack(&mut self, bytes: u32, align: u32) -> Result<i16, &'static str> {
+        if self.asm {
+            return Err("asm-func manages its own stack frame");
+        }
+        let start = self.local_bytes.next_multiple_of(align);
+        self.local_bytes = start
+            .checked_add(bytes)
+            .filter(|&n| n <= i16::MAX as u32 - STACK_HEADER_SIZE)
+            .ok_or("stack frame too large")?;
+        Ok((STACK_HEADER_SIZE + start) as i16)
+    }
+
+    pub fn stack_slot(&mut self, layout: MemoryLayout) -> Result<StackSlot, &'static str> {
+        let size = u32::from(layout.size());
+        let offset = self.reserve_stack(size, size)?;
+        Ok(StackSlot { offset, layout })
     }
 
     pub fn remap_labels(&mut self, positions: &[usize]) {
@@ -225,7 +330,7 @@ pub enum Ir {
     },
     Call(u8),
     Integer(VRegId, i64),
-    Float(VRegId, f32),
+    Float(IrReg, f32),
     Symbol(VRegId, SymId),
     Static(VRegId, Address),
     LoadGlobal(IrReg, SymId),

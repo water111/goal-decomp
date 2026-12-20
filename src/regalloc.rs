@@ -917,34 +917,44 @@ fn degree(
 pub enum Allocation {
     Done(RegisterAllocation),
     /// Spills, and the instructions as coalescing renamed them.
-    Spill(Vec<Spill>, Vec<RaInstruction>),
+    Spill(SpillPlan, Vec<RaInstruction>),
+}
+
+#[derive(Default)]
+pub struct SpillPlan {
+    pub slots: Vec<VRegDef>,
+    pub accesses: Vec<Spill>,
 }
 
 /// Stack accesses for one instruction, in operand order.
 #[derive(Default)]
 pub struct Spill {
-    pub loads: Vec<(VRegId, u32)>,
-    pub store: Option<(VRegId, u32)>,
+    pub loads: Vec<(VRegId, usize)>,
+    pub store: Option<(VRegId, usize)>,
     pub eliminate: bool,
 }
 
-fn plan_spills(input: &RegisterAllocationInput, nodes: &NodeInfo, merges: &[Node]) -> Vec<Spill> {
+fn plan_spills(input: &RegisterAllocationInput, nodes: &NodeInfo, merges: &[Node]) -> SpillPlan {
     // Assign slots to uncolored webs in order of first use.
+    let mut plan = SpillPlan::default();
     let mut slots = vec![None; nodes.web_regs.len()];
-    let mut next_slot = 0;
     let mut access = |reg: &IrReg, node: Option<Node>| {
-        let IrReg::VReg(_) = reg else { return None };
+        let IrReg::VReg(reg) = reg else { return None };
         let web = node?.representative(merges).web()?;
-        let id = &nodes.web_regs[web];
-        let slot = slots[web].get_or_insert_with(|| {
-            let slot = next_slot;
-            next_slot += 1;
-            slot
+        let def = input.vregs[reg.index()];
+        let slot = *slots[web].get_or_insert_with(|| {
+            plan.slots.push(def);
+            plan.slots.len() - 1
         });
-        Some((*id, *slot))
+        // A slot must preserve every value in the coalesced web.
+        let shared = &mut plan.slots[slot];
+        shared.single_web |= def.single_web;
+        if shared.layout != def.layout {
+            shared.layout = ir::MemoryLayout::QUADWORD;
+        }
+        Some((nodes.web_regs[web], slot))
     };
 
-    let mut plan = Vec::with_capacity(input.instructions.len());
     for (op, info) in input.instructions.iter().zip(&nodes.instructions) {
         let mut spill = Spill::default();
         for (src, node) in op.src.iter().zip(info.src) {
@@ -962,7 +972,7 @@ fn plan_spills(input: &RegisterAllocationInput, nodes: &NodeInfo, merges: &[Node
         {
             spill.eliminate = true;
         }
-        plan.push(spill);
+        plan.accesses.push(spill);
     }
     plan
 }

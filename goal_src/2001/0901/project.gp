@@ -33,5 +33,18 @@
                   ("quaternion" "geometry-h" "quaternion-h" "matrix" "math")
                   ("euler" "euler-h" "quaternion")
                   ("geometry" "types-h" "geometry-h" "quaternion" "vector-h")
+                  ("trigonometry" "trigonometry-h" "types-h" "math")
                   ("vector" "vector-h")
-                  ))
+                  )
+         (library sound
+                  ("gsound-h" "types-h" "vector-h"))
+         (library ps2
+                  ("timer-h" "types-h" "math")
+                  ("timer" "timer-h")
+                  ("vif-h" kernel)
+                  "dma-h"
+                  ("video-h" kernel))
+         (library gfx
+                  ("vu1-user-h" kernel))
+         (library dma
+                  ("dma-h" kernel)))

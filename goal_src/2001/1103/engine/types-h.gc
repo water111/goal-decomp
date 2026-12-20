@@ -5,6 +5,8 @@
 ;; The meter is chosen so integer distance still has good precision.
 ;; The angle is chosen so integer angles have good precision, and wrapping
 ;; can be done by masking an integer.
+;; Game time is reprented in 300ths of a second so PAL (50 Hz) and NTSC (60 Hz)
+;; video modes both use an integer number of time-frames per frame.
 
 (defconstant UNITS_PER_METER 4096.0)
 (defconstant ANGLE_UNITS_PER_TURN 65536.0)
@@ -18,7 +20,7 @@
 (deftype time-frame (int64)
   ()
   (:documentation
-   "64-bit time counter."))
+   "Game time in 300ths of a second."))
 
 (deftype part-id (uint32)
   ()

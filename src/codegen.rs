@@ -7,8 +7,8 @@ use crate::ee::{
 };
 use crate::intern::{SymId, SymbolTable};
 use crate::ir::{
-    Address, AsmOperand, BranchCondition, DataLink, Function, Ir, IrReg, MovePolicy, MoveWidth,
-    RegKind, STACK_ALIGNMENT, STACK_HEADER_SIZE, StaticData, VRegId, gpr,
+    Address, AsmOperand, BranchCondition, DataLink, Function, Ir, IrReg, MemoryLayout, MovePolicy, MoveWidth,
+    RegKind, STACK_ALIGNMENT, STACK_HEADER_SIZE, StaticData, VRegDef,
 };
 use crate::objectfile::*;
 use crate::regalloc::*;
@@ -84,7 +84,11 @@ impl Ir {
                 src.push(IrReg::Hreg(gprr(Gpr::S7)));
                 Some(dst.clone())
             }
-            Ir::Integer(dst, _) | Ir::Float(dst, _) | Ir::Static(dst, _) => {
+            Ir::Float(dst, _) => {
+                src.push(IrReg::Hreg(gprr(Gpr::FP)));
+                Some(dst.clone())
+            }
+            Ir::Integer(dst, _) | Ir::Static(dst, _) => {
                 src.push(IrReg::Hreg(gprr(Gpr::FP)));
                 Some(VReg(*dst))
             }
@@ -128,32 +132,6 @@ impl Ir {
             }
         };
         Ok(RaInstruction { src, dst, kind })
-    }
-}
-
-impl Function {
-    fn spill_access(
-        &mut self,
-        base: u32,
-        slot: u32,
-        reg: VRegId,
-        gpr_op: Opcode,
-        fpr_op: Opcode,
-    ) -> Result<Ir, String> {
-        let info = &self.regs[reg.index()];
-        if info.single_web {
-            return Err("cannot spill a fixed web".into());
-        }
-        let offset = base + StackFrame::GPR_SIZE * slot;
-        let addr =
-            i16::try_from(STACK_HEADER_SIZE + offset).map_err(|_| "spill offset out of range")?;
-        self.local_bytes = self.local_bytes.max(offset + StackFrame::GPR_SIZE);
-        let op = match info.kind {
-            RegKind::Gpr => gpr_op,
-            RegKind::Fpr => fpr_op,
-        };
-        let offset = AsmOperand::Ee(Operand::Immediate(Immediate::AddrOffsetI16(addr)));
-        Ok(Ir::Asm(op, [AsmOperand::VReg(reg), offset, gpr(Gpr::SP)].into()))
     }
 }
 
@@ -673,19 +651,35 @@ impl Codegen {
     fn spill(
         &self,
         function: &mut Function,
-        spills: Vec<Spill>,
+        spills: SpillPlan,
         renamed: Vec<RaInstruction>,
     ) -> Result<Vec<RaInstruction>, String> {
         if function.asm {
             return Err("cannot spill registers in an asm-func".into());
         }
-        let base = function.local_bytes.next_multiple_of(STACK_ALIGNMENT);
+        let mut slots = Vec::new();
+        for reg in &spills.slots {
+            if reg.single_web {
+                return Err("cannot spill a fixed web".into());
+            }
+            // Integer spills save the full EE register, including its upper half.
+            let layout = match reg.layout {
+                MemoryLayout::Integer { .. } => MemoryLayout::QUADWORD,
+                MemoryLayout::Float => MemoryLayout::Float,
+            };
+            slots.push(function.stack_slot(layout)?);
+        }
         let mut positions = Vec::with_capacity(function.code.len() + 1);
         let mut in_slot = false;
         let code = std::mem::take(&mut function.code);
-        assert_eq!(code.len(), spills.len());
+        assert_eq!(code.len(), spills.accesses.len());
         let mut instructions = Vec::with_capacity(code.len());
-        for ((ir, spill), mut info) in code.into_iter().zip(spills).zip(renamed) {
+        let emit = |function: &mut Function, instructions: &mut Vec<_>, ir: Ir| -> Result<(), String> {
+            instructions.push(ir.reg_info(&self.ops, false)?);
+            function.code.push(ir);
+            Ok(())
+        };
+        for ((mut ir, spill), mut info) in code.into_iter().zip(spills.accesses).zip(renamed) {
             positions.push(function.code.len());
             if spill.eliminate {
                 continue;
@@ -703,22 +697,47 @@ impl Codegen {
                 return Err("cannot spill a read-write instruction".into());
             }
             for (src, slot) in spill.loads {
-                let reg = function.new_reg(function.regs[src.index()]);
+                let place = slots[slot];
+                // A move can load straight into its destination. Other operands
+                // come through a GPR, even when the instruction needs a float.
+                if matches!(ir, Ir::Move { .. })
+                    && let Some(dst) = &info.dst
+                    && let Some(load) = place.load_into(dst, function)
+                {
+                    info = load.reg_info(&self.ops, false)?;
+                    ir = load;
+                    continue;
+                }
+
+                let def = spills.slots[slot];
+                let mut reg = function.new_reg(VRegDef { kind: RegKind::Gpr, ..def });
+                let load = place.access(place.layout.load_op(RegKind::Gpr)?, IrReg::VReg(reg));
+                emit(function, &mut instructions, load)?;
+                if def.kind == RegKind::Fpr {
+                    let tmp = function.new_reg(def);
+                    let copy = Ir::copy(IrReg::VReg(tmp), IrReg::VReg(reg));
+                    emit(function, &mut instructions, copy)?;
+                    reg = tmp;
+                }
                 for operand in info.src.iter_mut() {
                     if *operand == IrReg::VReg(src) {
                         *operand = IrReg::VReg(reg);
                     }
                 }
-                let load = function.spill_access(base, slot, reg, Opcode::Lq, Opcode::Lwc1)?;
-                instructions.push(load.reg_info(&self.ops, false)?);
-                function.code.push(load);
             }
             function.code.push(ir);
             instructions.push(info);
-            if let Some((dst, slot)) = spill.store {
-                let store = function.spill_access(base, slot, dst, Opcode::Sq, Opcode::Swc1)?;
-                instructions.push(store.reg_info(&self.ops, false)?);
-                function.code.push(store);
+            if let Some((mut src, slot)) = spill.store {
+                let place = slots[slot];
+                let kind = place.layout.reg_kind();
+                if function.regs[src.index()].kind != kind {
+                    let tmp = function.new_reg(VRegDef::new(kind));
+                    let copy = Ir::copy(IrReg::VReg(tmp), IrReg::VReg(src));
+                    emit(function, &mut instructions, copy)?;
+                    src = tmp;
+                }
+                let store = place.access(place.layout.store_op()?, IrReg::VReg(src));
+                emit(function, &mut instructions, store)?;
             }
         }
         positions.push(function.code.len());
@@ -781,8 +800,9 @@ impl Codegen {
                 Ir::Move {
                     dst, src, width, ..
                 } => {
-                    let is_wide =
-                        |r: &IrReg| matches!(r, IrReg::VReg(id) if function.regs[id.index()].wide);
+                    let is_wide = |r: &IrReg| {
+                        matches!(r, IrReg::VReg(id) if function.regs[id.index()].layout.size() == 16)
+                    };
                     let wide = match width {
                         MoveWidth::Infer => is_wide(dst) || is_wide(src),
                         MoveWidth::Quad => true,
@@ -946,7 +966,7 @@ impl Codegen {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::VRegDef;
+    use crate::ir::gpr;
     use IrReg::{Hreg, VReg};
 
     #[test]

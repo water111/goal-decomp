@@ -69,13 +69,36 @@ impl FileCompiler<'_> {
         Ok(value)
     }
 
+    /// The FPU has no remainder instruction. Compute x - trunc(x / y) * y.
+    fn float_remainder(&mut self, x: VRegId, y: Val, form: Object) -> Result<VRegId, Error> {
+        let literal = match y.kind {
+            ValKind::Constant(c) => Some((y.ty, c)),
+            _ => None,
+        };
+        let divisor = self.to_reg_of(y, RegKind::Fpr, form)?;
+        let quotient = self.new_reg(RegKind::Fpr);
+        self.asm(Opcode::Divs, [VReg(quotient), VReg(x), divisor.clone().operand()], form)?;
+        self.asm(Opcode::Cvtws, [VReg(quotient), VReg(quotient)], form)?;
+        self.asm(Opcode::Cvtsw, [VReg(quotient), VReg(quotient)], form)?;
+
+        // Reload literal operands, but only evaluate a divisor expression once.
+        let factor = match literal {
+            Some((ty, c)) => self.to_reg_of(Val::new(ty, ValKind::Constant(c)), RegKind::Fpr, form)?,
+            None => divisor,
+        };
+        self.asm(Opcode::Muls, [VReg(quotient), VReg(quotient), factor.operand()], form)?;
+        let dst = self.new_reg(RegKind::Fpr);
+        self.asm(Opcode::Subs, [VReg(dst), VReg(x), VReg(quotient)], form)?;
+        Ok(dst)
+    }
+
     fn emit_math(
         &mut self,
         op: MathOp,
         mode: MathMode,
         ty: TypeSpecId,
         lhs: VRegId,
-        rhs: IrReg,
+        rhs: Val,
         form: Object,
     ) -> Result<Val, Error> {
         let opcode = match (op, mode) {
@@ -90,10 +113,13 @@ impl FileCompiler<'_> {
             (MathOp::Sub, _) => Opcode::Dsubu,
             (MathOp::Mul, MathMode::Int | MathMode::Bint) => Opcode::Mult,
             (MathOp::Mul, MathMode::Uint) => Opcode::Multu,
-            (MathOp::Rem, MathMode::Float) => return Err(form.err("remainder requires integers")),
+            (MathOp::Rem, MathMode::Float) => {
+                return Ok(Val::reg(ty, self.float_remainder(lhs, rhs, form)?));
+            }
             (MathOp::Div | MathOp::Rem, MathMode::Int | MathMode::Bint) => Opcode::Div,
             (MathOp::Div | MathOp::Rem, MathMode::Uint) => Opcode::Divu,
         };
+        let rhs = self.to_reg_of(rhs, mode.reg_kind(), form)?;
         let dst = self.new_reg(mode.reg_kind());
         if matches!(opcode, Opcode::Div | Opcode::Divu) {
             self.asm(opcode, [VReg(lhs), rhs.operand()], form)?;
@@ -247,8 +273,8 @@ impl FileCompiler<'_> {
             }
         }
         if matches!(result.kind, ValKind::Offset { .. }) && self.is_address(ty)? {
-            let index = right(self)?;
-            return Ok(Val::new(ty, result.indexed(index, 1)));
+            let index = Index { value: right(self)?, stride: 1, inline: false };
+            return Ok(Val::new(ty, result.indexed(index)));
         }
 
         let lhs = self.to_vreg(result, kind, first)?;
@@ -266,7 +292,6 @@ impl FileCompiler<'_> {
             }
             return self.fixed_ash(Val::reg(ty, lhs), mode, -i64::from(n.trailing_zeros()), form);
         }
-        let rhs = self.to_reg_of(rhs, kind, arg)?;
         self.emit_math(op, mode, ty, lhs, rhs, form)
     }
 

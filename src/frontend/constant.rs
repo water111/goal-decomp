@@ -103,7 +103,7 @@ impl FileCompiler<'_> {
         let arithmetic = Arithmetic::lookup(op);
         // Only these forms fold their operands; `None` takes any number.
         let arity = match op {
-            sym!("the") => return self.fold_the(head, args, form),
+            sym!("the") | sym!("the-as") => return self.fold_the(head, args, form),
             sym!("size-of") | sym!("element-psize-of") => {
                 return Ok((form, Some(self.type_size(op, args, form)?)));
             }
@@ -145,8 +145,7 @@ impl FileCompiler<'_> {
         Ok((code, Some(value)))
     }
 
-    /// `(the type expr)`. The type is not an expression, and a constant keeps its
-    /// value through any cast but a float one: `the` converts those at runtime.
+    /// `the-as` preserves the bits. `the` converts floats at runtime.
     fn fold_the(&mut self, head: Object, mut args: ListIterator, form: Object) -> Result<Folding, Error> {
         let [spec, expr] = args.collect_exact(&self.goos.heap)?;
         let (expr, value) = self.fold(expr)?;
@@ -155,7 +154,14 @@ impl FileCompiler<'_> {
             return Ok((code, None));
         };
         let ty = self.parse_typespec(spec)?;
-        if ty != c.ty {
+        if head.symi_e()? == sym!("the-as") {
+            let float = self.value_type(ty)?.is_some_and(|v| v.fpr);
+            c.value = match (c.value, float) {
+                (Constant::Float(x), false) => Constant::Int(x.to_bits() as i32 as i64),
+                (Constant::Int(x), true) => Constant::Float(f32::from_bits(x as u32)),
+                (value, _) => value,
+            };
+        } else if ty != c.ty {
             if self.value_type(ty)?.is_some_and(|v| v.fpr)
                 || self.value_type(c.ty)?.is_some_and(|v| v.fpr)
             {
@@ -166,8 +172,8 @@ impl FileCompiler<'_> {
                 // A binteger is signed.
                 c.value = Self::fold_shift(c.value, shift, MathMode::Int);
             }
-            c.ty = ty;
         }
+        c.ty = ty;
         Ok((code, Some(c)))
     }
 
@@ -324,8 +330,8 @@ impl FileCompiler<'_> {
                     MathOp::Add => x + y,
                     MathOp::Sub => x - y,
                     MathOp::Mul => x * y,
-                    MathOp::Rem => return Err(form.err("remainder requires integers")),
-                    MathOp::Div if y == 0.0 => return Err(zero()),
+                    MathOp::Div | MathOp::Rem if y == 0.0 => return Err(zero()),
+                    MathOp::Rem => x - (x / y) as i32 as f32 * y,
                     MathOp::Div => Some(x / y).filter(|r| r.is_finite()).ok_or_else(overflow)?,
                 }));
             }

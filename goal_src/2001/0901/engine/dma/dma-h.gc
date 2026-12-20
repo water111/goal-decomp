@@ -1,0 +1,299 @@
+;;;;;;;;;;;;
+;; PS2 DMA
+;;;;;;;;;;;;
+
+;; The PS2 has a sophisticated DMA controller for copying data.
+;; Roughly speaking, there are 3 ways to interface with the DMA system:
+;; 1. Setting the memory-mapped DMA registers
+;; 2. Setting the per-channel memory-mapped DMA regiseters
+;; 3. DMA "tags" included with the data to transfer.
+
+;; Generally, we never touch 1 after startup, since we
+;; don't have a way to synchronize with ongoing transfers.
+
+;; We use 2 to start transfers and check their status.
+;; We use method 3 to queue multiple transfers in succession.
+
+;; Notably, the entire rendering for a frame is done in one very large, very complicated
+;; DMA transfer to VIF1. This includes programs, geometry, textures, settings, etc.
+;; The VIF1 has features to syncrhonize, for example you can send it a command like
+;; "run the microprogram and wait until it finishes", and the DMA will pause until VIF1
+;; is ready to accept more data. This is very convenient for asyncrhonous rendering.
+
+;; The full rendering DMA transfer is built with DMA "chains". When transferring a chain, the DMA hardware
+;; will read dma "tags" that describe the next data to transfer and the next tag location.
+;; When in source chain mode, we typically enable "tte" transfer-tag-enable.
+;; This means that the 64-bits after the tag are sent in the DMA transfer.
+;; This is a convenient place to place VIF command tags.
+
+;; DMA Channels:
+;; VIF0 (RAM -> VIF0).   Used to upload programs/data to VU0.
+;; VIF1 (RAM <-> VIF1)   Used to send programs/data to VU1, or send data to GIF.
+;; GIF  (RAM -> GIF)     Used to send data directly to GIF, bypassing VIF1
+;; SPR_FROM (SPR -> RAM) Used to send data from scratchpad to EE memory
+;; SPR_TO   (RAM -> SPR) Used to send from EE memory to scratchpad
+
+;; Note that VIF0, VIF1, GIF can use either RAM or Scratchpad.
+
+;; DMA channel registers
+
+(deftype dma-chcr (uint32)
+  ((dir uint8 :size 1)             ;; 1 = from memory
+   (mod uint8 :offset 2 :size 2)   ;; normal, chain or interleave
+   (asp uint8 :size 2)             ;; tag stack depth
+   (tte uint8 :size 1)             ;; send upper half of tag
+   (tie uint8 :size 1)             ;; tag interrupt enable
+   (str uint8 :size 1)             ;; start transfer
+   (tag uint16 :offset 16 :print-as hex))
+  (:inspector #t)
+  (:documentation "DMA Channel Control register."))
+
+(deftype dma-bank (structure)
+  ((chcr dma-chcr :print-as hex)             ;; control
+   (madr uint32 :offset 16 :print-as hex)    ;; EE memory address
+   (qwc  uint32 :offset 32 :print-as hex))   ;; transfer size, quadword
+  (:documentation "Memory-mapped DMA registers."))
+
+(deftype dma-bank-source (dma-bank)
+  ((tadr uint32 :offset 48 :print-as hex))  ;; Address of next DMA tag.
+  (:documentation "Memory-mapped DMA registers supporting source-chain mode."))
+
+(deftype dma-bank-vif (dma-bank-source)
+  ((as0 uint32 :offset 64 :print-as hex)
+   (as1 uint32 :offset 80 :print-as hex))
+  (:documentation "Memory-mapped DMA registers for VIF channels"))
+
+(deftype dma-bank-spr (dma-bank-source)
+  ((sadr uint32 :offset 128 :print-as hex)) ;; scratchpad address.
+  (:documentation "Memory-mapped DMA registers for SPR channels."))
+
+;; Shared DMA control registers
+
+(deftype dma-ctrl (uint32)
+  ((dmae uint8 :size 1)
+   (rele uint8 :size 1)
+   (mfd  uint8 :size 2)
+   (sts  uint8 :size 2)
+   (std  uint8 :size 2)
+   (rcyc uint8 :size 3)))
+
+(deftype dma-enable (uint32)
+  ((cpnd uint8 :offset 16 :size 1)))
+
+(deftype dma-sqwc (uint32)
+  ((sqwc uint8)
+   (tqwc uint8 :offset 16)))
+
+(deftype dma-bank-control (structure)
+  ((ctrl    dma-ctrl :print-as hex)
+   (stat    uint32 :offset 16 :print-as hex)
+   (pcr     uint32 :offset 32 :print-as hex)
+   (sqwc    dma-sqwc :offset 48 :print-as hex)
+   (rbsr    uint32 :offset 64 :print-as hex)
+   (rbor    uint32 :offset 80 :print-as hex)
+   (stadr   uint32 :offset 96 :print-as hex)
+   (enabler dma-enable :offset 5408)
+   (enablew dma-enable :offset 5520)))
+
+;; VU Code
+
+(deftype vu-code-block (basic)
+  ((name         basic)
+   (code         uint32 :print-as hex)
+   (size         int32)
+   (dest-address uint32))
+  (:documentation "Header for VU code")) ;; TODO unused?
+
+(deftype vu-stat (uint64)
+  ())
+
+;; DMA chains
+
+;; Each tag stores a size (qwc), and address.
+;; The tag id's determine how the DMA hardware interprets those.
+
+(defenum dma-tag-id
+  (refe  ;; Transfer qwc from address, then end.
+   cnt   ;; Transfer qwc following tag, then continue with tag after data
+   next  ;; Transfer qwc following tag, then continue with tag in tag.addr
+   ref   ;; Transfer qwc from addr, then continue with tag after this tag.
+   refs  ;; same, but with a stall control to allow safely copying data written by another channel.
+   call  ;; Transfer qwc following tag, then jump to tag after this tag. Push return address
+   ret   ;; Transfer qwc following tag, then jump back to the call.
+   end)  ;; Transfer qwc following tag, then end.
+  :type uint8)
+
+(deftype dma-tag (uint64)
+  ((qwc  uint16)                   ;; quadword count
+   (pce  uint8 :offset 26 :size 2) ;; priority control
+   (id   dma-tag-id :size 3)       ;; tag kind
+   (irq  uint8 :size 1)            ;; enable interrupt on completion
+   (addr uint32 :size 31 :print-as hex) ;; address
+   (spr  uint8 :size 1))           ;; bit set to indicate if addr is is RAM (0) or scratchpad (1)
+  (:inspector #t))
+
+;; Bucket system
+;; GOAL organizes DMA transfers into buckets per render, then chains the buckets together.
+
+;; The convention is that a bucket chain ends with a next tag with qwc = 0, pointed to by last.
+;; When appending, simply modify last's addr to point to your new tag, then update last to point
+;; your chain's last tag (which must be a next).
+
+(deftype dma-bucket (structure)
+  ((tag   dma-tag)
+   (last  (pointer dma-tag))
+   (dummy uint32)
+   (next  uint32 :offset 4 :print-as hex)) ;; address half of tag
+  (:documentation "DMA linked list."))
+
+;; VIF commands
+
+;; VIF1 itself has a tag system. This is used to control VU1 itself,
+;; as well as to configure how data should be unpacked.
+
+(defenum vif-unpack-mode
+  (data      ;; unpacked input
+   row       ;; row register
+   column    ;; column register
+   protect)  ;; leave this component alone
+  :type uint8)
+
+(deftype vif-mask (uint32)
+  ((m0  vif-unpack-mode :size 2)
+   (m1  vif-unpack-mode :size 2)
+   (m2  vif-unpack-mode :size 2)
+   (m3  vif-unpack-mode :size 2)
+   (m4  vif-unpack-mode :size 2)
+   (m5  vif-unpack-mode :size 2)
+   (m6  vif-unpack-mode :size 2)
+   (m7  vif-unpack-mode :size 2)
+   (m8  vif-unpack-mode :size 2)
+   (m9  vif-unpack-mode :size 2)
+   (m10 vif-unpack-mode :size 2)
+   (m11 vif-unpack-mode :size 2)
+   (m12 vif-unpack-mode :size 2)
+   (m13 vif-unpack-mode :size 2)
+   (m14 vif-unpack-mode :size 2)
+   (m15 vif-unpack-mode :size 2))
+  (:documentation "Select the source for each component over four UNPACK writes."))
+
+(deftype vif-stcycl-imm (uint16)
+  ((cl uint8)
+   (wl uint8))
+  (:documentation "control VIF data unpacking stride."))
+
+(deftype vif-unpack-imm (uint16)
+  ((addr uint16 :size 10)
+   (usn  uint8 :offset 14 :size 1)
+   (flg  uint8 :size 1))
+  (:documentation "control VIF unpacking format."))
+
+(defenum vif-cmd
+  ((nop          #x00)
+   (stcycl       #x01)
+   (offset       #x02)
+   (base         #x03)
+   (itop         #x04)
+   (stmod        #x05)
+   (mskpath3     #x06)
+   (mark         #x07)
+   (flushe       #x10)
+   (flush        #x11)
+   (flusha       #x13)
+   (mscal        #x14)
+   (mscalf       #x15)
+   (mscnt        #x17)
+   (stmask       #x20)
+   (strow        #x30)
+   (stcol        #x31)
+   (mpg          #x4a)
+   (direct       #x50)
+   (directhl     #x51)
+   ;; Bit 4 enables masking on UNPACK commands.
+   (unpack-s-32  #x60)
+   (unpack-s-16  #x61)
+   (unpack-s-8   #x62)
+   (unpack-v2-32 #x64)
+   (unpack-v2-16 #x65)
+   (unpack-v2-8  #x66)
+   (unpack-v3-32 #x68)
+   (unpack-v3-16 #x69)
+   (unpack-v3-8  #x6a)
+   (unpack-v4-32 #x6c)
+   (unpack-v4-16 #x6d)
+   (unpack-v4-8  #x6e)
+   (unpack-v4-5  #x6f))
+  :type uint8)
+
+(deftype vif-tag (uint32)
+  ((imm uint16 :print-as hex)
+   (num uint8)
+   (cmd vif-cmd :size 7 :print-as hex)
+   (msk uint8 :overlay-at 28 :size 1)
+   (irq uint8 :size 1))
+  (:inspector #t)
+  (:documentation "VIF command."))
+
+;; DMA synchronization
+
+(defconstant DMA_CHCR_STR (new 'static 'dma-chcr :str 1))
+
+(defun dma-sync-fast ((bank dma-bank))
+  "Wait for the channel to finish."
+  (declare (inline))
+  (rlet ((status :type dma-chcr))
+    (aop-align 64)
+    (label poll)
+    (l.w status bank)                          (nop)
+    (nop)                                      (nop)
+    (set! status (logand DMA_CHCR_STR status)) (nop)
+    (b.z status done)                          (nop)
+
+    ;; Give the DMA some bus time before reading CHCR again.
+    (nop)                                      (nop)
+    (nop)                                      (nop)
+    (nop)                                      (nop)
+    (nop)                                      (nop)
+    (nop)                                      (nop)
+    (b poll)                                   (nop)
+
+    (label done))
+  (none))
+
+(defun dma-send-no-scratch ((bank dma-bank) (addr uint) (qwc uint))
+  "Start a normal transfer from main memory."
+  (dma-sync-fast bank)
+  (flush-cache 0)
+  (sync.l)
+  (set! (-> bank madr) addr)
+  (set! (-> bank qwc) qwc)
+  (sync.l)
+  (set! (-> bank chcr) DMA_CHCR_STR)
+  (sync.l)
+  (none))
+
+(defmacro dma-count-polls (bank poll-count)
+  (with-gensyms (poll)
+    `(rlet ((count) (status :type dma-chcr))
+       (label ,poll)
+       (l.w count ,poll-count)                    (nop)
+       (l.w status ,bank)                         (nop)
+       (set! status (logand DMA_CHCR_STR status)) (+! count 1)
+       (b.nz status ,poll)                        (s.w count ,poll-count))))
+
+(defun dma-sync-with-count ((bank dma-bank) (poll-count (pointer int32)))
+  "Count polls only if the channel is busy."
+  (rlet ((status :type dma-chcr))
+    (l.w status bank)
+    (set! status (logand DMA_CHCR_STR status))
+    (b.z status done)
+    ;; First count load is in the delay slot.
+    (dma-count-polls bank poll-count)
+    (label done))
+  (none))
+
+(defun dma-count-until-done ((bank dma-bank) (poll-count (pointer int32)))
+  "Count every poll, including the one that sees the channel idle."
+  (aop-align 64)
+  (dma-count-polls bank poll-count)
+  (none))

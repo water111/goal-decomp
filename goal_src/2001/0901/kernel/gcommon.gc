@@ -273,6 +273,7 @@
 
 (defun-extern malloc ((heap symbol) (size integer)) pointer)
 (defun-extern nothing () none)
+(defun-extern flush-cache ((mode int)) none)
 
 ;; GOAL linker options
 (defenum link-flag

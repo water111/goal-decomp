@@ -44,7 +44,7 @@ pub(super) fn lane(selector: Object) -> Result<AsmOperand, Error> {
 }
 
 impl FileCompiler<'_> {
-    fn vu_mask(&self, args: &mut ListIterator) -> Result<Immediate, Error> {
+    pub(super) fn vu_mask(&self, args: &mut ListIterator) -> Result<Immediate, Error> {
         let mut components = "xyzw";
         if let Value::Pair(id) = args.p.value
             && let arg = self.goos.heap.pairs.get(id).car
