@@ -1,0 +1,86 @@
+;; A process can temporarily change a game setting by opening a connection
+;; to the settings engine. Destroying the process removes all its requests.
+;;
+;; Each connection stores the setting name in param0. The remaining parameters
+;; depend on the setting. For example, a volume request uses param1 for the
+;; mode and param2 for the volume.
+
+(defenum language-enum
+  (english
+   french
+   german
+   spanish
+   italian
+   japanese
+   uk-english)
+  :type int64)
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; setting-data
+;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; The process pointers identify the owner of each activity. For example,
+;; movie points to the process playing the current movie.
+
+(deftype setting-data (structure)
+  ((border-mode        symbol)
+   (sfx-volume         float)
+   (music-volume       float)
+   (dialog-volume      float)
+   (process-mask       process-mask)
+   (common-page        int32)
+   (language           language-enum)
+   (screenx            float)
+   (screeny            float)
+   (vibration          symbol)
+   (play-hints         symbol)
+   (movie              (pointer process) :print-as ppointer)
+   (talking            (pointer process) :print-as ppointer)
+   (spooling           (pointer process) :print-as ppointer)
+   (hint               (pointer process) :print-as ppointer)
+   (ambient            (pointer process) :print-as ppointer)
+   (video-mode         symbol)
+   (aspect-ratio       symbol)
+   (sound-flava        uint8)
+   (auto-save          symbol)
+   (music-volume-movie float)
+   (sfx-volume-movie   float)
+   (dummy              uint32 26))
+  (:documentation "A complete set of game settings.")
+  (:methods
+    (defmethod update-from-engine ((this _type_) (requests engine)) setting-data)))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; setting-control
+;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Each frame, setting-update copies default to target and applies the active requests
+;; from oldest to newest. Current holds the settings in effect this frame.
+;; Some changes take effect immediately, while volume fades can span several frames.
+;;
+;; - setting-set adds a request without removing earlier requests.
+;; - setting-reset replaces the owner's requests for the named setting.
+;; - setting-unset removes matching requests. Use #t for all settings owned by the process.
+
+(deftype setting-control (basic)
+  ((current setting-data :inline #t)
+   (target  setting-data :inline #t)
+   (default setting-data :inline #t)
+   (engine  engine))
+  (:documentation "Game settings and the engine that manages active requests.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (max-connections int)) _type_)
+    (defmethod setting-set ((this _type_) (owner process) (name symbol)
+                            (p1 object) (p2 object) (p3 object)) none)
+    (defmethod setting-reset ((this _type_) (owner process) (name symbol)
+                              (p1 object) (p2 object) (p3 object)) none)
+    (defmethod setting-unset ((this _type_) (owner process) (name symbol)) none)
+    (defmethod setting-update ((this _type_)) setting-data)))
+
+(defmethod new setting-control ((allocation symbol) (type-to-make type) (max-connections int))
+  "Allocate a settings controller with room for max-connections requests."
+  (let ((this (object-new)))
+    (set! (-> this engine) (new-with-method allocation 'engine 'setting-control max-connections))
+    this))
+
+(define-extern *setting-control* setting-control)

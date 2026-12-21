@@ -174,6 +174,8 @@
    (busdir   uint64 :offset 4160 :print-as hex))
   (:documentation "Privileged GS registers mapped into EE memory."))
 
+(defconstant *gs-bank* (the gs-bank #x12000000))
+
 ;; GS drawing registers
 
 (deftype gs-frame (uint64)
@@ -188,6 +190,12 @@
    (psm  gs-psm :offset 24 :size 4)
    (zmsk uint8 :offset 32 :size 1))
   (:documentation "Depth buffer."))
+
+(defconstant *gs-zbuf-on*
+  (new 'static 'gs-zbuf :zbp Z_BUFFER :psm (logand (gs-psm mz24) #xf)))
+
+(defconstant *gs-zbuf-off*
+  (new 'static 'gs-zbuf :zbp Z_BUFFER :psm (logand (gs-psm mz24) #xf) :zmsk 1))
 
 (deftype gs-xy-offset (uint64)
   ((ofx uint16)
@@ -241,6 +249,12 @@
    (zte   uint8 :size 1)
    (ztst  gs-ztest :size 2))
   (:documentation "Alpha, destination alpha and depth tests."))
+
+(defconstant *gs-atest-default*
+  (new 'static 'gs-test :atst (gs-atest notequal) :zte 1 :ztst (gs-ztest gequal)))
+
+(defconstant *gs-atest-always*
+  (new 'static 'gs-test :zte 1 :ztst (gs-ztest always)))
 
 (defenum gs-prim-type
   (point
@@ -552,6 +566,12 @@
   ;; BUG: Forgot to return this. We get whatever format left in v0.
   (the-as gif-tag (format #t "~Tregs15: ~4d~%" (-> this regs15))))
 
+(defmacro set-gif-tag (addr tag regs)
+  (with-gensyms (words)
+    `(let ((,words (the (pointer uint64) ,addr)))
+       (set! (-> ,words 0) ,tag)
+       (set! (-> ,words 1) ,regs))))
+
 ;; Each register takes four bits, starting at the low end of the list.
 (defmacro gs-reg-list (&rest regs)
   (if (or (null? regs) (> (length regs) 16))
@@ -564,7 +584,7 @@
                        bits))
                    regs))))
 
-(defmacro dma-buffer-add-gs-set-flusha (buf &rest regs)
+(defmacro dma-buffer-add-gs-set-vif (buf cmd &rest regs)
   "Write the named GS registers via DIRECT."
   (let ((count (/ (length regs) 2))
         (data '()))
@@ -578,12 +598,18 @@
     ;; One quadword for the tag and one per write. NREG of zero means 16.
     `(begin
        (dma-buffer-add-cnt-vif2 ,buf ,(+ count 1)
-         (new 'static 'vif-tag :cmd (vif-tag-type flusha))
+         (new 'static 'vif-tag :cmd (vif-tag-type ,cmd))
          (new 'static 'vif-tag :cmd (vif-tag-type direct) :imm ,(+ count 1)))
        (dma-buffer-add-gif-tag ,buf
          (new 'static 'gif-tag :nloop 1 :eop 1 :nreg ,(if (= count 16) 0 count))
          (gs-reg-list ad ad ad ad ad ad ad ad ad ad ad ad ad ad ad ad))
        (dma-buffer-add-uint64 ,buf ,@data))))
+
+(defmacro dma-buffer-add-gs-set-flusha (buf &rest regs)
+  `(dma-buffer-add-gs-set-vif ,buf flusha ,@regs))
+
+(defmacro dma-buffer-add-gs-set (buf &rest regs)
+  `(dma-buffer-add-gs-set-vif ,buf nop ,@regs))
 
 (define *fog-color* (static-rgba #x29 #x80 #xc8 0))
 (define *default-regs-buffer* (new 'global 'dma-buffer 1024))
@@ -593,8 +619,8 @@
   (dma-buffer-reset buf)
   (dma-buffer-add-gs-set-flusha buf
     :alpha-1  (new 'static 'gs-alpha :b 1 :d 1)
-    :zbuf-1   (new 'static 'gs-zbuf :zbp Z_BUFFER :psm (logand (gs-psm mz24) #xf))
-    :test-1   (new 'static 'gs-test :atst (gs-atest notequal) :zte 1 :ztst (gs-ztest gequal))
+    :zbuf-1   *gs-zbuf-on*
+    :test-1   *gs-atest-default*
     :pabe     0
     :clamp-1  (new 'static 'gs-clamp :wms (gs-tex-wrap-mode clamp) :wmt (gs-tex-wrap-mode clamp))
     :tex1-1   (new 'static 'gs-tex1 :mmag 1 :mmin 1)

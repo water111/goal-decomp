@@ -189,6 +189,7 @@ pub const STACK_ALIGNMENT: u32 = 16;
 #[derive(Default)]
 pub struct Function {
     pub asm: bool,
+    pub interrupt: bool,
     pub no_gp: bool,
     pub local_bytes: u32,
     pub segment: usize,

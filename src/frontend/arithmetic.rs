@@ -235,7 +235,7 @@ impl FileCompiler<'_> {
         if matches!(op, MathOp::Min | MathOp::Max) && mode != MathMode::Float {
             // Preserve the accumulator before evaluating a possibly effectful RHS.
             let dst = self.new_gpr();
-            self.move_to(IrReg::VReg(dst), &result, MovePolicy::NoCoalesce, first)?;
+            self.move_to(IrReg::VReg(dst), &result, MovePolicy::Keep, first)?;
             let rhs = self.math_arg(arg, mode)?;
             let (other, _) = self.copy_to_gpr(&rhs, arg)?;
             let cmp = if mode.is_signed() { Opcode::Slt } else { Opcode::Sltu };
@@ -254,8 +254,7 @@ impl FileCompiler<'_> {
             match (op, i32::try_from(n)) {
                 (MathOp::Add, Ok(_)) => {
                     let rhs = right(self)?;
-                    let ty = if address { rhs.ty } else { ty };
-                    return Ok(Val::new(ty, rhs.displaced(n)));
+                    return Ok(Val::new(rhs.ty, rhs.displaced(n)));
                 }
                 (MathOp::Mul, Ok(scale)) => {
                     let rhs = right(self)?;

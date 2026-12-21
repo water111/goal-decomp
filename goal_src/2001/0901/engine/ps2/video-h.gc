@@ -30,8 +30,12 @@
 ;; Largest value in the 24-bit depth buffer.
 (defconstant Z_MAX (the float #xffffff))
 
-;; Last 64 pages of GS memory, enough for a 512 x 256 depth buffer.
+;; Two color buffers and a depth buffer at the top of GS memory.
+;; Leave room for PAL even in NTSC mode.
+(defconstant FRAME_BUFFER_PAGES (* SCREEN_PAGES_WIDE (/ PAL_SCREEN_SY PSMCT32_PAGE_HEIGHT)))
 (defconstant Z_BUFFER #x1c0)
+(defconstant FRAME_BUFFER_1 (- Z_BUFFER FRAME_BUFFER_PAGES))
+(defconstant FRAME_BUFFER_0 (- FRAME_BUFFER_1 FRAME_BUFFER_PAGES))
 
 (deftype video-parms (structure)
   ((set-video-mode              symbol)

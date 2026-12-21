@@ -158,3 +158,6 @@
 
 (defmacro frames-per-second ()
   `(-> *display* frames-per-second))
+
+(defmacro calc-frame (display)
+  `(-> ,display frames (-> ,display on-screen) frame))

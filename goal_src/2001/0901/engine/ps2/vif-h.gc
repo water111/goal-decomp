@@ -27,7 +27,7 @@
 
 (deftype vif-bank (structure)
   ((stat   uint32 :print-as hex)
-   (fbrst  uint32 :offset 16 :print-as hex)
+   (fbrst  vif-fbrst :offset 16 :print-as hex)
    (err    vif-err :offset 32 :print-as hex)
    (mark   uint32 :offset 48 :print-as hex)
    (cycle  uint32 :offset 64 :print-as hex)
@@ -51,5 +51,5 @@
    (c3     uint32 :offset 368 :print-as hex))
   (:documentation "VIF memory-mapped registers."))
 
-(defconstant VIF0_BANK (the vif-bank #x10003800))
-(defconstant VIF1_BANK (the vif-bank #x10003c00))
+(defconstant *vif0-bank* (the vif-bank #x10003800))
+(defconstant *vif1-bank* (the vif-bank #x10003c00))

@@ -553,6 +553,20 @@ fn constant_bits(
 }
 
 impl FileCompiler<'_> {
+    // Unlike ordinary arithmetic, a field can also be initialized by a nested
+    // constructor. Build it first so its bits can fold into the enclosing word.
+    fn fold_field(&mut self, form: Object) -> Result<(Object, Option<Val>), Error> {
+        self.with_expanded_form(form, |this, form| {
+            if let Value::Pair(pair) = form.value
+                && this.goos.heap.pairs.get(pair).car.symi_e().ok() == Some(sym!("new"))
+            {
+                return Ok((form, Some(this.compile_pair(form, false)?)));
+            }
+            let (code, constant) = this.fold_expanded(form)?;
+            Ok((code, constant.map(|c| c.into_val())))
+        })
+    }
+
     fn static_bits(
         &mut self,
         ty: TypeSpecId,
@@ -580,7 +594,21 @@ impl FileCompiler<'_> {
             used |= mask;
             let mut arg = args.next_e(&self.goos.heap)?;
             arg.span = arg.span.or(form.span);
-            let value = self.compile_form(arg, false)?;
+            let index = (f.offset / 64) as usize;
+            let half = &mut regs[index];
+            let (arg, folded) = self.fold_field(arg)?;
+            let value = if let Some(value) = folded {
+                value
+            } else {
+                // Finish the constant part before evaluating a runtime field.
+                let start = index * 64;
+                let pending = (constant >> start) as u64;
+                if pending != 0 {
+                    *half = Some(self.merge_constant_bits(pending, *half, arg)?);
+                    constant &= !((u64::MAX as u128) << start);
+                }
+                self.compile_form(arg, false)?
+            };
             let expected = self.value_type(f.ty)?;
             if let Some(v) = expected
                 && (v.integer || v.fpr)
@@ -598,15 +626,6 @@ impl FileCompiler<'_> {
                 && !expected.is_some_and(|v| v.integer || v.fpr);
             if !numeric && !null && !self.typespec_matches(f.ty, value.ty)? {
                 return Err(arg.err("incompatible bit-field initializer"));
-            }
-            // Combine preceding constants before adding this runtime field.
-            let index = (f.offset / 64) as usize;
-            let half = &mut regs[index];
-            let start = index * 64;
-            let pending = (constant >> start) as u64;
-            if pending != 0 {
-                *half = Some(self.merge_constant_bits(pending, *half, arg)?);
-                constant &= !((u64::MAX as u128) << start);
             }
             let src = self.to_vreg(&value, RegKind::Gpr, arg)?;
             let src = self.place_bits(src, f, arg)?;

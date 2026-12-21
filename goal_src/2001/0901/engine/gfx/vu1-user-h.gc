@@ -1,3 +1,5 @@
+(defconstant *num-vu1-user* 53) ;; TODO?
+
 (defenum vu1-renderer-mask
   ((sky              3)
    (ocean            4)

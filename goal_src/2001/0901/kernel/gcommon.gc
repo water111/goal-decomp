@@ -272,7 +272,7 @@
 (define-extern *enable-method-set* int)
 
 (defun-extern malloc ((heap symbol) (size integer)) pointer)
-(defun-extern nothing () none)
+(define-extern nothing function)
 (defun-extern flush-cache ((mode int)) none)
 (defun-extern dma-sync ((bank pointer) (mode int) (timeout int)) int)
 (defun-extern reset-path () none)
@@ -338,7 +338,7 @@
                (declare (segment debug))
                ,@(first parts))
            ,@(second parts))
-         (set! (the function ,name) nothing))))
+         (set! ,name nothing))))
 
 (defmacro defun-recursive (name return-type parameters &rest body)
   "Define a function which is recursive. The GOAL compiler must be told
@@ -414,7 +414,7 @@
        (while (not ,(car termination))
          ,@body
          ,@(map (lambda (b) `(set! ,(car b) ,(caddr b))) stepped))
-       ,@(cdr termination))))
+       ,@(if (null? (cdr termination)) (list #f) (cdr termination)))))
 
 (defmacro while (test &rest body)
   "While loop."

@@ -104,8 +104,14 @@ impl FileCompiler<'_> {
         // Only these forms fold their operands; `None` takes any number.
         let arity = match op {
             sym!("the") | sym!("the-as") => return self.fold_the(head, args, form),
-            sym!("size-of") | sym!("element-psize-of") => {
-                return Ok((form, Some(self.type_size(op, args, form)?)));
+            sym!("offset-of") | sym!("size-of") | sym!("element-psize-of") => {
+                let n = if op == sym!("offset-of") {
+                    self.offset_of(args)?
+                } else {
+                    i64::from(self.type_size(op, args, form)?)
+                };
+                let ty = self.specs.simple(sym!("int"));
+                return Ok((form, Some(TypedConstant { ty, value: Constant::Int(n) })));
             }
             sym!("ash") => Some(2),
             sym!("lognot") | sym!("abs") => Some(1),
@@ -245,26 +251,15 @@ impl FileCompiler<'_> {
         Ok((TypedConstant { ty, value }, mode))
     }
 
-    pub(super) fn type_size(
-        &mut self,
-        op: SymId,
-        mut args: ListIterator,
-        form: Object,
-    ) -> Result<TypedConstant, Error> {
+    fn type_size(&mut self, op: SymId, mut args: ListIterator, form: Object) -> Result<u32, Error> {
         let [spec] = args.collect_exact(&self.goos.heap)?;
-        let size = if op == sym!("element-psize-of") {
+        if op == sym!("element-psize-of") {
             let ty = self.parse_typespec(spec)?;
             let inline = self.value_type(ty)?.is_none();
-            self.field_layout(ty, inline, form)?.stride
-        } else {
-            self.defs
-                .lookup_type(&self.goos.st, spec.symi_e()?, spec.span.unwrap_or(form.span_e()?))?
-                .flag_size()
-        };
-        Ok(TypedConstant {
-            ty: self.specs.simple(sym!("int")),
-            value: Constant::Int(size.into()),
-        })
+            return Ok(self.field_layout(ty, inline, form)?.stride);
+        }
+        let at = spec.span.unwrap_or(form.span_e()?);
+        Ok(self.defs.lookup_type(&self.goos.st, spec.symi_e()?, at)?.flag_size().into())
     }
 
     pub(super) fn cast_shift(&mut self, src: TypeSpecId, ty: TypeSpecId) -> Result<i64, Error> {

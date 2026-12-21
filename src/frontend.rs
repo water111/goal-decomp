@@ -187,7 +187,7 @@ impl<'a> FileCompiler<'a> {
         self.current.function.segment = TOP_LEVEL_SEGMENT;
         let mut body = it(code);
         let decl = self.declarations(&mut body, MAIN_SEGMENT)?;
-        if decl.inline.is_some() || decl.asm_func || decl.no_gp || decl.stack_reg {
+        if decl.inline.is_some() || decl.asm_func || decl.interrupt || decl.no_gp || decl.stack_reg {
             return Err(code.err("only segment can be declared at file scope"));
         }
         self.default_segment = decl.segment;
@@ -1944,13 +1944,16 @@ impl<'a> FileCompiler<'a> {
         if dst == src {
             return Ok(true);
         }
-        let is_integer = |ty| {
-            matches!(
-                self.specs.get(ty).base,
-                sym!("int") | sym!("uint") | sym!("int128") | sym!("uint128")
-            )
-        };
-        Ok(is_integer(dst) && is_integer(src))
+        // A bare function carries no signature to check (e.g. a stub installed
+        // in a method slot). Two typed functions must match above.
+        if self.specs.get(dst).base == sym!("function") {
+            return Ok(src == self.ty("function"));
+        }
+        // Enums and bit-fields use the same stores as their underlying integers.
+        Ok(matches!(
+            (self.numeric_mode(dst)?, self.numeric_mode(src)?),
+            (Some(MathMode::Int | MathMode::Uint), Some(MathMode::Int | MathMode::Uint))
+        ))
     }
 
     pub(crate) fn typespec_matches(&mut self, expected: TypeSpecId, actual: TypeSpecId) -> Result<bool, Error> {
@@ -2334,6 +2337,7 @@ impl<'a> FileCompiler<'a> {
                         continue;
                     }
                     sym!("asm-func") => &mut declarations.asm_func,
+                    sym!("interrupt-func") => &mut declarations.interrupt,
                     sym!("no-gp") => &mut declarations.no_gp,
                     sym!("stack-reg") => &mut declarations.stack_reg,
                     _ => return Err(key.err("unsupported declaration")),
@@ -2457,10 +2461,11 @@ impl<'a> FileCompiler<'a> {
         if !lambda.params.keywords.is_empty() {
             return Err(form.err("immediately applied lambdas do not support &key"));
         }
-        if lambda.declarations.asm_func || lambda.declarations.no_gp {
+        let decl = &lambda.declarations;
+        if decl.asm_func || decl.interrupt || decl.no_gp {
             return Err(form.err("unexpected function declaration in let"));
         }
-        let stack = lambda.declarations.stack_reg;
+        let stack = decl.stack_reg;
         let mut scope = Scope::new();
         for (i, (name, ty)) in lambda.params.all.into_iter().enumerate() {
             let arg = args.next_e(&self.goos.heap)?;
@@ -2505,7 +2510,11 @@ impl<'a> FileCompiler<'a> {
 
     /// Compile a lambda as a separate function.
     fn lower(&mut self, mut lambda: Lambda, form: Object) -> Result<Val, Error> {
-        if lambda.declarations.inline.is_some() {
+        let decl = &lambda.declarations;
+        if decl.interrupt && (decl.asm_func || decl.inline.is_some()) {
+            return Err(form.err("interrupt-func requires a standalone function with a stack frame"));
+        }
+        if decl.inline.is_some() {
             if !lambda.params.keywords.is_empty() {
                 return Err(form.err("inline functions do not support &key"));
             }
@@ -2547,6 +2556,7 @@ impl<'a> FileCompiler<'a> {
             return Err(form.err("stack-reg requires a let binding"));
         }
         self.current.function.asm = lambda.declarations.asm_func;
+        self.current.function.interrupt = lambda.declarations.interrupt;
         self.current.function.no_gp = lambda.declarations.no_gp;
         self.current.function.segment = lambda.declarations.segment;
         self.current.function.name = lambda.name;

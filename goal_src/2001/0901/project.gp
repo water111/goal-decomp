@@ -60,4 +60,12 @@
     ("display-h" "gs" "timer-h" "dma-bucket")
     ("texture-h" "file-io" "types-h" "gs")
     ("math-camera-h" "matrix-h" "quaternion-h")
-    ("math-camera" "math-camera-h" "vector" "quaternion" "transform-h" "pad")))
+    ("math-camera" "math-camera-h" "vector" "quaternion" "transform-h" "pad")
+    ("font-h" "math-camera-h" "texture-h" "dma-buffer" "math")
+    ("decomp-h" kernel)
+    ("display" "display-h" "timer" "font-h" "vu1-user-h"))
+  ("connect" "display-h" "types-h")
+  (library ui
+    ("text-h" kernel))
+  (library game
+    ("settings-h" "connect")))

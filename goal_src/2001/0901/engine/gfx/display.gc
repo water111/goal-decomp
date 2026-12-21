@@ -1,0 +1,337 @@
+(defconstant DMA_BUFFER_GLOBAL_SIZE (- (* 2 1024 1024) (* 160 1024)))
+(defconstant DMA_BUFFER_DEBUG_SIZE (* 8 1024 1024))
+
+(defun get-current-time ()
+  "Get the current in-game time in time-frames."
+  (-> *display* game-frame-counter))
+
+(defmethod time-ratio-set! ((this display) (ratio float))
+  "adjust the game rate if we are lagging. ratio is the number of vsyncs it took to
+   render one frame. Ideally 1."
+  ;; limit to 4 to avoid dt's getting too large.
+  (set! ratio (min ratio 4.0))
+  (set! (-> this time-ratio) ratio)
+  (set! (-> this seconds-per-frame) (* (/ 1.0 NTSC_FRAMES_PER_SECOND) ratio))
+  (set! (-> this frames-per-second) (* NTSC_FRAMES_PER_SECOND (/ 1.0 ratio)))
+  (-> this time-ratio))
+
+(defun set-display-env ((obj display-env) (psm int) (w int) (h int) (dx int) (dy int) (fbp int))
+  "Set up the display environment, which controls how the framebuffer is displayed on screen.
+   Uses interlaced PSMCT32."
+  (set! (-> obj pmode) (new 'static 'gs-pmode :en2 1 :mmod 1 :amod 1))
+  (set! (-> obj smode2) (new 'static 'gs-smode2 :int 1 :ffmd 1))
+  (set! (-> obj dspfb) (new 'static 'gs-display-fb :fbp fbp :fbw (/ w PSMCT32_PAGE_WIDTH) :psm psm))
+  (set! (-> obj display)
+        (new 'static 'gs-display
+             :dw (1- 2560)
+             :magh (1- (/ (+ 2560 w -1) w))
+             :dh (1- (* h 2))
+             :dx (+ #x28c (* dx (/ 2560 w)))
+             :dy (+ 50 dy)))
+  (set! (-> obj bgcolor) 0)
+  obj)
+
+(defun set-draw-env ((obj draw-env) (psm int) (w int) (h int) (ztest int) (zpsm int) (fbp int))
+  "Set up the draw environment, which has basic GS settings for rendering.
+   These are the settings that generally remain the same between primitives, like framebuffer address, etc."
+  ;; set up rendering destination as the framebuffer
+  (set! (-> obj frame1addr) (gs-reg frame-1))
+  (set! (-> obj frame1)
+        (new 'static 'gs-frame :fbp fbp :psm (logand psm #xf) :fbw (/ w PSMCT32_PAGE_WIDTH)))
+
+  ;; dither
+  (set! (-> obj dtheaddr) (gs-reg dthe))
+  (if (zero? (logand psm 2))
+      (set! (-> obj dthe) 0)
+      (set! (-> obj dthe) 1))
+
+  ;; zbuffer and ztest
+  (set! (-> obj zbuf1addr) (gs-reg zbuf-1))
+  (set! (-> obj zbuf1)
+        (new 'static 'gs-zbuf :zmsk (if (zero? ztest) 1 0) :zbp Z_BUFFER :psm (logand zpsm #xf)))
+  (set! (-> obj test1addr) (gs-reg test-1))
+  (if (zero? ztest)
+      (set! (-> obj test1) 0)
+      (set! (-> obj test1) (new 'static 'gs-test :zte 1 :ztst ztest)))
+
+  ;; offset into the GS coordinate system
+  (set! (-> obj xyoffset1addr) (gs-reg xyoffset-1))
+  (set! (-> obj xyoffset1)
+        (new 'static 'gs-xy-offset :ofy (* (-> *video-parms* screen-miny) 16) :ofx (* SCREEN_MINX 16)))
+
+  ;; Built-in polygon scissoring by GS
+  (set! (-> obj scissor1addr) (gs-reg scissor-1))
+  (set! (-> obj scissor1) (new 'static 'gs-scissor :scay1 (1- h) :scax1 (1- w)))
+
+  (set! (-> obj prmodecontaddr) (gs-reg prmodecont))
+  (set! (-> obj prmodecont) 1)
+  (set! (-> obj colclampaddr) (gs-reg colclamp))
+  (set! (-> obj colclamp) 1)
+  obj)
+
+(defun set-draw-env-offset ((obj draw-env) (cx int) (cy int) (hoff int))
+  "Update the draw-env's offset. Set hoff to apply half-pixel-offset for interlaced rendering."
+  (set! (-> obj xyoffset1)
+        (new 'static 'gs-xy-offset
+             :ofy (+ (* (- cy (/ (1+ (-> obj scissor1 scay1)) 2)) 16) (if (zero? hoff) 0 8))
+             :ofx (* (- cx (/ (1+ (-> obj scissor1 scax1)) 2)) 16)))
+  obj)
+
+(defun put-display-alpha-env ((obj display-env))
+  "Update the first display circuit."
+  (let ((gs *gs-bank*))
+    (set! (-> gs dspfb1) (-> obj dspfb))
+    (set! (-> gs display1) (-> obj display))))
+
+(defun set-display ((obj display) (psm int) (w int) (h int) (ztest int) (zpsm int))
+  "Set up the display, building display and draw envs and resetting the clock."
+  (set-gif-tag (&-> obj gif-tag0) (new 'static 'gif-tag :nloop 8 :nreg 1 :eop 1) (gs-reg ad))
+  (set! (-> obj gif-tag1) (-> obj gif-tag0))
+  (set! (-> obj gif-tag2) (-> obj gif-tag0))
+  (set-display-env (-> obj display-env0) psm w h
+                   (-> *video-parms* display-dx) (-> *video-parms* display-dy) FRAME_BUFFER_0)
+  (set-display-env (-> obj display-env1) psm w h
+                   (-> *video-parms* display-dx) (-> *video-parms* display-dy) FRAME_BUFFER_1)
+  (set-draw-env (-> obj draw0) psm w h ztest zpsm FRAME_BUFFER_1)
+  (set-draw-env (-> obj draw1) psm w h ztest zpsm FRAME_BUFFER_0)
+
+  (set! (-> obj game-frame-counter) (seconds 1000))
+  (set! (-> obj real-frame-counter) (seconds 1000))
+  obj)
+
+(defun set-display2 ((obj display) (psm int) (w int) (h int) (ztest int) (zpsm int))
+  "Re-set-up the display and draw envs."
+  (set-display-env (-> obj display-env0) psm w h
+                   (-> *video-parms* display-dx) (-> *video-parms* display-dy) FRAME_BUFFER_0)
+  (set-display-env (-> obj display-env1) psm w h
+                   (-> *video-parms* display-dx) (-> *video-parms* display-dy) FRAME_BUFFER_1)
+  (set-draw-env (-> obj draw0) psm w h ztest zpsm FRAME_BUFFER_1)
+  (set-draw-env (-> obj draw1) psm w h ztest zpsm FRAME_BUFFER_0)
+  obj)
+
+(defun allocate-dma-buffers ((obj display))
+  "Allocate pair of DMA buffers for double-buffered rendering.
+   These go in frames 0 and 1."
+  (when (zero? (the int (-> obj frames 0 frame vu1-buf)))
+    ;; VU1-buf is used for bucket linking and setup. This naming may be a leftover
+    (set! (-> obj frames 0 frame vu1-buf) (new 'global 'dma-buffer 10000))
+    (set! (-> obj frames 1 frame vu1-buf) (new 'global 'dma-buffer 10000))
+    ;; General rendering goes in the global-buf.
+    (set! (-> obj frames 0 frame global-buf) (new 'global 'dma-buffer DMA_BUFFER_GLOBAL_SIZE))
+    (set! (-> obj frames 1 frame global-buf) (new 'global 'dma-buffer DMA_BUFFER_GLOBAL_SIZE))
+    ;; Debug drawing
+    (when *debug-segment*
+      (set! (-> obj frames 0 frame debug-buf) (new 'debug 'dma-buffer DMA_BUFFER_DEBUG_SIZE))
+      (set! (-> obj frames 1 frame debug-buf) (new 'debug 'dma-buffer DMA_BUFFER_DEBUG_SIZE))))
+  obj)
+
+(define *font-context* (new 'global 'font-context *font-default-matrix* 0 24))
+(define *pause-context*
+  (new 'global 'font-context *font-default-matrix* SCREEN_HX 170 :color (font-color red)))
+
+(defmethod add-band ((bar profile-bar) (name symbol) (color rgba))
+  "Add a profile band at the current time."
+  (declare (segment debug))
+  (when *debug-segment*
+    (let ((frame (-> bar data (-> bar profile-frame-count))))
+      (+! (-> bar profile-frame-count) 1)
+      (set! (-> frame name) name)
+      (set! (-> frame time-stamp) (timer-count *timer-profile*))
+      (set! (-> frame color) color)
+      frame)))
+
+(defmethod reset ((bar profile-bar))
+  (declare (segment debug))
+  (set! (-> bar profile-frame-count) 0)
+  (add-band bar 'start *profile-gap-color*)
+  bar)
+
+(defmethod end-band ((bar profile-bar) (name symbol) (color rgba))
+  "Fill out the bar to the end of the frame."
+  (declare (segment debug))
+  (let ((frame (-> bar data (-> bar profile-frame-count))))
+    (+! (-> bar profile-frame-count) 1)
+    (set! (-> frame name) name)
+    (set! (-> frame time-stamp) *ticks-per-frame*)
+    (set! (-> frame color) color)
+    frame))
+
+(define *profile-x* (- SCREEN_CX 240))
+(define *profile-y* (+ (-> *video-parms* screen-miny) 8))
+(define *profile-w* 416)
+(define *profile-h* 8)
+(define *profile-ticks* #f)
+
+(defmethod draw ((bar profile-bar) (buf dma-buffer) (offy int))
+  "Draw one row of the profiler and print the peak at the right."
+  (declare (segment debug))
+  (let ((height (scale-screen-y 8)))
+    (set! *profile-y* (+ (-> *video-parms* screen-miny) height))
+    (set! *profile-h* height))
+
+  (let ((i 1)
+        (count (-> bar profile-frame-count))
+        (left (* *profile-x* 16))
+        (max-time 0)
+        (cache (new 'static 'inline-array uint32 2))
+        (y (scale-screen-y offy)))
+    ;; One tag, two quadwords for each sprite after the start marker.
+    (dma-buffer-add-cnt-vif2 buf (1- (* count 2))
+      (new 'static 'vif-tag :cmd (vif-tag-type nop))
+      (new 'static 'vif-tag :cmd (vif-tag-type direct) :imm (1- (* count 2))))
+    (dma-buffer-add-gif-tag buf
+      (new 'static 'gif-tag :flg (gif-flag reg-list) :nreg 4 :eop 1 :nloop (1- count))
+      (gs-reg-list prim rgbaq xyzf2 xyzf2))
+    (while (< i count)
+      (let ((frame (-> bar data i)))
+        (dma-buffer-add-uint64 buf
+          (new 'static 'gs-prim :prim (gs-prim-type sprite) :abe 1)
+          (-> frame color)
+          (new 'static 'gs-xyzf :z #x3fffff :x left :y (* (+ *profile-y* y) 16)))
+        (unless (eq? (-> frame name) 'end-draw)
+          (set! max-time (-> frame time-stamp)))
+        (set! left (* (+ *profile-x* (/ (* (-> frame time-stamp) *profile-w*) *ticks-per-frame*)) 16))
+        (dma-buffer-add-uint64 buf
+          (new 'static 'gs-xyzf :z #x3fffff :x left :y (* (+ *profile-y* y *profile-h*) 16))))
+      (+! i 1))
+
+    ;; Hold the peak for a quarter second so we can read it.
+    (when (or (> (- (-> *display* real-frame-counter) (-> bar cache-time)) (seconds 0.25))
+              (>= max-time (-> cache (/ offy 10))))
+      (set! (-> cache (/ offy 10)) max-time)
+      (set! (-> bar cache-time) (-> *display* real-frame-counter)))
+
+    (if *profile-ticks*
+        (draw-string-xy (str-format "~5D" (-> cache (/ offy 10))) buf 488 (+ 8 offy)
+                        :flags (font-flags shadow right))
+        (let ((val (/ (* (the float (-> cache (/ offy 10))) 104.0) (the float *ticks-per-frame*))))
+          (draw-string-xy (str-format "~5,,2f" val) buf 488 (+ 8 offy)
+                          :flags (font-flags shadow right)
+                          :color (if (>= val 100.0) (font-color red) (font-color default)))))
+    (none)))
+
+(when (not *debug-segment*)
+  (set! (method profile-bar add-band) nothing)
+  (set! (method profile-bar end-band) nothing)
+  (set! (method profile-bar reset) nothing)
+  (set! (method profile-bar draw) nothing))
+
+;; Clamp to the screen before converting to sixteenths of a pixel.
+(defmacro clip-x (x)
+  `(minmax ,x SCREEN_MINX SCREEN_MAXX))
+
+(defmacro clip-y (y)
+  `(minmax ,y (-> *video-parms* screen-miny) (-> *video-parms* screen-maxy)))
+
+(defun draw-sprite2d-xy ((buf dma-buffer) (x int) (y int) (w int) (h int) (color rgba))
+  "Draw a flat colored rectangle."
+  (let ((context (new 'stack 'draw-context x y w h color)))
+    (let ((x (clip-x (+ (-> context orgx) SCREEN_MINX)))
+          (y (clip-y (+ (-> context orgy) (-> *video-parms* screen-miny))))
+          (width (-> context width))
+          (height (-> context height)))
+      (with-cnt-vif-block (buf)
+        (dma-buffer-add-gif-tag buf
+          (new 'static 'gif-tag :eop 1 :nloop 1 :nreg 4 :flg (gif-flag reg-list))
+          (gs-reg-list prim rgbaq xyzf2 xyzf2))
+        (dma-buffer-add-uint64 buf
+          (new 'static 'gs-prim :prim (gs-prim-type sprite) :abe 1)
+          (-> context color 0)
+          (new 'static 'gs-xyzf :z #x3fffff :x (* x 16) :y (* y 16))
+          (new 'static 'gs-xyzf :z #x3fffff :x (* (clip-x (+ x width)) 16)
+               :y (* (clip-y (+ y height)) 16)))))))
+
+(defun draw-quad2d ((buf dma-buffer) (context draw-context))
+  "Draw a strip with a color at each corner."
+  (let ((x (clip-x (+ (-> context orgx) SCREEN_MINX)))
+        (y (clip-y (+ (-> context orgy) (-> *video-parms* screen-miny))))
+        (width (-> context width))
+        (height (-> context height)))
+    (with-cnt-vif-block (buf)
+      (dma-buffer-add-gif-tag buf
+        (new 'static 'gif-tag :eop 1 :nloop 1 :nreg 9 :flg (gif-flag reg-list))
+        (gs-reg-list prim rgbaq xyzf2 rgbaq xyzf2 rgbaq xyzf2 rgbaq xyzf2))
+      (dma-buffer-add-uint64 buf
+        (new 'static 'gs-prim :prim (gs-prim-type tri-strip) :abe 1 :iip 1)
+        (-> context color 0)
+        (new 'static 'gs-xyzf :x (* x 16) :y (* y 16))
+        (-> context color 1)
+        (new 'static 'gs-xyzf :x (* (clip-x (+ x width)) 16) :y (* y 16))
+        (-> context color 2)
+        (new 'static 'gs-xyzf :x (* x 16) :y (* (clip-y (+ y height)) 16))
+        (-> context color 3)
+        (new 'static 'gs-xyzf :x (* (clip-x (+ x width)) 16) :y (* (clip-y (+ y height)) 16))
+        0))))
+
+(defun screen-gradient ((buf dma-buffer) (c1 rgba) (c2 rgba) (c3 rgba) (c4 rgba))
+  "Fill the screen with a four corner gradient."
+  (let ((context (new 'stack 'draw-context 0 0 SCREEN_SX NTSC_SCREEN_SY (static-rgba 0 0 0 0))))
+    (set! (-> context color 0) c1)
+    (set! (-> context color 1) c2)
+    (set! (-> context color 2) c3)
+    (set! (-> context color 3) c4)
+    (draw-quad2d buf context)))
+
+(defun vif1-handler-debug ()
+  "Give each VU1 user a band on the second profile bar."
+  (declare (interrupt-func))
+  (let ((color (/ (* 128 (-> (calc-frame *display*) profile-bar 1 profile-frame-count)) *num-vu1-user*))
+        (green (* 64 (logand (-> (calc-frame *display*) profile-bar 1 profile-frame-count) 3))))
+    (add-band (-> (calc-frame *display*) profile-bar 1) 'end-calc
+               (new 'static 'rgba :a #x80 :r color :b (- 128 color) :g green)))
+  (set! (-> *vif1-bank* mark) 0)
+  (set! (-> *vif1-bank* fbrst) (new 'static 'vif-fbrst :stc 1))
+  0)
+
+(defun vif1-handler ()
+  "Clear the mark and restart VIF1."
+  (declare (interrupt-func))
+  (set! (-> *vif1-bank* mark) 0)
+  (set! (-> *vif1-bank* fbrst) (new 'static 'vif-fbrst :stc 1))
+  0)
+
+(install-handler (interrupt vif1) (if *debug-segment* vif1-handler-debug vif1-handler))
+
+(when #f
+  (define *vblank-counter* 0)
+  (defun vblank-handler ()
+    (declare (interrupt-func))
+    (+! *vblank-counter* 1)
+    0)
+  (install-handler (interrupt vbof) vblank-handler))
+
+(define *oddeven* 0)
+
+(defun set-display-gs-state ((buf dma-buffer) (page int) (width int) (height int) (mask int) (psm gs-psm))
+  "Draw into a texture with the origin at the top left."
+  (let ((fbw (ash (+ width 63) -6)))
+    (dma-buffer-add-gs-set buf
+      :scissor-1  (new 'static 'gs-scissor :scay1 (1- height) :scax1 (1- width))
+      :xyoffset-1 (new 'static 'gs-xy-offset :ofx 0 :ofy 0)
+      :frame-1    (new 'static 'gs-frame :fbmsk mask :psm psm :fbw fbw :fbp page)
+      :test-1     *gs-atest-always*
+      :texa       (new 'static 'gs-texa :ta0 #x80 :ta1 #x80)
+      :zbuf-1     *gs-zbuf-off*
+      :texflush   0))
+  buf)
+
+(defun reset-display-gs-state ((obj display) (buf dma-buffer) (odd-even int))
+  "Back to the screen. Offset alternate fields by half a pixel."
+  (let* ((on-screen (-> obj on-screen))
+         (offset (* odd-even 8))
+         (fbp (-> obj frames on-screen draw frame1 fbp)))
+    (dma-buffer-add-gs-set buf
+      :scissor-1  (new 'static 'gs-scissor :scax1 (1- SCREEN_SX) :scay1 (-> *video-parms* screen-masky))
+      :xyoffset-1 (new 'static 'gs-xy-offset :ofy (+ (* (-> *video-parms* screen-miny) 16) offset)
+                       :ofx (* SCREEN_MINX 16))
+      :frame-1    (new 'static 'gs-frame :fbmsk 0 :psm (gs-psm ct32) :fbw SCREEN_PAGES_WIDE :fbp fbp)
+      :test-1     *gs-atest-default*
+      :texa       (new 'static 'gs-texa :ta1 #x80)
+      :zbuf-1     *gs-zbuf-on*
+      :texflush   0))
+  obj)
+
+(define *vu0-dma-list* (new 'global 'dma-buffer 4096))
+(define *display*
+  (new 'global 'display (gs-psm ct32) SCREEN_SX PAL_SCREEN_SY (gs-ztest gequal) (gs-psm mz24)))
+(allocate-dma-buffers *display*)

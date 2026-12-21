@@ -310,13 +310,20 @@ impl FileCompiler<'_> {
         } else {
             None
         };
-        let key = DefKey::Type(ty.name);
-        self.defs.define_type(ty, name.span_e()?)?;
+        // A header can supply the layout with :c-type before a later file
+        // creates the runtime type. Keep the original definition in that case.
+        if let Some(previous) = self.defs.try_lookup_type(id, name.span) {
+            if !previous.scheme_equal(&ty, &self.goos.heap) {
+                return Err(name.err("type differs from its previous definition"));
+            }
+        } else {
+            self.defs.define_type(ty, name.span_e()?)?;
+            if let Some(doc) = opts.documentation {
+                self.defs.document(DefKey::Type(id), doc);
+            }
+        }
         if let Some(method) = inspector {
             self.defmethod(it(method), name, crate::DEBUG_SEGMENT, true)?;
-        }
-        if let Some(doc) = opts.documentation {
-            self.defs.document(key, doc);
         }
         Ok(())
     }
@@ -329,6 +336,7 @@ impl FileCompiler<'_> {
         let format = symbol(self.goos.st.intern("format"));
         let deref = symbol(self.goos.st.intern("->"));
         let quote = symbol(self.goos.st.intern("quote"));
+        let as_process = symbol(self.goos.st.intern("as-process"));
         let stream = symbol(sym!("#t"));
         let heap = &mut self.goos.heap;
         let param = heap.alloc_list(&[this, name], at);
@@ -350,6 +358,7 @@ impl FileCompiler<'_> {
             }
             let field_name = self.goos.st.lookup(id);
             let base = self.specs.get(spec).base;
+            let mut value = heap.alloc_list(&[deref, this, symbol(id)], at);
             let text = if let Some(array) = array {
                 let len = match array {
                     Array::Constant(n) => n,
@@ -362,17 +371,21 @@ impl FileCompiler<'_> {
                 } else {
                     self.defs.try_lookup_type_or_parent(base, None)?
                 };
-                let value = info.and_then(|t| t.kind.value_type());
+                let value_type = info.and_then(|t| t.kind.value_type());
                 let unboxed = matches!(info.map(|t| &t.kind), Some(TypeKind::Structure(s)) if s.tag_offset == 0);
                 let directive = match print_as {
                     Some(sym!("hex")) => "#x~X".into(),
                     Some(sym!("meters")) => "(meters ~m)".into(),
                     Some(sym!("deg")) => "(deg ~r)".into(),
                     Some(sym!("seconds")) => "(seconds ~e)".into(),
+                    Some(sym!("ppointer")) => {
+                        value = heap.alloc_list(&[as_process, value], at);
+                        "~A".into()
+                    }
                     Some(other) => format!("~`{}`P", self.goos.st.lookup(other)),
                     None if self.defs.is_subtype(base, sym!("pointer"))? => "#x~X".into(),
-                    None if value.is_some_and(|v| v.fpr) => "~f".into(),
-                    None if value.is_some_and(|v| v.integer) => "~D".into(),
+                    None if value_type.is_some_and(|v| v.fpr) => "~f".into(),
+                    None if value_type.is_some_and(|v| v.integer) => "~D".into(),
                     None if inline || unboxed => {
                         format!("#<{} @ #x~X>", self.goos.st.lookup(base))
                     }
@@ -381,7 +394,6 @@ impl FileCompiler<'_> {
                 format!("~T{field_name}: {directive}~%")
             };
             let text = heap.alloc_string(text, at);
-            let value = heap.alloc_list(&[deref, this, symbol(id)], at);
             method.push(heap.alloc_list(&[format, stream, text, value], at));
             Ok(())
         };
@@ -814,45 +826,60 @@ impl FileCompiler<'_> {
             }
             _ => return self.constant_u32(spec),
         };
-        let name = first.symi_e()?;
-        let mut field = s
-            .fields
+        let field = Self::path_field(s, first)?;
+        self.field_offset(field, path)
+    }
+
+    /// Offsets used by loads and stores are relative to the tagged GOAL pointer.
+    /// An overlay uses the same field path relative to the start of storage.
+    pub(crate) fn offset_of(&mut self, mut args: ListIterator) -> Result<i64, Error> {
+        let spec = args.next_e(&self.goos.heap)?;
+        let ty = self.parse_typespec(spec)?;
+        let ty = self.defs.lookup_type(&self.goos.st, self.specs.get(ty).base, spec.span_e()?)?;
+        let TypeKind::Structure(s) = &ty.kind else {
+            return Err(spec.err("expected a structure type"));
+        };
+        let tag = s.tag_offset;
+        let field = Self::path_field(s, args.next_e(&self.goos.heap)?)?;
+        Ok(i64::from(self.field_offset(field, args)?) - i64::from(tag))
+    }
+
+    fn path_field(s: &StructureType, key: Object) -> Result<Field, Error> {
+        let name = key.symi_e()?;
+        s.fields
             .iter()
             .find(|f| f.name == name)
-            .ok_or_else(|| first.err("unknown overlay field"))?
-            .clone();
+            .cloned()
+            .ok_or_else(|| key.err("unknown field"))
+    }
+
+    fn field_offset(&mut self, mut field: Field, mut path: ListIterator) -> Result<u32, Error> {
         let mut offset = field.offset;
         while let Some(step) = path.next(&self.goos.heap) {
             let step = step?;
             let delta = if let Some(array) = field.array.take() {
                 let index = self.constant_u32(step)?;
                 if matches!(array, Array::Constant(n) if index >= n) {
-                    return Err(step.err("overlay array index out of bounds"));
+                    return Err(step.err("array index out of bounds"));
                 }
                 index
                     .checked_mul(self.field_layout(field.ty, field.inline, step)?.stride)
                     .ok_or_else(|| step.err("array index overflow"))?
             } else if field.inline {
-                let name = step.symi_e()?;
                 let t = self
                     .defs
                     .lookup_type(&self.goos.st, self.specs.get(field.ty).base, step.span_e()?)?;
                 let TypeKind::Structure(sub) = &t.kind else {
                     return Err(step.err("expected inline structure"));
                 };
-                field = sub
-                    .fields
-                    .iter()
-                    .find(|f| f.name == name)
-                    .ok_or_else(|| step.err("unknown subfield"))?
-                    .clone();
+                field = Self::path_field(sub, step)?;
                 field.offset
             } else {
                 return Err(step.err("expected array or inline field"));
             };
             offset = offset
                 .checked_add(delta)
-                .ok_or_else(|| step.err("overlay offset overflow"))?;
+                .ok_or_else(|| step.err("field offset overflow"))?;
         }
         Ok(offset)
     }

@@ -76,6 +76,7 @@ pub struct LambdaDeclarations {
     pub segment: usize,
     pub inline: Option<InlineMode>,
     pub asm_func: bool,
+    pub interrupt: bool,
     pub no_gp: bool,
     pub stack_reg: bool,
 }

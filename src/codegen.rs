@@ -12,7 +12,7 @@ use crate::ir::{
 };
 use crate::objectfile::*;
 use crate::regalloc::*;
-use crate::type_system::{BASIC_ALIGNMENT, OBJECT_METHOD_COUNT, PAIR_TAG_OFFSET};
+use crate::type_system::{BASIC_ALIGNMENT, BASIC_TAG_OFFSET, OBJECT_METHOD_COUNT, PAIR_TAG_OFFSET};
 
 impl Ir {
     fn reg_info(&self, ops: &OpcodeTable, in_delay_slot: bool) -> Result<RaInstruction, String> {
@@ -425,6 +425,7 @@ struct StackFrame {
     size: i16,
     save_ra: bool,
     save_fp: bool,
+    s7_slot: Option<i16>,
     saved: u64,
     gpr_base: i16,
     fpr_base: i16,
@@ -438,16 +439,20 @@ impl StackFrame {
         if function.asm {
             return Ok(Self::default());
         }
-        let save_ra = function.code.iter().any(Ir::is_call);
+        let save_ra = function.interrupt || function.code.iter().any(Ir::is_call);
         let save_fp = function
             .code
             .iter()
             .any(|ir| matches!(ir, Ir::Float(..) | Ir::Integer(..) | Ir::Static(..)));
-        let gpr_base = if function.local_bytes > 0 || save_ra || save_fp || saved != 0 {
+        let mut gpr_base = if function.local_bytes > 0 || save_ra || save_fp || saved != 0 {
             (STACK_HEADER_SIZE + function.local_bytes).next_multiple_of(STACK_ALIGNMENT)
         } else {
             0
         };
+        let s7_slot = function.interrupt.then_some(gpr_base);
+        if function.interrupt {
+            gpr_base += Self::GPR_SIZE;
+        }
         let fpr_base = gpr_base + (saved as u32).count_ones() * Self::GPR_SIZE;
         let size = fpr_base + (saved >> 32).count_ones() * Self::FPR_SIZE;
         // Both stack adjustments and all frame offsets must fit signed immediates.
@@ -457,6 +462,7 @@ impl StackFrame {
             size,
             save_ra,
             save_fp,
+            s7_slot: s7_slot.map(|offset| offset as i16),
             saved,
             gpr_base: gpr_base as i16,
             fpr_base: fpr_base as i16,
@@ -559,6 +565,7 @@ impl Codegen {
 
     fn prologue(&self, seg: &mut SegmentBuilder, frame: &StackFrame) -> Result<(), String> {
         use Operand::Immediate as Imm;
+        let entry = seg.offset();
         if frame.size != 0 {
             self.emit(seg, Opcode::Daddiu, &[reg(Gpr::SP), reg(Gpr::SP), Imm(Immediate::I16(-frame.size))])?;
         }
@@ -567,6 +574,22 @@ impl Codegen {
         }
         if frame.save_fp {
             self.emit(seg, Opcode::Sd, &[reg(Gpr::FP), Imm(Immediate::AddrOffsetI16(8)), reg(Gpr::SP)])?;
+        }
+        if let Some(offset) = frame.s7_slot {
+            // Interrupts enter without t9 or the GOAL symbol table. Get the PC
+            // from bal and follow function -> type -> symbol to recover s7.
+            let slot = Imm(Immediate::AddrOffsetI16(offset));
+            self.emit(seg, Opcode::Sd, &[reg(Gpr::S7), slot, reg(Gpr::SP)])?;
+            self.emit(seg, Opcode::Bgezal, &[reg(Gpr::R0), Imm(Immediate::BranchTarget(1))])?;
+            seg.segment.data.extend_from_slice(&[0; 4]); // nop in the delay slot
+            let delta = (seg.offset() - entry) as i16;
+            self.emit(seg, Opcode::Daddiu, &[reg(Gpr::FP), reg(Gpr::RA), Imm(Immediate::I16(-delta))])?;
+            let type_tag = Imm(Immediate::AddrOffsetI16(-i16::from(BASIC_TAG_OFFSET)));
+            self.emit(seg, Opcode::Lw, &[reg(Gpr::S7), type_tag, reg(Gpr::FP)])?;
+            self.emit(seg, Opcode::Lw, &[reg(Gpr::S7), Imm(Immediate::AddrOffsetI16(0)), reg(Gpr::S7)])?;
+            // The function symbol is two symbols past #f.
+            self.emit(seg, Opcode::Daddiu, &[reg(Gpr::S7), reg(Gpr::S7), Imm(Immediate::I16(-16))])?;
+        } else if frame.save_fp {
             self.emit(seg, Opcode::Or, &[reg(Gpr::FP), reg(Gpr::T9), reg(Gpr::R0)])?;
         }
         for (r, offset) in frame.gprs() {
@@ -591,6 +614,12 @@ impl Codegen {
         }
         for (r, offset) in frame.gprs().rev() {
             self.emit(seg, Opcode::Lq, &[reg(r), Imm(Immediate::AddrOffsetI16(offset)), reg(Gpr::SP)])?;
+        }
+        if let Some(offset) = frame.s7_slot {
+            let slot = Imm(Immediate::AddrOffsetI16(offset));
+            self.emit(seg, Opcode::Ld, &[reg(Gpr::S7), slot, reg(Gpr::SP)])?;
+            self.emit(seg, Opcode::Syncl, &[])?;
+            self.emit(seg, Opcode::Ei, &[])?;
         }
         self.emit(seg, Opcode::Jr, &[reg(Gpr::RA)])?;
         if frame.size != 0 {
@@ -765,7 +794,7 @@ impl Codegen {
                 .instructions
                 .iter()
                 .any(|inst| !inst.eliminated && matches!(inst.dst, Some(Register::Gpr(Gpr::FP))));
-            if frame.save_fp || writes_gp {
+            if frame.save_fp || frame.s7_slot.is_some() || writes_gp {
                 return Err("function declared no-gp would overwrite gp".into());
             }
         }
