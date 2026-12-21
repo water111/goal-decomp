@@ -406,7 +406,7 @@
   `(set! ,mask (logior ,mask (process-mask ,@flags))))
 
 (defmacro process-mask-clear! (mask &rest flags)
-  `(set! ,mask (logand (lognot (process-mask ,@flags)) ,mask)))
+  `(logclear! ,mask (process-mask ,@flags)))
 
 (defmacro process-stack-used (proc)
   `(- (the int (-> ,proc top-thread stack-top))

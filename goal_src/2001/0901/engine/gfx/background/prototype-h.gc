@@ -1,0 +1,80 @@
+(deftype-extern drawable-inline-array-collide-fragment drawable-inline-array)
+
+(deftype prototype-bucket (basic)
+  ((name          string)
+   (flags         uint32)
+   (in-level      uint16)
+   (utextures     uint16)
+   (geometry      drawable 4)
+   (dists         vector :inline #t)
+   (rdists        vector :inline #t)
+   (next          uint32 4)
+   (count         uint16 4)
+   (near-plane    float :overlay-at (-> dists x) :print-as meters)
+   (near-stiff    float :overlay-at (-> dists y) :print-as meters)
+   (mid-plane     float :overlay-at (-> dists z) :print-as meters)
+   (far-plane     float :overlay-at (-> dists w) :print-as meters)
+   (rlength-near  float :overlay-at (-> rdists x))
+   (rlength-stiff float :overlay-at (-> rdists y))
+   (rlength-mid   float :overlay-at (-> rdists z))
+   (stiffness     float :overlay-at (-> rdists w))
+   (next-clear    uint128 :overlay-at (-> next 0))
+   (count-clear   uint64 :overlay-at (-> count 0)))
+  (:documentation
+   "Each prototype has one bucket that collects its instances. A prototype can have up to
+    four geometries (levels of detail). Lower indices are higher detail. During drawing,
+    each instance selects a geometry based on camera distance and the bucket settings, then
+    joins that geometry's linked list."))
+
+(deftype prototype-bucket-shrub (prototype-bucket)
+  ((mod-count  uint16 4)
+   (last       dma-packet 4)
+   (last-clear uint128 :overlay-at (-> last 0)))
+  (:documentation "Shrub specialization, including the tail of each instance list."))
+
+(deftype prototype-inline-array-shrub (drawable)
+  ((length int16 :offset 6)
+   (data   prototype-bucket-shrub 1 :inline #t :offset 32)
+   (pad    uint32 :print-as nothing))
+  (:documentation "All prototypes in a shrub tree."))
+
+(deftype prototype-array-shrub-info (basic)
+  ((prototype-inline-array-shrub prototype-inline-array-shrub)
+   (wind-vectors                 uint32 :print-as hex))
+  (:documentation "Shrub prototypes plus a pointer to the level's wind data."))
+
+(deftype prototype-bucket-tie (prototype-bucket)
+  ((generic-count       uint16 4)
+   (generic-next        uint32 4)
+   (frag-count          uint8 4)
+   (index-start         uint8 4)
+   (base-qw             uint16 4)
+   (envmap-rfade        float)
+   (envmap-fade-far     float)
+   (envmap-shader       adgif-shader)
+   (collide-frag        drawable-inline-array-collide-fragment)
+   (tie-colors          time-of-day-palette)
+   (data                uint32 0)
+   (color-index-qwc     uint32 0)
+   (generic-next-clear  uint128 :overlay-at (-> generic-next 0))
+   (generic-count-clear uint128 :overlay-at (-> count 0)))
+  (:documentation "Prototype for a TIE."))
+
+(make-array-class prototype-array-tie
+  (:documentation
+   "All TIE prototypes in a TIE tree. Unlike shrub, the elements are not inline.")
+  (:methods
+    (defmethod login ((this _type_)) none)))
+
+(deftype proxy-prototype-array-tie (basic)
+  ((prototype-array-tie prototype-array-tie)
+   (wind-vectors        uint32 :print-as hex))
+  (:documentation
+   "All TIE prototypes plus a pointer to the level's wind data. These are shared by the TIE
+    and shrub trees in a level."))
+
+(deftype instance (drawable)
+  ((bucket-index uint16 :offset 6)
+   (origin       matrix4h :inline #t)
+   (wind-index   uint16 :overlay-at (-> origin data 15)))
+  (:documentation "More specific instance types are defined in the TIE and shrub files."))

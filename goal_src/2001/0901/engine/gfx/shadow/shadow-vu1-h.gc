@@ -1,0 +1,1 @@
+(defun-extern shadow-vu1-init-buffer ((buf dma-buffer)) none)

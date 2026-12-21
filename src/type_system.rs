@@ -328,6 +328,7 @@ impl Type {
     }
 
     pub fn flags(&self) -> u64 {
+        // GOAL lets sizes of 64 KiB and above carry into heap-base.
         u64::from(self.flag_size())
             | (u64::from(self.heap_base) << 16)
             | ((self.methods.len() as u64) << 32)

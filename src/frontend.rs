@@ -751,11 +751,34 @@ impl<'a> FileCompiler<'a> {
             self.compile_form(heap, false)?
         };
         let ty = self.simple_val("type", ValKind::Global(name));
-        let values = vec![
+        let mut values = vec![
             self.call_arg(func.1, 0, heap_val, heap, form)?,
             self.call_arg(func.1, 1, ty, spec, form)?,
         ];
-        self.call_with_args(func, values, args, form, statement_position)
+
+        let mut args = args.into_iter();
+        let mut array_ty = None;
+        if name == sym!("array")
+            && let Some(element) = args.next()
+        {
+            let content = match self.quoted_symbol(element) {
+                Some(id) => self.global(id, element.span_e()?)?,
+                None => self.compile_form(element, false)?,
+            };
+            // Only specialize the result when the element type is known at compile time.
+            if let ValKind::Global(id) = content.kind
+                && self.defs.try_lookup_type_parent(id, element.span).is_some()
+            {
+                let ty = self.specs.simple(id);
+                array_ty = Some(self.specs.intern(name, &[ty], None));
+            }
+            values.push(self.call_arg(func.1, 2, content, element, form)?);
+        }
+        let mut result = self.call_with_args(func, values, args, form, statement_position)?;
+        if !statement_position && let Some(ty) = array_ty {
+            result.ty = ty;
+        }
+        Ok(result)
     }
 
     fn compile_cast(&mut self, op: SymId, mut args: ListIterator, form: Object) -> Result<Val, Error> {
@@ -1001,7 +1024,7 @@ impl<'a> FileCompiler<'a> {
         &mut self,
         func: (VRegId, TypeSpecId),
         mut values: Vec<VRegId>,
-        args: Vec<Object>,
+        args: impl IntoIterator<Item = Object>,
         form: Object,
         statement_position: bool,
     ) -> Result<Val, Error> {

@@ -1,0 +1,23 @@
+(deftype ocean-mid-constants (structure)
+  ((mat            matrix :inline #t)
+   (hmge-scale     vector :inline #t)
+   (inv-hmge-scale vector :inline #t)
+   (hvdf-offset    vector :inline #t)
+   (fog            vector :inline #t)
+   (fangif         qword :inline #t)
+   (stripgif       qword :inline #t)
+   (dests          vector4w :inline #t)
+   (scales         vector :inline #t)
+   (x-offsets      vector :inline #t)
+   (camera-pos     vector :inline #t)
+   (tex-table      vector 12 :inline #t))
+  (:documentation
+   "VU1 transform, fog, material, strip, and indexing templates for the mid grid."))
+
+(deftype ocean-mid-upload (structure)
+  ((indices vector4w 112 :inline #t)
+   (start   vector :inline #t))
+  (:documentation "Per-batch mid-grid transform, vertex colors, and suppression masks."))
+
+(deftype ocean-mid-work (structure)
+  ((temps vector :inline #t)))

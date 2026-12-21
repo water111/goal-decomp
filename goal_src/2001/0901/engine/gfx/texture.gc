@@ -1329,8 +1329,7 @@
 
 (defmacro with-shader-login (shader remap &rest body)
   `(when (logtest? (-> ,shader link-test) (link-test-flags needs-log-in))
-     (set! (-> ,shader link-test)
-           (logand (lognot (link-test-flags needs-log-in bit-9)) (-> ,shader link-test)))
+     (logclear! (-> ,shader link-test) (link-test-flags needs-log-in bit-9))
      ,@(if remap
            `((set! (-> ,shader texture-id) (level-remap-texture (-> ,shader texture-id))))
            '())

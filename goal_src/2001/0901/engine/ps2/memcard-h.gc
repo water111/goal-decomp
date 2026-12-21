@@ -1,0 +1,74 @@
+(defenum mc-status-code
+  (busy
+   ok
+   bad-handle
+   format-failed
+   internal-error
+   write-error
+   read-error
+   new-game
+   no-memory
+   no-card
+   no-last
+   no-format
+   no-file
+   no-save
+   no-space
+   bad-version
+   no-process
+   no-auto-save)
+  :type uint32)
+
+(deftype mc-handle (int32)
+  ())
+
+(deftype mc-slot-info (structure)
+  ((handle       mc-handle)
+   (formatted    int32)
+   (inited       int32)
+   (has-file     int8 4)
+   (last-file    int32)
+   (mem-required int32)
+   (mem-actual   int32))
+  (:pad-inline-arrays #f)
+  (:documentation
+   "Information sent from the C kernel about all the files on a memory card. Note that the
+    C kernel takes care of cleaning up all this, so in GOAL we should assume that all this
+    data is valid."))
+
+(defun-extern mc-run () none)
+(defun-extern mc-check-result () mc-status-code)
+(defun-extern mc-get-slot-info ((slot int) (info mc-slot-info)) none)
+
+(defun mc-sync ()
+  "Wait for the current memory-card read or write to finish by advancing the memory-card
+   state machine until it reports a result. Return that result. This blocks the entire game, so it is
+   intended only for debugging."
+  (let ((result (mc-status-code busy)))
+    (while (= result (mc-status-code busy))
+      (mc-run)
+      (set! result (mc-check-result)))
+    result))
+
+(defun show-mc-info ((dma-buf dma-buffer))
+  "Draw the current status of both memory-card slots."
+  (let ((info (new 'stack-no-clear 'mc-slot-info)))
+    (dotimes (slot 2)
+      (mc-get-slot-info slot info)
+      (cond
+        ((zero? (-> info handle))
+         (str-format "SLOT ~D: NO CARD~%" slot))
+        ((zero? (-> info formatted))
+         (str-format "SLOT ~D: CARD [~D] : NOT FORMATTED~%" slot (-> info handle)))
+        ((zero? (-> info inited))
+         (str-format "SLOT ~D: CARD [~D] : NO FILE [~D/~D]~%"
+                     slot (-> info handle) (-> info mem-required) (-> info mem-actual)))
+        (else
+         (str-format "SLOT ~D: CARD [~D] : " slot (-> info handle))
+         (format *temp-string* "SAVES ~D ~D ~D ~D : LAST ~D~%"
+                 (-> info has-file 0) (-> info has-file 1)
+                 (-> info has-file 2) (-> info has-file 3)
+                 (-> info last-file))))
+      (draw-string-xy *temp-string* dma-buf 32 (+ (* 12 slot) 8)
+                      :color (font-color red) :flags (font-flags shadow))))
+  (none))

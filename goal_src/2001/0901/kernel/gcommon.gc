@@ -271,7 +271,13 @@
 ;; overriding methods (where 1 defmethod has to change > 1 vtable).
 (define-extern *enable-method-set* int)
 
+(defenum kmalloc-flags
+  ((align-64 6))
+  :bit-list #t :type int32)
+
 (defun-extern malloc ((heap symbol) (size integer)) pointer)
+(defun-extern kmalloc ((heap kheap) (size int) (flags kmalloc-flags) (name string)) pointer)
+(defun-extern new-dynamic-structure ((allocation symbol) (type-to-make type) (size integer)) structure)
 (define-extern nothing function)
 (defun-extern flush-cache ((mode int)) none)
 (defun-extern gs-store-image ((packet object) (dest pointer)) object)
@@ -569,6 +575,9 @@
 
 (defmacro logior! (place value)
   `(set! ,place (logior ,place ,value)))
+
+(defmacro logclear! (place mask)
+  `(set! ,place (logand (lognot ,mask) ,place)))
 
 (defmacro logtest? (value mask)
   "Check if any bits in mask are set in value."
@@ -1035,6 +1044,22 @@
     The stride of the array is stashed in the type object itself, in heap-base.")
   (:methods
     (defmethod new ((heap symbol) (type type) (count int)) _type_)))
+
+(defmacro make-array-class (name &rest options)
+  "Define a boxed array class whose inspector prints just the array header."
+  `(begin
+     (deftype ,name (array)
+       ()
+       (:inspector #f)
+       ,@options)
+     (defmethod inspect ((this ,name))
+       (declare (segment debug))
+       (format #t "[~8x] ~A~%" this (-> this type))
+       (format #t "~Ttype: ~A~%" (-> this type))
+       (format #t "~Tlength: ~D~%" (-> this length))
+       (format #t "~Tallocated-length: ~D~%" (-> this allocated-length))
+       (format #t "~Tcontent-type: ~A~%" (-> this content-type))
+       this)))
 
 (defmacro make-inline-array-class (type-name &key (name #f))
   "Define an inline array class. The default name is the element type followed by -array."

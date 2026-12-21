@@ -1,0 +1,12 @@
+(deftype ocean-texture-constants (structure)
+  ((lights  vu-lights :inline #t)
+   (giftag  qword :inline #t)
+   (buffers vector4w :inline #t)
+   (dests   vector4w :inline #t)
+   (scales  vector :inline #t)
+   (start   vector :inline #t))
+  (:documentation "VU constants for drawing the ocean into the intermediate texture."))
+
+(deftype ocean-texture-work (structure)
+  ((sprite-tmpl dma-gif-packet :inline #t)
+   (adgif-tmpl  dma-gif-packet :inline #t)))

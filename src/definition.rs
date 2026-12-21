@@ -425,6 +425,32 @@ impl DefinitionContext<'_> {
         }
     }
 
+    /// A second deftype in this file replaces the layout for subsequent forms.
+    /// Definitions imported from another file must still agree.
+    pub fn define_deftype(
+        &mut self,
+        ty: Type,
+        at: SpanRef,
+        heap: &Heap,
+        documentation: Option<String>,
+    ) -> Result<(), Error> {
+        let key = DefKey::Type(ty.name);
+        let local = self.pending.definitions.remove(&key);
+        if local.is_none()
+            && let Some(previous) = self.try_lookup_type(ty.name, Some(at))
+        {
+            if !previous.scheme_equal(&ty, heap) {
+                return Err(at.err("type differs from its previous definition"));
+            }
+            return Ok(());
+        }
+        self.define_type(ty, at)?;
+        if let Some(doc) = documentation {
+            self.document(key, doc);
+        }
+        Ok(())
+    }
+
     pub fn define_type(&mut self, ty: Type, at: SpanRef) -> Result<(), Error> {
         self.define(ty.name, DefValue::TypeParent(ty.parent), at)?;
         self.define(ty.name, DefValue::Type(Box::new(ty)), at)

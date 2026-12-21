@@ -1,0 +1,114 @@
+(deftype-extern sparticle-launch-control basic)
+
+(deftype palette-fade-control (structure)
+  ((fade       float)
+   (actor-dist float))
+  (:align-inline #f)
+  (:documentation
+   "A world-space request to modify one of the eight palette weights. Several actors may
+    submit the same slot; set-fade! keeps the nearest request by comparing actor-dist.
+    Level mood code uses trans for distance falloff."))
+
+(deftype palette-fade-controls (basic)
+  ((control palette-fade-control 8 :inline #t))
+  (:documentation "One fade per palette. The nearest actor takes priority for each palette.")
+  (:methods
+    (defmethod reset! ((this _type_)) symbol)
+    (defmethod set-fade! ((this _type_)
+                          (index int)
+                          (fade float)
+                          (actor-distance float)
+                          (trans vector)) object)))
+
+(define-perm *palette-fade-controls* palette-fade-controls (new 'global 'palette-fade-controls))
+
+(deftype time-of-day-proc (process)
+  ((year            int32)
+   (month           int32)
+   (week            int32)
+   (day             int32)
+   (hour            int32)
+   (minute          int32)
+   (second          int32)
+   (frame           int32)
+   (time-of-day     float)
+   (time-ratio      float)
+   (star-count      int32)
+   (stars           sparticle-launch-control)
+   (sun-count       int32)
+   (sun             sparticle-launch-control)
+   (green-sun-count int32)
+   (green-sun       sparticle-launch-control)
+   (moon-count      int32)
+   (moon            sparticle-launch-control))
+  (:documentation
+   "The calendar clock and sky-particle owner. frame is a remainder in time-frames of an
+    in-game second. time-ratio controls how many of those units pass per update. The post
+    behavior maintains stars, the ordinary sun, and the green sun. The moon fields are unused."))
+
+(deftype time-of-day-palette (basic)
+  ((width  int32)
+   (height int32)
+   (pad    int32)
+   (data   int32 1))
+  (:documentation
+   "Eight RGBA samples for each output color. width is always 8, height is the number of
+    output colors, pad is zero, and data[color*8+snapshot] is one packed RGBA value. TIE,
+    tfragment, and shrub data use the palette indices time-of-day-interp-colors-scratch
+    combines each color's eight samples with mood-context.itimes. Palette interpolation
+    rounds height up to 32 colors."))
+
+(deftype time-of-day-context (basic)
+  ((active-count      uint32)
+   (interp            float)
+   (current-interp    float)
+   (moods             mood-context 2)
+   (current-fog       mood-fog :inline #t)
+   (current-sun       mood-sun :inline #t)
+   (current-prt-color vector :inline #t)
+   (current-shadow    vector :inline #t)
+   (light-group       light-group :inline #t)
+   (temp-light-group  light-group :inline #t)
+   (time              float)
+   (erase-color       rgba)
+   (num-stars         float)
+   (light-masks-0     uint8 2)
+   (light-masks-1     uint8 2)
+   (light-interp      float 2)
+   (sky               symbol)
+   (sun-fade          float))
+  (:documentation
+   "Evaluated global presentation state. moods points to the two loaded levels' mood
+    contexts. interp is the desired level blend derived from their distances;
+    current-interp approaches it gradually so a boundary crossing does not pop.
+    active-count counts active levels that supply a sky. The current-* fields and light
+    groups are the final blend consumed by rendering and particles."))
+
+(deftype time-of-day-dma (structure)
+  ((outa  uint32 256)
+   (outb  uint32 256)
+   (banka uint32 256)
+   (bankb uint32 256))
+  (:documentation
+   "Four one-kilobyte scratchpad banks for palette interpolation. banka and bankb each hold
+    32 colors with eight input samples apiece. The interpolator alternates them while DMA
+    loads the next input page. outa and outb each accumulate as many as 256 completed RGBA
+    colors before DMA writes a batch."))
+
+(defenum time-of-day-mode
+  (sunrise
+   morning
+   noon
+   afternoon
+   sunset
+   twilight
+   evening
+   green-sun
+   on)
+  :type int32)
+
+(define *time-of-day-mode* (time-of-day-mode on))
+
+(define *time-of-day-context* (new 'static 'time-of-day-context))
+
+(defun-extern update-time-of-day ((context time-of-day-context)) none)

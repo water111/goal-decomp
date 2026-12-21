@@ -216,6 +216,10 @@
 (defmacro static-vector (x y z w)
   `(new 'static 'vector :x ,x :y ,y :z ,z :w ,w))
 
+(defmacro static-vectorm (x y z)
+  "Construct a static position vector from coordinates in meters, with w set to 1.0."
+  `(static-vector (meters ,x) (meters ,y) (meters ,z) 1.0))
+
 (define *null-vector*     (static-vector 0. 0. 0. 1.))
 (define *identity-vector* (static-vector 1. 1. 1. 1.))
 (define *x-vector*        (static-vector 1. 0. 0. 1.))

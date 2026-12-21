@@ -1,0 +1,72 @@
+(deftype ocean-corner (structure)
+  ((bsphere      sphere :inline #t)
+   (start-corner vector :inline #t)
+   (y-scales     vector :inline #t)
+   (alphas       vector :inline #t)
+   (colors       uint32 4))
+  (:documentation
+   "Visible patch of ocean with a wave height scale, alpha, and color at each corner."))
+
+(deftype ocean-work (basic)
+  ((start-corner vector :inline #t)
+   (bsphere      sphere :inline #t)
+   (deltas       vector :inline #t)
+   (camera-pos   vector :inline #t)
+   (map-min      vector :inline #t)
+   (map-max      vector :inline #t)
+   (interp       vector :inline #t)
+   (corner-array ocean-corner 25 :inline #t)
+   (corner-count int32)))
+
+(define *ocean-work* (new 'static 'ocean-work))
+
+(deftype ocean-wave-info (structure)
+  ((frequency  float)
+   (amplitude  float)
+   (wave-speed float)
+   (angle      float)
+   (kx         float)
+   (ky         float)
+   (w          float)
+   (flags      int32))
+  (:documentation
+   "Parameters of a traveling sine wave. kx and ky specify the phase change per
+    unit of distance along each axis. w specifies the phase change per unit of time."))
+
+(deftype ocean-vertex (structure)
+  ((pos vector :inline #t)
+   (stq vector :inline #t)
+   (col vector :inline #t))
+  (:documentation
+   "One corner of an ocean quad. pos.w is 1 for a world position and 0 for a
+    direction toward the horizon."))
+
+(deftype ocean-indices (structure)
+  ((indices uint8 108))
+  (:documentation "Color palette indices for the vertices of one ocean block."))
+
+(deftype ocean-map (basic)
+  ((start-corner vector :inline #t)
+   (far-color    vector :inline #t)
+   (colors       rgba 32)
+   (indices      ocean-indices 64 :inline #t)
+   (flags        uint64)
+   (mid-scales   uint8 81)
+   (mid-alphas   uint8 81)
+   (near-scales  uint8 4225))
+  (:documentation
+   "Ocean map for a level. Each bit in flags enables one block in the mid pass.
+    The map stores wave height scale and alpha at block corners for the mid pass,
+    and wave height scale at cell corners for the near pass."))
+
+(deftype ocean-wave-data (structure)
+  ((data int8 1024))
+  (:documentation "Wave heights for one frame of the ocean animation."))
+
+(deftype ocean-wave-frames (structure)
+  ((frame ocean-wave-data 64 :inline #t))
+  (:documentation "Sequence of precomputed wave height grids."))
+
+(define *ocean-off* #f)
+(define *ocean-heights* (the ocean-wave-info #f))
+(define *ocean-facing* 0)

@@ -1,5 +1,5 @@
 ;; This file contains the model-space types for skeletal animation.
-;; Joints describe the authored hierarchy and bind pose. Bones hold the evaluated
+;; Joints describe the joint hierarchy and bind pose. Bones hold the evaluated
 ;; world-space matrices consumed by renderers. A cspace node joins those two
 ;; views and supplies the callback used to evaluate one node.
 
@@ -10,7 +10,7 @@
 ;; - The joint-control (not in this file): this has the logic for running joint animations. (called skel)
 ;;   this is static, part of level data, and shared between all instances.
 
-;; Joint numbers index the authored joint table. Parent and bind-pose describe
+;; Joint numbers index the joint table. Parent and bind-pose describe
 ;; the hierarchy independently of any particular animated skeleton instance.
 ;; Bind-pose is a property of how the mesh is stored, it's only needed to
 ;; compute vertex positions of skinned meshes.
@@ -39,9 +39,9 @@
 ;; Like a real skeleton, this is a collection of bones for a single character.
 (make-inline-array-class bone :name skeleton)
 
-;; A cspace-array is the runtime node tree. Each node points at its authored
-;; joint, evaluated bone, parent node, optional geometry, and evaluation callback.
-;; The runtime tree matches the authored joint hierarchy after two leading nodes.
+;; A cspace-array is the runtime node tree. Each node points at its joint,
+;; bone, parent node, optional geometry, and evaluation callback.
+;; The runtime tree matches the joint hierarchy after two leading nodes.
 ;; For example: (-> *target* node-list data 14 parent joint) is the same as
 ;;              (-> *target* node-list data 14 joint parent)
 ;; Node indices are also bone indices, so ordinary joint indices are one less

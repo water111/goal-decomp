@@ -509,7 +509,7 @@
    (eop    uint8 :size 1)
    (id     uint16 :offset 32 :size 14)
    (pre    uint8 :size 1)
-   (prim   uint16 :size 11)
+   (prim   gs-prim :size 11)
    (flg    gif-flag :size 2)
    (nreg   uint8 :size 4)
    (regs0  gs-reg :size 4)

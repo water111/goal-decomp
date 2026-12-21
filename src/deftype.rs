@@ -1,5 +1,4 @@
 //! Compile type definitions.
-use crate::definition::DefKey;
 use crate::frontend::FileCompiler;
 use crate::intern::{SymId, sym};
 use crate::scheme_object::{Error, ListIterator, Object, Value, it};
@@ -310,18 +309,8 @@ impl FileCompiler<'_> {
         } else {
             None
         };
-        // A header can supply the layout with :c-type before a later file
-        // creates the runtime type. Keep the original definition in that case.
-        if let Some(previous) = self.defs.try_lookup_type(id, name.span) {
-            if !previous.scheme_equal(&ty, &self.goos.heap) {
-                return Err(name.err("type differs from its previous definition"));
-            }
-        } else {
-            self.defs.define_type(ty, name.span_e()?)?;
-            if let Some(doc) = opts.documentation {
-                self.defs.document(DefKey::Type(id), doc);
-            }
-        }
+        self.defs
+            .define_deftype(ty, name.span_e()?, &self.goos.heap, opts.documentation)?;
         if let Some(method) = inspector {
             self.defmethod(it(method), name, crate::DEBUG_SEGMENT, true)?;
         }
