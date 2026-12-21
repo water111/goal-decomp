@@ -1,0 +1,182 @@
+;; Texture pages, VRAM allocation and shader links.
+
+(defenum texture-enable-mask
+  (tfrag-tie
+   pris
+   shrub
+   alpha
+   water)
+  :bit-list #t
+  :type int32)
+
+;; keep menu setting separate and update at the end of the frame
+;; to avoid changing mid-frame.
+(define *texture-enable-user-menu* (texture-enable-mask tfrag-tie pris shrub alpha water))
+(define *texture-enable-user* (texture-enable-mask))
+
+(deftype texture-id (uint32)
+  ((index uint16 :offset 8 :size 12)
+   (page  uint16 :size 12))
+  (:inspector #t)
+  (:documentation "Page number and texture index. Leave the low byte for the GS register."))
+
+(deftype texture-pool-segment (structure)
+  ((dest uint32 :print-as hex)
+   (size uint32 :print-as hex))
+  (:pad-inline-arrays #f)
+  (:documentation "A chunk of VRAM reserved for textures."))
+
+(deftype-extern texture-page)
+
+(deftype texture-pool (basic)
+  ((top              int32 :print-as hex)
+   (cur              int32 :print-as hex)
+   (allocate-func    (function texture-pool texture-page kheap int texture-page))
+   (font-palette     int32)
+   (segment          texture-pool-segment 4 :inline #t)
+   (segment-near     texture-pool-segment :inline #t :overlay-at (-> segment 0))
+   (segment-common   texture-pool-segment :inline #t :overlay-at (-> segment 1))
+   (common-page      texture-page 16)
+   (common-page-mask int32)
+   (ids              uint32 126))
+  (:documentation "Manage texture space in VRAM and keep track of the common pages.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type)) _type_)
+    (defmethod initialize! ((this _type_)) _type_)
+    (defmethod print-usage ((this _type_)) _type_)
+    (defmethod setup-font-texture! ((this _type_)) none)
+    (defmethod allocate-defaults! ((this _type_)) none)
+    (defmethod login-level-textures ((this _type_) (lev level) (max-kind int)
+                                     (ids (pointer texture-id))) none)
+    (defmethod add-tex-to-dma! ((this _type_) (lev level) (kind int)) none)
+    (defmethod allocate-vram-words! ((this _type_) (words int)) int)
+    (defmethod allocate-segment! ((this _type_) (segment texture-pool-segment) (size int))
+      texture-pool-segment)
+    (defmethod unused-17 () none)
+    (defmethod unused-18 () none)
+    (defmethod unused-19 () none)
+    (defmethod unload! ((this _type_) (page texture-page)) int)
+    (defmethod upload-one-common! ((this _type_) (lev level)) symbol)
+    (defmethod lookup-boot-common-id ((this _type_) (page-id int)) int)))
+
+(deftype texture (basic)
+  ((w            int16)
+   (h            int16)
+   (num-mips     uint8)
+   (tex1-control uint8)
+   (psm          gs-psm)
+   (mip-shift    uint8)
+   (clutpsm      uint16)
+   (dest         uint16 7)
+   (clutdest     uint16)
+   (width        uint8 7)
+   (name         string)
+   (size         uint32 :print-as hex)
+   (uv-dist      float)
+   (masks        uint32 3))
+  (:documentation "Texture format, palette and addresses for up to seven mip levels."))
+
+(deftype texture-page-segment (structure)
+  ((block-data pointer)
+   (size       uint32 :print-as hex)
+   (dest       uint32 :print-as hex))
+  (:pad-inline-arrays #f)
+  (:documentation "Data to upload together and where to put it in VRAM."))
+
+(defun texture-mip->segment ((mip-level int) (mip-count int))
+  "Keep the coarse mips in segment 0. Give the two finest their own segments if possible."
+  (if (<= mip-count 2)
+      (+ (- -1 mip-level) mip-count)
+      (max 0 (- 2 mip-level))))
+
+(deftype texture-page (basic)
+  ((info      file-info)
+   (name      basic)
+   (id        uint32)
+   (length    int32)
+   (mip0-size uint32)
+   (size      uint32 :print-as hex)
+   (segment   texture-page-segment 3 :inline #t)
+   (pad       uint32 16)
+   (data      texture 0))
+  (:dynamic-size #t)
+  (:documentation "A page of textures split into three segments by mip level.")
+  (:methods
+    (defmethod relocate ((this _type_) (heap kheap) (name (pointer uint8))) none :replace #t)
+    (defmethod remove-from-heap ((this _type_) (heap kheap)) _type_)
+    (defmethod get-leftover-block-count ((this _type_) (segments int) (extra-size int)) int)
+    (defmethod unused-11 () none)
+    (defmethod relocate-dests! ((this _type_) (dest int) (segment int)) none)
+    (defmethod add-to-dma-buffer ((this _type_) (buf dma-buffer) (mode int)) int)
+    (defmethod upload-now! ((this _type_) (mode int)) none)))
+
+(deftype shader-ptr (uint32)
+  ((shader uint32 :offset 8 :size 24))
+  (:documentation "Address of a shader in quadwords, packed above the GS register number."))
+
+(deftype texture-link (structure)
+  ((next shader-ptr :print-as hex))
+  (:documentation "Head of the list of shaders using one texture."))
+
+(deftype texture-page-dir-entry (structure)
+  ((length int16)
+   (status uint16)
+   (page   texture-page)
+   (link   texture-link :print-as hex))
+  (:pad-inline-arrays #f)
+  (:documentation "Loaded page and the shader lists for its textures."))
+
+(deftype texture-page-dir (basic)
+  ((length  int32)
+   (entries texture-page-dir-entry 1 :inline #t))
+  (:inspector #f)
+  (:documentation "One directory entry per texture page, indexed by page number.")
+  (:methods
+    (defmethod relocate ((this _type_) (heap kheap) (name (pointer uint8))) none :replace #t)
+    (defmethod unlink-textures-in-heap! ((this _type_) (heap kheap)) int)))
+
+(deftype texture-relocate-later (basic)
+  ((memcpy symbol)
+   (dest   uint32)
+   (source uint32)
+   (move   uint32)
+   (entry  texture-page-dir-entry)
+   (page   texture-page))
+  (:documentation "Save a big texture copy for a later frame."))
+
+(define *texture-relocate-later* (new 'global 'texture-relocate-later))
+(set! (-> *texture-relocate-later* memcpy) #f)
+(define *texture-page-dir* (the texture-page-dir #f))
+
+(deftype adgif-shader (structure)
+  ((quad       qword 5 :inline #t)
+   (prims      uint64 10 :overlay-at quad)
+   (tex0       gs-tex0 :overlay-at (-> prims 0) :print-as hex)
+   (tex1       gs-tex1 :overlay-at (-> prims 2) :print-as hex)
+   (miptbp1    gs-miptbp :overlay-at (-> prims 4) :print-as hex)
+   (clamp      gs-clamp :overlay-at (-> prims 6) :print-as hex)
+   (clamp-reg  uint64 :overlay-at (-> prims 7))
+   (alpha      gs-alpha :overlay-at (-> prims 8) :print-as hex)
+   ;; Only the low byte of each address goes to the GS. Hide the links above it.
+   (link-test  uint32 :overlay-at (-> prims 1))
+   (texture-id texture-id :overlay-at (-> prims 3))
+   (next       shader-ptr :overlay-at (-> prims 5) :print-as hex))
+  (:documentation "Five GIF A+D writes to set up the GS configuration."))
+
+(make-inline-array-class adgif-shader)
+
+(define *sky-base-vram-word* 0)
+(define *sky-base-block* 0)
+(define *sky-base-page* 0)
+
+(define *depth-cue-base-vram-word* 0)
+(define *depth-cue-base-block* 0)
+(define *depth-cue-base-page* 0)
+
+(define *eyes-base-vram-word* 0)
+(define *eyes-base-block* 0)
+(define *eyes-base-page* 0)
+
+(define *ocean-base-vram-word* 0)
+(define *ocean-base-block* 0)
+(define *ocean-base-page* 0)

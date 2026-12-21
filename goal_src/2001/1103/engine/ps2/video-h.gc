@@ -1,0 +1,71 @@
+;; Video manages the aspect ratio, framebuffer, and coordinates/corrections.
+;; We use interlaced rendering, meaning each frame is rendered at half-height.
+
+;; Framebuffer uses PSMCT32 texture, which is arranged into 64x32 pages, each 8 kB.
+(defconstant PSMCT32_PAGE_WIDTH 64)
+(defconstant PSMCT32_PAGE_HEIGHT 32)
+
+;; Width and Half-Width in pixels. Same for PAL/NTSC
+(defconstant SCREEN_SX 512)
+(defconstant SCREEN_HX (/ SCREEN_SX 2))
+
+;; Center of the screen in GS integer pixel coordinates.
+(defconstant SCREEN_CX 2048)
+(defconstant SCREEN_CY 2048)
+
+;; Min/Max screen coordinates in GS integer pixels
+(defconstant SCREEN_MINX (- SCREEN_CX SCREEN_HX))
+(defconstant SCREEN_MAXX (+ SCREEN_CX SCREEN_HX))
+
+;; Width of the screen in GS pages.
+(defconstant SCREEN_PAGES_WIDE (/ SCREEN_SX PSMCT32_PAGE_WIDTH))
+
+(defconstant NTSC_FRAMES_PER_SECOND 60.0)
+
+;; Height of the screen (in half-height frames) for NTSC and PAL.
+(defconstant NTSC_SCREEN_SY 224)
+(defconstant PAL_SCREEN_SY 256) 
+
+;; Last 64 pages of GS memory, enough for a 512 x 256 depth buffer.
+(defconstant Z_BUFFER #x1c0)
+
+(deftype video-parms (structure)
+  ((set-video-mode              symbol)
+   (reset-video-mode            symbol)
+   (screen-sy                   int32)
+   (screen-hy                   int32)
+   (screen-miny                 int32)
+   (screen-maxy                 int32)
+   (screen-masky                int32)
+   (display-dx                  int32)
+   (display-dy                  int32)
+   (screen-pages-high           int32)
+   (relative-x-scale            float :offset 48)
+   (relative-y-scale            float)
+   (relative-x-scale-reciprical float :offset 64)
+   (relative-y-scale-reciprical float))
+  (:documentation "Screen dimensions, display offsets and aspect ratio correction."))
+
+;; Start with NTSC.
+(define *video-parms*
+  (new 'static 'video-parms
+       :set-video-mode #f
+       :reset-video-mode #f
+       :screen-sy NTSC_SCREEN_SY
+       :screen-hy (/ NTSC_SCREEN_SY 2)
+       ;; BUG (?): these should be SY/2 (corrected in display.gc)
+       :screen-miny (- SCREEN_CY NTSC_SCREEN_SY)
+       :screen-maxy (+ SCREEN_CY NTSC_SCREEN_SY)
+       :screen-masky (1- NTSC_SCREEN_SY)
+       ;; these are offsets to video timing used to adjust position of the image on the screen 
+       :display-dx 0
+       :display-dy 8
+       :screen-pages-high (/ NTSC_SCREEN_SY PSMCT32_PAGE_HEIGHT)
+       :relative-x-scale 1.0
+       :relative-y-scale 1.0
+       :relative-x-scale-reciprical 1.0))
+
+(defun-extern set-video-mode ((mode symbol)) none)
+(defun-extern get-video-mode () symbol)
+(defun-extern set-aspect-ratio ((aspect symbol)) none)
+(defun-extern get-aspect-ratio () symbol)

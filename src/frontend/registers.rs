@@ -105,7 +105,7 @@ impl FileCompiler<'_> {
             (_, ValKind::Constant(Constant::Float(n)))
                 if dst == IrReg::None || self.current.function.reg_kind(&dst).is_some() =>
             {
-                return self.load_float(dst, *n, form);
+                return self.load_float(dst, *n, FloatLoad::Direct, form);
             }
             (_, ValKind::None) => IrReg::Hreg(gprr(Gpr::R0)),
             (_, ValKind::Symbol(sym!("#f"))) => IrReg::Hreg(gprr(Gpr::S7)),
@@ -140,11 +140,17 @@ impl FileCompiler<'_> {
         Ok(dst)
     }
 
-    fn load_float(&mut self, dst: IrReg, n: f32, form: Object) -> Result<(), Error> {
+    fn load_float(
+        &mut self,
+        dst: IrReg,
+        n: f32,
+        kind: FloatLoad,
+        form: Object,
+    ) -> Result<(), Error> {
         if n.to_bits() == 0 && self.current.function.reg_kind(&dst) == Some(RegKind::Fpr) {
             self.emit(Ir::copy(dst, IrReg::Hreg(gprr(Gpr::R0))), form)
         } else {
-            self.emit(Ir::Float(dst, n), form)
+            self.emit(Ir::Float(dst, n, kind), form)
         }
     }
 
@@ -315,7 +321,7 @@ impl FileCompiler<'_> {
             ValKind::Constant(Constant::Int(n)) => self.new_integer(n, form)?,
             ValKind::Constant(Constant::Float(n)) => {
                 let dst = self.new_reg(RegKind::Fpr);
-                self.load_float(IrReg::VReg(dst), n, form)?;
+                self.load_float(IrReg::VReg(dst), n, FloatLoad::Operand, form)?;
                 dst
             }
             ValKind::Static(id) => self.load_address(Address::Data(id), form)?,

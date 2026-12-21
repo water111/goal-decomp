@@ -1,9 +1,16 @@
 ;; Shared engine types
 
+;; Angles and distances are represented in scaled units.
+;; 1 in-game meter is 4096, and 1 turn is 65536.
+;; The meter is chosen so integer distance still has good precision.
+;; The angle is chosen so integer angles have good precision, and wrapping
+;; can be done by masking an integer.
+
 (defconstant UNITS_PER_METER 4096.0)
 (defconstant ANGLE_UNITS_PER_TURN 65536.0)
 
 (defmacro meters (x)
+  "Get a distance in meters."
   `(* UNITS_PER_METER ,(* 1.0 x)))
 
 (defmacro deg (x)
@@ -12,9 +19,13 @@
 (deftype time-frame (int64)
   ()
   (:documentation
-   "Game and display clock time in 60ths of a second."))
+   "Game time in 60ths of a second."))
+
+(defun-extern get-current-time () time-frame)
 
 (deftype part-id (uint32)
   ()
   (:documentation
    "Index in particle table."))
+
+(deftype-extern level)

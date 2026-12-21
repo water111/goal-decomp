@@ -1,0 +1,4 @@
+;; constants relating to gravity.
+
+(defconstant GRAVITY_ACC (meters 60))
+(defconstant TERMINAL_VEL (meters 40))

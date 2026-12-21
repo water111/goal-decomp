@@ -14,8 +14,8 @@ use crate::goos::Goos;
 use crate::intern::{SymId, sym};
 use crate::ir::AsmOperand::{self, Ee, VReg};
 use crate::ir::{
-    Address, BranchCondition, Function, Ir, IrReg, LabelId, MemoryLayout, MovePolicy, MoveWidth, RegKind,
-    StackSlot, StaticData, VRegDef, VRegId, gpr, imm,
+    Address, BranchCondition, FloatLoad, Function, Ir, IrReg, LabelId, MemoryLayout, MovePolicy,
+    MoveWidth, RegKind, StackSlot, StaticData, VRegDef, VRegId, gpr, imm,
 };
 use crate::objectfile::{MAIN_SEGMENT, TOP_LEVEL_SEGMENT, segment_idx_from_nickname};
 use crate::read::SpanRef;
@@ -1418,7 +1418,7 @@ impl<'a> FileCompiler<'a> {
         }
         for i in moves {
             match &mut self.current.function.code[i] {
-                Ir::Move { dst: target, .. } | Ir::Float(target, _) => *target = IrReg::VReg(dst),
+                Ir::Move { dst: target, .. } | Ir::Float(target, ..) => *target = IrReg::VReg(dst),
                 _ => unreachable!(),
             }
         }

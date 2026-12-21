@@ -1,0 +1,1261 @@
+(defmacro vu-project! (dst src n)
+  "Project src onto plane with normal n by calculating (n x (src x n)).
+   This avoids a division. n must be unit length"
+  `(begin
+    (m ,dst :w vf0)
+    (opmul acc ,src ,n)
+    (opmsub ,dst acc ,n ,src)
+    (opmul acc ,n ,dst)
+    (opmsub ,dst acc ,dst ,n)))
+
+(defun vector-flatten! ((dst vector) (src vector) (normal vector))
+  "Project a vector onto a plane without normalizing."
+  (rlet ((v :reg vf1)
+         (n :reg vf2)
+         (flat :reg vf3))
+    (l.q v src)
+    (l.q n normal)
+    (vu-project! flat v n)
+    (s.q flat dst))
+  dst)
+
+(defun vector-reflect! ((dst vector) (src vector) (normal vector))
+  "Reflect a vector (invert the component along n), useful for
+   collision response that bounces."
+  (rlet ((v :reg vf1)
+         (n :reg vf2)
+         (flat :reg vf3))
+    (l.q v src)
+    (l.q n normal)
+    (vu-project! flat v n)
+    ;; v = tangent + normal
+    ;; flat = tangent
+    ;; reflected = tangent - normal
+    ;; so 2*tangent - v = 2*tangent - tangent - normal = reflected
+    (add acc :xyz flat flat)
+    (msub flat :xyz acc v vf0 :w)
+    (s.q flat dst))
+  dst)
+
+(defun vector-reflect-flat! ((dst vector) (src vector) (normal vector))
+  "Collision response for a non-bouncing collision.
+   This mostly kills velocity along the normal but adds a _tiny_ 1/4096 meter
+   outward velocity to push it away and avoid repeated collisions"
+  (rlet ((v :reg vf1)
+         (n :reg vf2)
+         (flat :reg vf3))
+    (l.q v src)
+    (l.q n normal)
+    (vu-project! flat v n)
+    (add flat :xyz flat n)
+    (s.q flat dst))
+  dst)
+
+(defun vector-reflect-true-flat! ((dst vector) (src vector) (normal vector))
+  "Collision response for a non-bouncing collision.
+   Unlike vector-reflect-flat!, this doesn't add the tiny outward velocity
+   and is a true projection."
+  (rlet ((v :reg vf1)
+         (n :reg vf2)
+         (flat :reg vf3))
+    (l.q v src)
+    (l.q n normal)
+    (vu-project! flat v n)
+    (s.q flat dst))
+  dst)
+
+(defun vector-reflect-flat-above! ((dst vector) (src vector) (normal vector))
+  "Collision response that pushes away from the wall more when tangent velocity
+   is high. Normal velocity capped to 4 m/s."
+  (rlet ((v :reg vf1)
+         (n :reg vf2)
+         (flat :reg vf3))
+    (l.q v src)
+    (l.q n normal)
+    (vu-project! flat v n)
+    (s.q flat dst))
+  (let* ((speed (vector-length dst))
+         ;; BUG(?): Should be zero since we just flattened it.
+         (vertical (vector-dot dst normal))
+         (lift (- (* 0.02 speed) vertical)))
+    (vector+float*! dst dst normal (min (meters 4) (* 16.0 lift)))))
+
+(defmacro vu-length! (dst v)
+  "Get the length of xyz in dst.x and Q."
+  `(begin
+    (mul ,dst ,v ,v)
+    (mul acc :w vf0 ,dst :x)
+    (madd acc :w acc vf0 ,dst :y)
+    (madd ,dst :w acc vf0 ,dst :z)
+    (sqrt Q ,dst :w)
+    (wait.q)
+    (m ,dst :x Q)))
+
+(defun vector-segment-distance-point! ((point vector) (start vector) (end vector)
+                                       &key (closest vector #f))
+  "Get the shortest distance from point to the line segment start-end.
+   If closest is supplied, store the closest point on the segment there."
+  (rlet ((dir :reg vf1)
+         (len :reg vf2)
+         (a :reg vf3)
+         (b :reg vf4)
+         (p :reg vf5)
+         (offset :reg vf6)
+         (dot :reg vf7)
+         (hit :reg vf8)
+         (along :reg f0)
+         (lo :reg f1)
+         (hi :reg f2)
+         (bits))
+    (aop-align 64)
+    (l.q a start)
+    (l.q b end)
+    (l.q p point)
+    (sub dir b a)
+    (sub offset p a)
+    (vu-length! len dir)
+    (nop.vf) (nop.vf)
+    (div Q vf0 :w len :x)
+    (m bits len)
+    (m hi bits)
+    (wait.q)
+    (mul dir dir Q)
+    (mul dot dir offset)
+    (m lo r0)
+    (add dot :x dot dot :y)
+    (add dot :x dot dot :z)
+    ;; Don't run off either end.
+    (m bits dot)
+    (m along bits)
+    (b.likely (< along lo) clamped)
+    (m along lo)
+
+    (b.likely (< hi along) clamped)
+    (m along hi)
+
+    (label clamped)
+    (m dot along)
+    (mul dir dir dot :x)
+    (b (= closest #f) measure)
+    (m hit :w vf0)
+
+    (add hit :xyz a dir)
+    (s.q hit closest)
+    (label measure)
+    (sub len offset dir)
+    (vu-length! len len)
+    (nop.vf)
+    (the-as float len)))
+
+(defun vector-line-distance ((point vector) (a vector) (b vector))
+  "Distance to the infinite line through a and b."
+  (let* ((dir (vector-normalize! (vector-! (new 'stack 'vector) b a) 1.0))
+         (offset (vector-! (new 'stack 'vector) point a))
+         (along (vector-dot dir offset))
+         (projection (vector-float*! (new 'stack 'vector) dir along)))
+    (vector-length (vector-! (new 'stack 'vector) offset projection))))
+
+(defun vector-line-distance-point! ((point vector) (a vector) (b vector) (closest vector))
+  "Dsitance to the infinite line through a and b, return closest point on line."
+  (let* ((dir (vector-normalize! (vector-! (new 'stack 'vector) b a) 1.0))
+         (offset (vector-! (new 'stack 'vector) point a))
+         (along (vector-dot dir offset))
+         (projection (vector-float*! (new 'stack 'vector) dir along)))
+    (when closest
+      (vector+! closest a projection))
+    (vector-length (vector-! (new 'stack 'vector) offset projection))))
+
+(defun vector-orient-by-quat! ((dst vector) (src vector) (rotation quaternion))
+  "Rotate a vector by a quaternion."
+  (let ((mat (new 'stack 'matrix)))
+    (quaternion->matrix mat rotation)
+    (vector-matrix*! dst src mat)))
+
+(defun forward-down->inv-matrix ((dst matrix) (forward vector) (down vector))
+  "Create transformation matrix given the forward and down directions.
+   Forward is used to set the pitch of the frame."
+  (vector-normalize-copy! (-> dst vector 2) forward 1.0)
+  (vector-cross! (-> dst vector 0) (-> dst vector 2) down)
+  (vector-normalize! (-> dst vector 0) 1.0)
+  (vector-cross! (-> dst vector 1) forward (-> dst vector 0))
+  (vector-normalize! (-> dst vector 1) 1.0)
+  ;; MATCH: can't inline here with copying args to registers.
+  (set! (-> dst vector 3 quad) 0)
+  (set! (-> dst vector 0 w) 0.0)
+  (set! (-> dst vector 1 w) 0.0)
+  (set! (-> dst vector 2 w) 0.0)
+  (set! (-> dst vector 3 w) 1.0)
+  dst)
+
+(defun forward-down-nopitch->inv-matrix ((dst matrix) (forward vector) (down vector))
+  "Create transformation matrix given the forward and dwon directions.
+   Down is used to set the pitch of the frame, ignoring pitch from forward."
+  (vector-normalize-copy! (-> dst vector 1) down 1.0)
+  (vector-negate! (-> dst vector 1) (-> dst vector 1))
+  (vector-cross! (-> dst vector 0) (-> dst vector 1) forward)
+  (vector-normalize! (-> dst vector 0) 1.0)
+  (vector-cross! (-> dst vector 2) (-> dst vector 0) (-> dst vector 1))
+  (vector-normalize! (-> dst vector 2) 1.0)
+  ;; MATCH: can't inline here with copying args to registers.
+  (set! (-> dst vector 3 quad) 0)
+  (set! (-> dst vector 0 w) 0.0)
+  (set! (-> dst vector 1 w) 0.0)
+  (set! (-> dst vector 2 w) 0.0)
+  (set! (-> dst vector 3 w) 1.0)
+  dst)
+
+(defun forward-up-nopitch->inv-matrix ((dst matrix) (forward vector) (up vector))
+  "Create tranformation matrix given forward and up directions.
+   Any pitch of forward is ignored."
+  (forward-down-nopitch->inv-matrix dst forward (vector-negate! (new 'stack 'vector) up)))
+
+(defun forward-up-nopitch->quaternion ((dst quaternion) (forward vector) (up vector))
+  "Create quaternion given forward and up directions.
+   Any pitch of forward is ignored."
+  (matrix->quaternion dst (forward-up-nopitch->inv-matrix (new 'stack 'matrix) forward up)))
+
+(defun forward-up->quaternion ((dst quaternion) (forward vector) (up vector))
+  "Create quaternion given forward and up directions.
+   The pitch is taken from forward."
+  (matrix->quaternion
+   dst
+   (forward-down->inv-matrix (new 'stack 'matrix)
+                             forward
+                             (vector-negate! (new 'stack-no-clear 'vector) up))))
+
+(defun quaternion-from-two-vectors! ((dst quaternion) (from vector) (to vector))
+  "Create quaternion for the shortest-arc rotation from from to to.
+   (vector-orient-by-quat! x from q) returns to"
+  (let* ((axis (vector-cross! (new 'stack 'vector) from to))
+         (sin-angle (vector-length axis))
+         (cos-angle (vector-dot from to))
+         (scale (/ (sqrtf (* 0.5 (- 1.0 cos-angle))) sin-angle)))
+    (set! (-> dst x) (* (-> axis x) scale))
+    (set! (-> dst y) (* (-> axis y) scale))
+    (set! (-> dst z) (* (-> axis z) scale))
+    (set! (-> dst w) (sqrtf (* 0.5 (+ 1.0 cos-angle))))
+    dst))
+
+(defun quaternion-from-two-vectors-max-angle! ((dst quaternion) (from vector) (to vector)
+                                               (max-angle float))
+  "Create quaternion for the shortest-arc rotation from from to to,
+   of at most max-angle."
+  (let* ((axis (vector-cross! (new 'stack 'vector) from to))
+         (sin-angle (vector-length axis))
+         (cos-angle (vector-dot from to))
+         (sin-half-angle (sqrtf (* 0.5 (- 1.0 cos-angle)))))
+    (let ((sin-half-max (sin (* 0.5 max-angle))))
+      (cond
+        ((< sin-half-max sin-half-angle)
+         (set! sin-half-angle sin-half-max)
+         (set! (-> dst w) (cos (* 0.5 max-angle))))
+        (else (set! (-> dst w) (sqrtf (* 0.5 (+ 1.0 cos-angle)))))))
+    (let ((scale (/ sin-half-angle sin-angle)))
+      (set! (-> dst x) (* (-> axis x) scale))
+      (set! (-> dst y) (* (-> axis y) scale))
+      (set! (-> dst z) (* (-> axis z) scale))
+      dst)))
+
+(defun matrix-from-two-vectors! ((dst matrix) (from vector) (to vector))
+  "Create matrix rotating (shortest-arc) from from to to."
+  (let* ((axis (vector-normalize! (vector-cross! (new 'stack 'vector) to from) 1.0))
+         (cos-angle (vector-dot from to))
+         (sin-angle (sqrtf (- 1.0 (square cos-angle)))))
+    (matrix-axis-sin-cos! dst axis sin-angle cos-angle)))
+
+(defun matrix-from-two-vectors-max-angle! ((dst matrix) (from vector) (to vector)
+                                           (max-angle float))
+  "Create matrix rotating (shortest-arc) from from to to, doing at most max-angle rotation."
+  (let ((axis (vector-normalize! (vector-cross! (new 'stack 'vector) to from) 1.0))
+        (cos-angle (vector-dot from to))
+        (cos-max (cos max-angle)))
+    (if (< cos-angle cos-max)
+        (matrix-axis-sin-cos! dst axis (sin max-angle) cos-max)
+        (matrix-axis-sin-cos! dst axis (sqrtf (- 1.0 (square cos-angle))) cos-angle))))
+
+(defun matrix-from-two-vectors-max-angle-partial! ((dst matrix) (from vector) (to vector)
+                                                   (max-angle float) (fraction float))
+  "Rotate fraction of the way from from to to, clamped to max-angle"
+  (let* ((axis (vector-normalize! (vector-cross! (new 'stack 'vector) to from) 1.0))
+         (cos-angle (vector-dot from to))
+         (max-cos (cos max-angle))
+         (blended-cos (+ 1.0 (* (+ -1.0 cos-angle) fraction))))
+    (if (< blended-cos max-cos)
+        (matrix-axis-sin-cos! dst axis (sin max-angle) max-cos)
+        (matrix-axis-sin-cos! dst axis (sqrtf (- 1.0 (square blended-cos))) blended-cos))))
+
+(defun matrix-from-two-vectors-partial-linear! ((dst matrix) (from vector) (to vector)
+                                                (fraction float))
+  "Rotate approximately fraction of the way from from to to, clamped to max-angle.
+   Scales the cosine of the angle, not the angle itself."
+  (let ((axis (vector-normalize! (vector-cross! (new 'stack 'vector) to from) 1.0))
+        (cos-angle (vector-dot from to)))
+    (cond
+      ((< 0.9999 (abs cos-angle))
+       (matrix-identity! dst))
+      (else
+       (let ((blended-cos (cos (* fraction (acos cos-angle)))))
+         (matrix-axis-sin-cos! dst axis (sqrtf (- 1.0 (square blended-cos))) blended-cos))))))
+
+(defun matrix-remove-z-rot ((rotation matrix) (reference matrix))
+  "Remove roll around the local z axis, matching reference."
+  (let ((target (new 'stack 'vector))
+        (sin-twist 0.0)
+        (cos-twist 0.0)
+        (twist (new 'stack 'matrix)))
+    ;; Roll until y lines up with the projection of -reference.x.
+    (vector-negate! target (the-as vector reference))
+    (vector-flatten! target target (-> rotation vector 2))
+    (vector-normalize! target 1.0)
+    (set! cos-twist (vector-dot (-> rotation vector 1) target))
+    (when (< cos-twist 0.99999)
+      (vector-cross! target (-> rotation vector 1) target)
+      (set! sin-twist (vector-length target))
+      (when (< 0.0 (vector-dot target (-> rotation vector 2)))
+        (set! sin-twist (- sin-twist)))
+      (matrix-axis-sin-cos! twist (-> rotation vector 2) sin-twist cos-twist)
+      (matrix*! rotation rotation twist)))
+  rotation)
+
+(defun matrix-rot-diff! ((axis vector) (from matrix) (to matrix))
+  "Compute the axis-angle rotation from from to to."
+  (let ((from-rot (new 'stack 'quaternion))
+        (to-rot (new 'stack 'quaternion))
+        (difference (new 'stack 'quaternion))
+        (angle 0.0))
+    (matrix->quaternion from-rot from)
+    (matrix->quaternion to-rot to)
+    (quaternion-conjugate! difference from-rot)
+    (quaternion*! difference to-rot difference)
+    (quaternion-normalize! difference)
+    (if (< (-> difference w) 0.0) (quaternion-negate! difference difference))
+    (set! angle (* 2.0 (acos (-> difference w))))
+    (vector-copy! axis (the-as vector difference))
+    (vector-negate! axis axis)
+    (when (= 0.0 (vector-normalize-ret-len! axis 1.0))
+      (set! (-> axis y) 1.0))
+    angle))
+
+(defun quaternion-seek ((value quaternion) (from quaternion) (to quaternion)
+                        (unused-rate float) (max-angle float))
+  "Advance from from to to, by at most max-angle."
+  (let ((from-matrix (new 'stack 'matrix))
+        (to-matrix (new 'stack 'matrix)))
+    (quaternion->matrix from-matrix from)
+    (quaternion->matrix to-matrix to)
+    (let ((step (new 'stack 'quaternion)))
+      (quaternion-from-two-vectors-max-angle! step
+                                              (-> from-matrix vector 2)
+                                              (-> to-matrix vector 2)
+                                              max-angle)
+      (quaternion-normalize! (quaternion*! value value step)))))
+
+(defun vector-deg-seek ((dst vector) (from vector) (to vector) (max-angle float))
+  "Rotate the vector from toward to by at most max-angle."
+  (let ((step (new 'stack 'matrix)))
+    (matrix-from-two-vectors-max-angle! step from to max-angle)
+    (vector-matrix*! dst from step)))
+
+(defun vector-deg-slerp ((dst vector) (from vector) (to vector) (t float))
+  "Rotate fraction t of the way from from to to (shortest arc)"
+  (cond
+    ((>= 0.0 t)
+     (vector-copy! dst from))
+    ((>= t 1.0)
+     (vector-copy! dst to))
+    (else
+     (let* ((step (new 'stack 'matrix))
+            (from-unit (vector-normalize-copy! (new 'stack-no-clear 'vector) from 1.0))
+            (to-unit (vector-normalize-copy! (new 'stack-no-clear 'vector) to 1.0)))
+       (matrix-from-two-vectors-partial-linear! step from-unit to-unit t)
+       (vector-matrix*! dst from step)))))
+
+(defun vector-vector-deg-slerp! ((dst vector) (from vector) (to vector) (t float) (up vector))
+  "SLERP between from and to, assuming those are forward directions of a frame with
+   the given up direction. This is slightly different than vector-deg-slerp."
+  (cond
+    ((>= 0.0 t)
+     (vector-copy! dst from))
+    ((>= t 1.0)
+     (vector-copy! dst to))
+    (else
+     (let* ((from-unit (vector-normalize-copy! (new 'stack-no-clear 'vector) from 1.0))
+            (to-unit (vector-normalize-copy! (new 'stack-no-clear 'vector) to 1.0))
+            (from-rot (forward-up->quaternion (new 'stack-no-clear 'quaternion) from-unit up))
+            (to-rot (forward-up->quaternion (new 'stack-no-clear 'quaternion) to-unit up))
+            (blended-rot (quaternion-slerp! (new 'stack-no-clear 'quaternion) from-rot to-rot t)))
+       (vector-normalize-copy! dst
+                               (vector-z-quaternion! (new 'stack-no-clear 'vector) blended-rot)
+                               (lerp (vector-length from) (vector-length to) t))
+       dst))))
+
+(defun normal-of-plane ((dst vector) (a vector) (b vector) (c vector))
+  "Get a unit normal from three points."
+  (rlet ((ba :reg vf1)
+         (bc :reg vf2)
+         (middle :reg vf3)
+         (n :reg vf4)
+         (len2 :reg vf5))
+    (l.q middle b)
+    (l.q ba a)
+    (l.q bc c)
+    (sub ba middle ba)
+    (sub bc middle bc)
+    (opmul acc bc ba)
+    (opmsub n acc ba bc)
+    (mul len2 n n)
+    (add len2 :x len2 len2 :y)
+    (add len2 :x len2 len2 :z)
+    (rsqrt Q vf0 :w len2 :x)
+    (m n :w vf0)
+    (wait.q)
+    (mul n :xyz n Q)
+    (nop.vf) (nop.vf)
+    (s.q n dst))
+  dst)
+
+(defun vector-3pt-cross! ((dst vector) (origin vector) (a vector) (b vector))
+  "Cross product of (a - origin) and (b - origin)."
+  (rlet ((base :reg vf1)
+         (u :reg vf2)
+         (v :reg vf3)
+         (n :reg vf4))
+    (l.q base origin)
+    (l.q u a)
+    (l.q v b)
+    (add n :w vf0 vf0 :x)
+    (sub u u base)
+    (sub v v base)
+    (opmul acc u v)
+    (opmsub n acc v u)
+    (s.q n dst))
+  dst)
+
+(defmacro closest-of-two-edges! (dst point tri corner a b)
+  "Given a corner and its edge endpoints, find the closest point to point on those
+   two edges."
+  (with-gensyms (d other d2)
+    `(let* ((,d (vector-segment-distance-point!
+                 ,point (-> ,tri ,corner) (-> ,tri ,a) :closest ,dst))
+            (,other (new 'stack-no-clear 'vector))
+            (,d2 (vector-segment-distance-point!
+                  ,point (-> ,tri ,corner) (-> ,tri ,b) :closest ,other)))
+       (when (< ,d2 ,d)
+         (vector-copy! ,dst ,other)))))
+
+(defun closest-pt-in-triangle ((dst vector) (point vector) (tri (inline-array vector))
+                               (normal vector))
+  "Given 3 triangle corners and the triangle normal, find the point on the triangle
+   closest to point."
+
+  ;; we first determine which edges we're outside of, then
+  ;; handle all 8 cases:
+  ;; inside all?  project onto triangle plane
+  ;; outside one? project back onto that edge
+  ;; outside two? project back onto whichever of those two edges is closer
+  ;; outside three? can't happen, not handled.
+  (rlet ((n :reg vf1)
+         (a :reg vf2)
+         (b :reg vf3)
+         (c :reg vf4)
+         (p :reg vf5)
+         (bc :reg vf6)
+         (bp :reg vf7)
+         (ba :reg vf8)
+         (pc :reg vf9)
+         (pa :reg vf10)
+         (ab-dot :reg vf11)
+         (bc-dot :reg vf12)
+         (ca-dot :reg vf13)
+         (ab-cross :reg vf14)
+         (bc-cross :reg vf15)
+         (ca-cross :reg vf16)
+         (offset :reg vf17)
+         (flat :reg vf18)
+         (mask :type uint)
+         (bit2 :type uint)
+         (bit1 :type uint))
+    (aop-align 64)
+    ;; load values and compute edge directions.
+    (nop)                  (l.q b (-> tri 1))
+    (nop)                  (l.q c (-> tri 2))
+    (nop)                  (l.q p point)
+    (sub bc b c)           (l.q a (-> tri 0))
+    (sub bp b p)           (l.q n normal)
+    (sub ba b a)
+    (sub pc p c)
+    (sub pa p a)
+
+    ;; compute cross products, dotted with normal,
+    ;; to determine which side of each edd we're on
+    ;; reduce the dot product in the y lane such that
+    ;; the dot product's sign bit is in bit 63
+    (opmul acc bp ba)
+    (opmsub ab-cross acc ba bp)
+    (opmul acc bc bp)
+    (opmsub bc-cross acc bp bc)
+    (mul ab-dot ab-cross n)
+    (opmul acc pc pa)
+    (opmsub ca-cross acc pa pc)
+    (mul bc-dot bc-cross n)
+    (add ab-dot :y ab-dot ab-dot :x)
+    (mul ca-dot ca-cross n)
+    (add bc-dot :y bc-dot bc-dot :x)
+    (add ca-dot :y ca-dot ca-dot :x)
+    (add ab-dot :y ab-dot ab-dot :z)
+    (add bc-dot :y bc-dot bc-dot :z)
+    (add ca-dot :y ca-dot ca-dot :z)
+
+    ;; build 3-bit mask. Low three bits indicate outside of AB, BC, CA
+    (m mask ab-dot)
+    (m bit1 bc-dot)
+    (m bit2 ca-dot)
+    (set! mask (ash mask -63))
+    (set! bit1 (ash bit1 -63))
+    (set! bit2 (ash bit2 -63))
+    (set! bit1 (ash bit1 1))
+    (set! bit2 (ash bit2 2))
+    (logior! mask bit1)
+    (logior! mask bit2)
+
+    ;; switch on the branch by checking if zero and subtracting 1
+
+    (b.nz mask edge-ab)
+    (add mask mask -1)
+
+    ;; If we're inside all, project onto the triangle plane and we're done!
+    (sub offset p a)
+    (vu-project! flat offset n)
+    (add flat :xyz flat a)
+    (b done)
+    (s.q flat dst)
+    (nop)
+
+    (label edge-ab)
+    (b.nz mask edge-bc)
+
+    ;; outside of ab, project onto segment ab
+    (add mask mask -1)
+    (vector-segment-distance-point! point (-> tri 0) (-> tri 1) :closest dst)
+    (goto done)
+    (nop)
+
+    (label edge-bc)
+    (b.nz mask corner-b)
+
+    ;; outside of bc, project onto segment bc
+    (add mask mask -1)
+    (vector-segment-distance-point! point (-> tri 1) (-> tri 2) :closest dst)
+    (goto done)
+    (nop)
+
+    (label corner-b)
+    (b.nz mask edge-ca)
+
+    ;; outside of bc and ab, closest to corner b
+    (add mask mask -1)
+    (closest-of-two-edges! dst point tri 1 0 2)
+    (goto done)
+    (nop)
+
+    (label edge-ca)
+    (b.nz mask corner-a)
+
+    ;; outside of ca
+    (add mask mask -1)
+    (vector-segment-distance-point! point (-> tri 2) (-> tri 0) :closest dst)
+    (goto done)
+    (nop)
+
+    (label corner-a)
+    (b.nz mask corner-c)
+    (nop)
+
+    ;; corner a
+    (closest-of-two-edges! dst point tri 0 1 2)
+    (goto done)
+    (nop)
+
+    (label corner-c)
+    (closest-of-two-edges! dst point tri 2 0 1)
+    (label done)
+    (none)))
+
+(defun point-in-triangle-cross ((point vector) (normal vector) (a vector) (b vector) (c vector))
+  "Is point inside the triangle?"
+  (rlet ((n :reg vf1)
+         (v0 :reg vf2)
+         (v1 :reg vf3)
+         (v2 :reg vf4)
+         (p :reg vf5)
+         (bc :reg vf6)
+         (bp :reg vf7)
+         (ba :reg vf8)
+         (pc :reg vf9)
+         (pa :reg vf10)
+         (d0)
+         (d1)
+         (d2))
+    ;; compute cross products, dot with normal, storing result in y.
+    ;; then, the sign bit is bit 63 and we can check if it's set with
+    ;; 64-bit integer sign check.
+    (l.q v1 b)
+    (l.q v2 c)
+    (l.q p point)
+    (l.q v0 a)
+    (l.q n normal)
+    (sub bc v1 v2)
+    (sub bp v1 p)
+    (sub ba v1 v0)
+    (sub pc p v2)
+    (sub pa p v0)
+    (opmul acc bc bp)
+    (opmsub v0 acc bp bc)
+    (opmul acc bp ba)
+    (opmsub v1 acc ba bp)
+    (opmul acc pc pa)
+    (opmsub v2 acc pa pc)
+    (mul v0 v0 n)
+    (mul v1 v1 n)
+    (nop.vf)
+    (mul v2 v2 n)
+    (add v0 :y v0 v0 :x)
+    (add v1 :y v1 v1 :x)
+    (add v2 :y v2 v2 :x)
+    (nop.vf)
+    (add v0 :y v0 v0 :z)
+    (add v1 :y v1 v1 :z)
+    (add v2 :y v2 v2 :z)
+    (nop.vf)
+    (m d0 v0)
+    (m d1 v1)
+    (m d2 v2)
+    ;; All three signs are in bit 63.
+    (>= (logior d0 d1 d2) 0)))
+
+(defun point-in-plane-<-point+normal! ((dst vector) (point vector) (normal vector))
+  "Find another point in the same plane."
+  ;; Move a meter on two axes. Save the biggest component for the divide.
+  (let ((d (+ (* (-> normal x) (-> point x))
+              (* (-> normal y) (-> point y))
+              (* (-> normal z) (-> point z)))))
+    (set! (-> dst w) 1.0)
+    (let ((abs-x (abs (-> normal x)))
+          (abs-y (abs (-> normal y)))
+          (abs-z (abs (-> normal z))))
+      (cond
+        ((and (< abs-y abs-x) (< abs-z abs-x))
+         (set! (-> dst y) (+ (meters 1.0) (-> point y)))
+         (set! (-> dst z) (+ (meters 1.0) (-> point z)))
+         (set! (-> dst x)
+               (/ (+ (- (- (* (-> normal y) (-> dst y)))
+                        (* (-> normal z) (-> dst z)))
+                     d)
+                  (-> normal x))))
+        ((and (< abs-x abs-y) (< abs-z abs-y))
+         (set! (-> dst x) (+ (meters 1.0) (-> point x)))
+         (set! (-> dst z) (+ (meters 1.0) (-> point z)))
+         (set! (-> dst y)
+               (/ (- d (* (-> normal x) (-> dst x))
+                     (* (-> normal z) (-> dst z)))
+                  (-> normal y))))
+        (else
+         (set! (-> dst x) (+ (meters 1.0) (-> point x)))
+         (set! (-> dst y) (+ (meters 1.0) (-> point y)))
+         (set! (-> dst z)
+               (/ (+ (- (- (* (-> normal x) (-> dst x)))
+                        (* (-> normal y) (-> dst y)))
+                     d)
+                  (-> normal z)))))))
+  dst)
+
+(defun circle-circle-xz-intersect ((a vector) (b vector) (p vector) (q vector))
+  "Get the intersection points p, q of two circles a, b in the xz plane.
+   Return the number of intersections (0, 1, 2) or -1 for concentric circles."
+  (rlet ((offset :type float)
+         (dx :type float)
+         (dz :type float)
+         (x :type float)
+         (z :type float)
+         (radius :type float)
+         (factor :type float)
+         (dx2 :type float)
+         (dz2 :type float)
+         (offset2 :type float)
+         (mixed :type float)
+         (center-product :type float)
+         (inv-square :type float)
+         (bits) (dx-bits) (count))
+    ;; Subtract the two circle equations to get dx*x + dz*z = offset.
+    (l.s x a)
+    (l.s z a 8)
+    (l.s radius a 12)
+    (rlet ((bx :reg dx)
+           (bz :reg offset)
+           (br :reg dz)
+           (half :reg dx2))
+      (l.s bx b)
+      (l.s bz b 8)
+      (l.s br b 12)
+      (m bits 0.5)
+      (mula.s radius radius)
+      (madda.s bx bx)
+      (madda.s bz bz)
+      (msuba.s br br)
+      (msuba.s x x)
+      (msub.s factor z z)
+      (m half bits)
+      (sub.s dx bx x)
+      (sub.s dz bz z)
+      (mul.s offset factor half))
+
+    (m dx-bits dx)
+    (abs.s factor dx)
+    (m bits dz)
+    (abs.s dz2 dz)
+    (nop)
+    (mul.s dx2 dx dx)
+    (nop)
+    (sub.s factor factor dz2)
+    (b.nz dx-bits solve)
+    (mul.s dz2 dz dz)
+
+    (b.z bits concentric)
+    (nop)
+
+    (label solve)
+    ;; Solve the quadratic for z when |dx| >= |dz|.
+    (m bits factor)
+    (nop)
+    (b.lt bits 0 solve-x)
+    (nop)
+
+    ;; Substitute for x to get qa*z^2 + qb*z + qc = 0.
+    (rlet ((qa :reg x)
+           (qb :reg z)
+           (qc :reg radius)
+           (one :reg dx2)
+           (inv :reg dx)
+           (disc :reg radius))
+      (m bits 1.0)
+      (m one bits)
+      (add.s factor one one)
+      (div.s inv one dx)
+      (mul.s inv-square factor offset)
+      (mul.s mixed offset dz)
+      (mul.s center-product x dz)
+      (mul.s offset2 offset offset)
+      (mul.s inv-square inv-square x)
+      (mula.s x x)
+      (madda.s z z)
+      (msub.s qa radius radius)
+      (mul.s qc inv-square inv)
+      (mul.s inv-square inv inv)
+      (mul.s center-product center-product inv)
+      (mul.s mixed mixed inv-square)
+      (mul.s dz2 dz2 inv-square)
+      (mul.s offset2 offset2 inv-square)
+      (sub.s qc qa qc)
+      (sub.s mixed center-product mixed)
+      (add.s qa dz2 one)
+      (sub.s qb mixed z)
+      (add.s qc offset2 qc)
+      (mul.s qb qb factor)
+
+      ;; Discriminant = qb^2 - 4*qa*qc.
+      (mul.s qc qa qc)
+      (add.s factor factor factor)
+      (mula.s qb qb)
+      (msub.s disc factor qc)
+      (m bits disc)
+      (sqrt.s disc disc)
+      (b.lt bits 0 miss)
+      (nop)
+
+      (b.z bits tangent-z)
+      (nop)
+
+      ;; Solve for both z's and get x from the chord.
+      (m bits 0.5)
+      (m one bits)
+      (m factor r0)
+      (div.s one one qa)
+      (add.s qa disc qb)
+      (sub.s qb disc qb)
+      (sub.s disc factor qa)
+      (mul.s x qb one)
+      (mul.s z disc one)
+      (mul.s disc x dz)
+      (mul.s dz z dz)
+      (sub.s disc offset disc)
+      (sub.s offset offset dz)
+      (mul.s dz inv disc)
+      (mul.s offset inv offset)
+      (s.s dz p)
+      (s.s x p 8)
+      (s.s offset q)
+      (b pair)
+      (s.s z q 8)
+
+      (label tangent-z)
+      (m bits -2.0)
+      (m disc bits)
+      (mul.s qa disc qa)
+      (div.s qa qb qa)
+      (mul.s dz qa dz)
+      (sub.s offset offset dz)
+      (mul.s offset offset inv)
+      (s.s offset p)
+      (s.s qa p 8)
+      (s.s offset q)
+      (b tangent)
+      (s.s qa q 8))
+
+    ;; Swap x and z to divide by the larger component.
+    (label solve-x)
+    ;; Substitute for z to get qa*x^2 + qb*x + qc = 0.
+    (rlet ((qa :reg z)
+           (qb :reg x)
+           (qc :reg radius)
+           (one :reg dz2)
+           (inv :reg dz)
+           (disc :reg radius))
+      (m bits 1.0)
+      (m one bits)
+      (add.s factor one one)
+      (div.s inv one dz)
+      (mul.s inv-square factor offset)
+      (mul.s mixed offset dx)
+      (mul.s center-product z dx)
+      (mul.s offset2 offset offset)
+      (mul.s inv-square inv-square z)
+      (mula.s z z)
+      (madda.s x x)
+      (msub.s qa radius radius)
+      (mul.s qc inv-square inv)
+      (mul.s inv-square inv inv)
+      (mul.s center-product center-product inv)
+      (mul.s mixed mixed inv-square)
+      (mul.s dx2 dx2 inv-square)
+      (mul.s offset2 offset2 inv-square)
+      (sub.s qc qa qc)
+      (sub.s mixed center-product mixed)
+      (add.s qa dx2 one)
+      (sub.s qb mixed x)
+      (add.s qc offset2 qc)
+      (mul.s qb qb factor)
+
+      ;; Discriminant = qb^2 - 4*qa*qc.
+      (mul.s qc qa qc)
+      (add.s factor factor factor)
+      (mula.s qb qb)
+      (msub.s disc factor qc)
+      (m bits disc)
+      (sqrt.s disc disc)
+      (b.lt bits 0 miss)
+      (nop)
+
+      (b.z bits tangent-x)
+      (nop)
+
+      ;; Solve for both x's and get z from the chord.
+      (m bits 0.5)
+      (m dx2 bits)
+      (m factor r0)
+      (div.s qa dx2 qa)
+      (add.s dx2 disc qb)
+      (sub.s qb disc qb)
+      (sub.s disc factor dx2)
+      (mul.s x qb qa)
+      (mul.s z disc qa)
+      (mul.s disc x dx)
+      (mul.s dx z dx)
+      (sub.s disc offset disc)
+      (sub.s offset offset dx)
+      (mul.s dx inv disc)
+      (mul.s offset inv offset)
+      (s.s x p)
+      (s.s dx p 8)
+      (s.s z q)
+      (b pair)
+      (s.s offset q 8)
+
+      (label tangent-x)
+      (m bits -2.0)
+      (m disc bits)
+      (mul.s qa disc qa)
+      (div.s qb qb qa)
+      (mul.s dx qb dx)
+      (sub.s offset offset dx)
+      (mul.s offset offset inv)
+      (s.s qb p)
+      (s.s offset p 8)
+      (s.s qb q)
+      (b tangent)
+      (s.s offset q 8))
+
+    (label miss)
+    (b done)
+    (add.w count r0 0)
+
+    (label tangent)
+    (b done)
+    (add.w count r0 1)
+
+    (label pair)
+    (b done)
+    (add.w count r0 2)
+
+    (label concentric)
+    (b done)
+    (add.w count r0 -1)
+
+    (label done)
+    count))
+
+(defun circle-test ()
+  "Test the circle-circle intersection function."
+  (let ((a (new 'stack 'sphere))
+        (b (new 'stack 'sphere))
+        (p (new 'stack 'vector))
+        (q (new 'stack 'vector))
+        (result (the-as int #f)))
+    (vector-set! a 0.0 0.0 0.0 1.0)
+    (vector-set! b 100.0 0.0 0.0 10000.0)
+    (set! result (circle-circle-xz-intersect a b p q))
+    (format #t "res = ~d~%" result)
+    (format #t "(~f, ~f)~%" (-> p x) (-> p z))
+    (format #t "(~f, ~f)~%" (-> q x) (-> q z))))
+
+(defun vector-circle-tangent-new ((point vector) (circle vector) (a vector) (b vector))
+  "Intersect circle with the circle whose diameter runs from point to center."
+  ;; The radius and tangent meet at a right angle. Both contact points
+  ;; lie on the circle with point and center at opposite ends of a diameter.
+  (let ((mid (new 'stack 'sphere))
+        (offset (new 'stack 'vector))
+        (center (new 'stack 'vector)))
+    (rlet ((half))
+      (m half 0.5)
+      (l.q vf3 circle)
+      (m vf2 half))
+    (l.q vf4 point)
+    (add vf1 vf3 vf4)
+    (sub vf5 vf4 vf3)
+    (mul vf1 vf1 vf2 :x)
+    (mul vf5 vf5 vf2 :x)
+    (mul vf5 :xz vf5 vf5)
+    (add vf5 :x vf5 vf5 :z)
+    (sqrt Q vf5 :x)
+    (wait.q)
+    (mul vf1 :w vf0 Q)
+    (nop.vf) (nop.vf)
+    (s.q vf1 mid)
+    (circle-circle-xz-intersect circle mid a b))
+  (none))
+
+(defun vector-circle-tangent ((point vector) (circle vector) (a vector) (b vector))
+  "Given a circle and point p outside the circle, consider two tangents of c
+   that intesect p and return their intersections with the circle"
+  (let* ((offset (vector-! (new 'stack-no-clear 'vector) circle point))
+         (distance (vector-xz-length offset))
+         (angle (acos (/ (-> circle w) distance))))
+    (cond
+      ((>= (deg 3) angle)
+       ;; somewhat odd special case.
+       (set! (-> a x) (- (-> point x) (-> offset z)))
+       (set! (-> a y) 0.0)
+       (set! (-> a z) (+ (-> point z) (-> offset x)))
+       (set! (-> b x) (+ (-> point x) (-> offset z)))
+       (set! (-> b y) 0.0)
+       (set! (-> b z) (- (-> point z) (-> offset x))))
+      (else
+       (let ((heading (atan (-> offset z) (-> offset x)))
+             (r (- (-> circle w)))
+             (sines (new 'stack-no-clear 'vector))
+             (cosines (new 'stack-no-clear 'vector))
+             (angles (new 'stack-no-clear 'vector)))
+         (set! (-> angles x) (- heading angle))
+         (set! (-> angles y) (+ heading angle))
+         (vector-sincos! sines cosines angles)
+         (set! (-> a x) (+ (-> circle x) (* r (-> cosines x))))
+         (set! (-> a z) (+ (-> circle z) (* r (-> sines x))))
+         (set! (-> b x) (+ (-> circle x) (* r (-> cosines y))))
+         (set! (-> b z) (+ (-> circle z) (* r (-> sines y))))))))
+  (none))
+
+;; Curves are cubic B-splines.
+;; There are control points, which guide the curve, and knots.
+;; Progress through the curve is defined by a variable u, called the parameter.
+;; The knots define which 4 control points influence the curve at a given u.
+;; Control point i is used from knots[i] to knots[i + 4].
+;; Typically, we want the curve to actually go through the first and last control point,
+;; which requires us to repeat the first and last knot value 4 times.
+
+;; example knots: [0 0 0 0 .25 .5 .75 1 1 1 1]
+
+;; Points on the curve are computed by interpolating between control points.
+;; The interpolation weights are calculated by b-spline basis functions.
+
+(defun find-knot-span ((high int) (low int) (u float) (knots (pointer float)))
+  "Find i with knot[i] <= u < knot[i+1]. The last knot belongs to the last span."
+  (declare (inline))
+  (rlet ((value :type float) (left :type float) (right :type float)
+         (whole :bind 'lexical) (ptr) (mid) (result) (lo) (hi))
+    (m value u)
+    (add whole high 1)
+    (sl.l whole whole 2)
+    (add whole knots whole)
+    (l.s left whole)
+    (b (= left value) done)
+    (m result high)
+
+    ;; PERF: in many cases, the knots are uniformly spaced,
+    ;; so we can skip the binary search.
+    (cvt.w.s left value)
+    (m whole left)
+    (add mid whole 3)
+    (sl.l ptr mid 2)
+    (add ptr ptr knots)
+    (l.s left ptr)
+    (l.s right ptr 4)
+    (b (not (<= left value)) search)
+    (nop)
+
+    (b (not (< value right)) search)
+    (m result mid)
+
+    (b done)
+    (nop)
+
+    ;; Binary search.
+    (label search)
+    (m lo low)
+    (add hi high 1)
+    (label next)
+    (add mid lo hi)
+    (set! mid (ash mid -1))
+    (sl.l ptr mid 2)
+    (add ptr knots ptr)
+    (l.s left ptr)
+    (b (not (< value left)) check-right)
+    (nop)
+
+    (b next)
+    (m hi mid)
+
+    (label check-right)
+    (l.s left ptr 4)
+    (b (< value left) found)
+    (nop)
+
+    (b next)
+    (m lo mid)
+
+    (label found)
+    (m result mid)
+    (b (= result whole) done)
+    (nop)
+
+    (nop)
+    (nop)
+    (label done)
+    result))
+
+(defun calculate-basis-functions-vector! ((dst vector) (span int) (u float) (knots (pointer float)))
+  "Compute the four cubic basis weights for this span."
+  (rlet ((left1 :type float :bind 'lexical)
+         (one :type float :bind 'lexical)
+         (left2 :type float :bind 'lexical)
+         (value :type float :bind 'lexical)
+         (right1 :type float :bind 'lexical)
+         (right2 :type float :bind 'lexical)
+         (left3 :type float :bind 'lexical)
+         (right3 :type float :bind 'lexical)
+         (weight2 :type float :bind 'lexical)
+         (weight0 :type float :bind 'lexical)
+         (weight1 :type float :bind 'lexical)
+         (scaled :type float :bind 'lexical)
+         (k) (one-bits))
+    (sl.w k span 2)
+    (m one-bits (the-as int 1.0))
+    (m value u)
+    (add.w k knots k)
+    (m one one-bits)
+    (m right2 one)
+    (m left1 r0)
+    (m left1 r0)
+
+    ;; Linear weights from the two knots around u.
+    (l.s left1 k)
+    (l.s left2 k 4)
+    (sub.s left1 value left1)
+    (sub.s right1 left2 value)
+    (add.s left2 right1 left1)
+    (div.s weight1 one left2)
+
+    ;; Form the three quadratic weights.
+    (l.s left2 k -4)
+    (l.s weight2 k 8)
+    (sub.s left2 value left2)
+    (add.s weight0 right1 left2)
+    (l.s left3 k -8)
+    (l.s right3 k 12)
+    (div.s weight0 one weight0)
+    (mul.s right2 right2 weight1)
+    (mul.s scaled right1 right2)
+    (mul.s weight1 left1 right2)
+    (sub.s right2 weight2 value)
+    (mul.s weight2 scaled weight0)
+    (add.s weight0 right2 left1)
+    (div.s scaled one weight0)
+    (mul.s weight0 right1 weight2)
+    (mul.s weight2 left2 weight2)
+    (mul.s scaled weight1 scaled)
+    (mul.s weight1 right2 scaled)
+    (add.s weight1 weight1 weight2)
+    (mul.s weight2 left1 scaled)
+
+    ;; Split each quadratic weight between two neighboring cubic weights.
+    (rlet ((r3 :reg value)
+           (temp :reg right3)
+           (w0 :reg right1)
+           (w1 :reg right2)
+           (w2 :reg left2)
+           (w3 :reg left1))
+      (sub.s left3 value left3)
+      (sub.s r3 right3 value)
+      (add.s temp right1 left3)
+      (div.s temp one temp)
+      (mul.s temp weight0 temp)
+      (mul.s w0 right1 temp)
+      (mul.s left3 left3 temp)
+
+      (add.s temp right2 left2)
+      (div.s temp one temp)
+      (mul.s temp weight1 temp)
+      (mul.s w1 right2 temp)
+      (add.s w1 w1 left3)
+      (mul.s w2 left2 temp)
+
+      (add.s left3 r3 left1)
+      (div.s one one left3)
+      (mul.s one weight2 one)
+      (mul.s r3 r3 one)
+      (add.s w2 r3 w2)
+      (mul.s w3 left1 one)
+      (s.s w0 dst)
+      (s.s w1 dst 4)
+      (s.s w2 dst 8)
+      (s.s w3 dst 12)))
+  dst)
+
+(defun curve-evaluate! ((dst vector) (u float) (verts (inline-array vector))
+                        (count int) (knots (pointer float)) (num-knots int))
+  "Get a position on the curve."
+  (let ((weights (new 'static 'vector))
+        (span 0))
+    (let ((first (-> knots 0))
+          (last (-> knots (- num-knots 1))))
+      (*! u last)
+      (set! u (max (min u last) first))
+      (set! span (find-knot-span (- num-knots 5) 3 u knots)))
+    (calculate-basis-functions-vector! weights span u knots)
+
+    ;; Interpolate the four control points ending at span.
+    (rlet ((ptr) (result))
+      (add.w ptr span -3)            (l.q vf6 weights)
+      (sl.w ptr ptr 4)               (add vf1 :w vf0 vf0 :x)
+      (add ptr ptr verts)            (nop)
+      (nop)                          (l.q vf2 ptr)
+      (nop)                          (l.q vf3 ptr 16)
+      (nop)                          (l.q vf4 ptr 32)
+      (nop)                          (l.q vf5 ptr 48)
+      (mul acc vf2 vf6 :x)           (nop)
+      (madd acc :xyz acc vf3 vf6 :y) (nop)
+      (madd acc :xyz acc vf4 vf6 :z) (nop)
+      (madd vf1 :xyz acc vf5 vf6 :w) (nop)
+      (nop)                          (nop)
+      (nop)                          (nop)
+      (nop)                          (nop)
+      (nop)                          (s.q vf1 dst)
+      (m result vf1))
+    dst))
+
+(defun curve-get-pos! ((dst vector) (u float) (path curve))
+  "Get a point on the curve. u goes from 0 to 1."
+  (curve-evaluate! dst u (-> path cverts) (-> path num-cverts)
+                   (-> path knots) (-> path num-knots)))
+
+(defun curve-length ((path curve))
+  "Compute the length of curve (approximate) by adding up line segments."
+  (let ((prev (new 'stack 'vector))
+        (pos (new 'stack 'vector))
+        (steps (* 3 (-> path num-cverts)))
+        (length 0.0))
+    (curve-evaluate! pos (-> path knots 0) (-> path cverts) (-> path num-cverts)
+                     (-> path knots) (-> path num-knots))
+    (dotimes (i steps)
+      (vector-copy! prev pos)
+      (curve-evaluate! pos (/ (the float (+ i 1)) (the float steps))
+                       (-> path cverts) (-> path num-cverts)
+                       (-> path knots) (-> path num-knots))
+      (+! length (vector-vector-distance prev pos)))
+    length))
+
+(defun curve-copy! ((dst curve) (src curve))
+  "Shallow-copy curve."
+  (set! (-> dst cverts) (-> src cverts))
+  (set! (-> dst num-cverts) (-> src num-cverts))
+  (set! (-> dst knots) (-> src knots))
+  (set! (-> dst num-knots) (-> src num-knots))
+  (set! (-> dst length) (-> src length))
+  dst)
+
+(defun curve-closest-point ((path curve) (point vector) (u float) (distance float)
+                            (iterations int) (follow-dist float))
+  "Search for u that gets closest to the given point.
+   The follow-dist can be set such that we search for the u for something that
+   follows behind some point (eg: camera tracking a player)"
+  (let ((length (curve-length path))
+        (a (new 'stack-no-clear 'vector))
+        (b (new 'stack-no-clear 'vector))
+        (lo 0.0)
+        (hi 0.0)
+        (da 0.0)
+        (db 0.0)
+        (radius 0.5)
+        (step 0.0))
+    (when (> distance 0.0)
+      (set! radius (/ distance length)))
+    (set! u (- u (/ follow-dist length)))
+    (set! lo (- u radius))
+    (set! hi (+ u radius))
+    (curve-get-pos! a lo path)
+    (curve-get-pos! b hi path)
+    (set! da (vector-vector-distance-squared a point))
+    (set! db (vector-vector-distance-squared b point))
+    (while (> iterations 0)
+      (+! iterations -1)
+      (set! step (* 0.5 radius))
+      (cond
+        ((< da db)
+         (curve-get-pos! b u path)
+         (set! db (vector-vector-distance-squared b point))
+         (set! hi u)
+         (set! u (- u step)))
+        (else
+         (curve-get-pos! a u path)
+         (set! da (vector-vector-distance-squared a point))
+         (set! lo u)
+         (set! u (+ u step))))
+      (set! radius step)
+      (set! u (min 1.0 (max 0.0 u))))
+    (if (< da db)
+        (set! u lo)
+        (set! u hi))
+    (+ u (/ follow-dist length))))
+
+(defun vector-plane-distance ((point vector) (plane-pt vector) (normal vector))
+  "Signed distance from point to the plane."
+  (vector-dot (vector-! (new 'stack-no-clear 'vector) point (the-as vector (&-> plane-pt quad)))
+              normal))

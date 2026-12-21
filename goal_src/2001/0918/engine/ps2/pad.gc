@@ -1,0 +1,225 @@
+;; Read both controllers once a frame and keep the last three samples.
+
+(defenum pad-buttons
+  (select
+   lpush
+   rpush
+   start
+   up
+   right
+   down
+   left
+   l2
+   r2
+   l1
+   r1
+   triangle
+   circle
+   x
+   square)
+  :bit-list #t
+  :type uint32)
+
+(define *cheat-mode* #t)
+
+(deftype hw-cpad (basic)
+  ((valid   uint8 :print-as hex)  ;; high bit set if we couldn't read the pad
+   (status  uint8 :print-as hex)  ;; high nibble is the controller type
+   (button0 uint16 :print-as hex)
+   (rightx  uint8)
+   (righty  uint8)
+   (leftx   uint8)
+   (lefty   uint8)
+   (abutton uint8 12)             ;; button pressures
+   (dummy   uint8 12))
+  (:documentation "Data for the pad driver."))
+
+(deftype cpad-info (hw-cpad)
+  ((number             int32)
+   (cpad-file          int32)
+   (button0-abs        pad-buttons 3) ;; held down
+   (button0-shadow-abs pad-buttons 1) ;; copy saved before the game eats any buttons
+   (button0-rel        pad-buttons 3) ;; just pressed
+   (stick0-dir         float)
+   (stick0-speed       float)
+   (new-pad            int32)
+   (state              int32)
+   (align              uint8 6)
+   (direct             uint8 6)
+   (buzz-val           uint8 2)
+   (buzz-time          time-frame 2)
+   (buzz               basic)
+   (change-time        time-frame))
+  (:documentation "GOAL additions to the pad driver data.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (number int)) _type_)))
+
+(defun cpad-invalid! ((pad cpad-info))
+  "Release all buttons and center both sticks."
+  (logior! (-> pad valid) #x80)
+  (set! (-> pad button0) 0)
+  (set! (-> pad button0-abs 0) (pad-buttons))
+  (set! (-> pad button0-shadow-abs 0) (pad-buttons))
+  (set! (-> pad button0-rel 0) (pad-buttons))
+  (dotimes (i 12)
+    (aop-align 64) ;; TODO nops
+    (set! (-> pad abutton i) 0))
+  (set! (-> pad stick0-dir) 0.0)
+  (set! (-> pad stick0-speed) 0.0)
+  (set! (-> pad rightx) 128)
+  (set! (-> pad righty) 128)
+  (set! (-> pad leftx) 128)
+  (set! (-> pad lefty) 128)
+
+  (set! (-> pad align 0) 0)
+  (set! (-> pad align 1) 1)
+  (set! (-> pad align 2) #xff)
+  (set! (-> pad align 3) #xff)
+  (set! (-> pad align 4) #xff)
+  (set! (-> pad align 5) #xff)
+  (dotimes (i 6)
+    (set! (-> pad direct i) 0))
+  ;; BUG: clears motor 0 twice.
+  (dotimes (i 2)
+    (set! (-> pad buzz-val 0) 0)
+    (set! (-> pad buzz-time 0) (the-as time-frame 0)))
+  pad)
+
+(defmethod new cpad-info ((allocation symbol) (type-to-make type) (number int))
+  "Allocate and open a cpad."
+  (let ((pad (object-new)))
+    (set! (-> pad number) number)
+    (set! (-> pad buzz) #f)
+    (cpad-open pad number)
+    (cpad-invalid! pad)))
+
+(deftype cpad-list (basic)
+  ((num-cpads int32)
+   (cpads     cpad-info 2))
+  (:documentation "list of connected controllers.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type)) _type_)))
+
+(defmethod new cpad-list ((allocation symbol) (type-to-make type))
+  "Allocate and open both cpads."
+  (let ((pads (object-new)))
+    (set! (-> pads num-cpads) 2)
+    (set! (-> pads cpads 0) (new 'global 'cpad-info 0))
+    (set! (-> pads cpads 1) (new 'global 'cpad-info 1))
+    pads))
+
+(defun analog-input ((raw int) (center float) (dead-zone float) (full-scale float) (range float))
+  "Scale one axis to +/- range, leaving a dead spot around center."
+  (let* ((x (- (the float raw) center))
+         (distance (- (abs x) dead-zone)))
+    (set! full-scale (- full-scale dead-zone))
+    (when (< x 0.0)
+      (set! range (- range)))
+    (cond
+      ((>= 0.0 distance) 0.0)
+      ((>= distance full-scale) range)
+      (else (/ (* distance range) full-scale)))))
+
+(defun cpad-set-buzz! ((pad cpad-info) (motor int) (amount int) (duration time-frame))
+  "Vibrate the controller for duration. Send amount = 0 to stop.
+   If the controller is already vibrating at a lower amount, overwrite that.
+   If the controller is vibrating at an equal amount, extend to the later of end durations
+   If the controller is vibrating more, ignore this."
+  (cond
+    ((zero? amount)
+     (set! (-> pad buzz-val motor) 0))
+    ((= amount (-> pad buzz-val motor))
+     (set! (-> pad buzz-time motor)
+           (max (-> pad buzz-time motor) (+ (get-current-time) duration))))
+    ((< (-> pad buzz-val motor) amount)
+     (set! (-> pad buzz-val motor) amount)
+     (set! (-> pad buzz-time motor) (+ (get-current-time) duration))))
+  (none))
+
+(define *cpad-list* (new 'global 'cpad-list))
+(define *cpad-debug* #f)
+
+(defmacro cpad-hold (index)
+  `(-> *cpad-list* cpads ,index button0-abs 0))
+
+(defmacro cpad-pressed (index)
+  `(-> *cpad-list* cpads ,index button0-rel 0))
+
+(defmacro cpad-hold? (index &rest buttons)
+  "Is button held?"
+  `(logtest? (cpad-hold ,index) (pad-buttons ,@buttons)))
+
+(defmacro cpad-pressed? (index &rest buttons)
+  "Is button pressed this frame?"
+  `(logtest? (cpad-pressed ,index) (pad-buttons ,@buttons)))
+
+(defun service-cpads ()
+  "Poll the pads and set up the motor commands for the next read."
+  (let ((pads *cpad-list*))
+    (dotimes (i (-> pads num-cpads))
+      (let ((pad (-> *cpad-list* cpads i)))
+        (cpad-get-data pad)
+        (cond
+          ((zero? (logand (-> pad valid) #x80))
+           (dotimes (motor 2)
+             (cond
+               ((and (-> pad buzz)
+                     (< (get-current-time) (-> pad buzz-time motor))
+                     (= *master-mode* 'game))
+                (case motor
+                  ;; smaller motor has a bit pattern of on/off, indexed by frame.
+                  (0 (set! (-> pad direct motor)
+                           (logand (ash (-> pad buzz-val motor) (- (logand (get-current-time) 7))) 1)))
+                  ;; bigger motor has variable speed.
+                  (1 (set! (-> pad direct motor) (-> pad buzz-val motor)))))
+               (else
+                (set! (-> pad buzz-val motor) 0)
+                (set! (-> pad direct motor) 0))))
+
+           ;; Use the saved copy for last frame so clearing a button doesn't
+           ;; make it look like we pressed it again.
+           (set! (-> pad button0-abs 2) (-> pad button0-abs 1))
+           (set! (-> pad button0-abs 1) (-> pad button0-shadow-abs 0))
+           (set! (-> pad button0-rel 2) (-> pad button0-rel 1))
+           (set! (-> pad button0-rel 1) (-> pad button0-rel 0))
+           (let ((buttons (the-as pad-buttons (-> pad button0))))
+             (set! (-> pad button0-shadow-abs 0) buttons)
+             (set! (-> pad button0-abs 0) buttons))
+           (set! (-> pad button0-rel 0)
+                 (logand (-> pad button0-abs 0) (lognot (-> pad button0-abs 1))))
+
+           (when *cpad-debug*
+             (set! (-> pad leftx) 255)
+             (set! (-> pad rightx) 255))
+
+           (set! (-> pad stick0-speed) 1.0)
+           (cond
+             ((= (ash (-> pad status) -4) 7)
+              ;; DualShock. Flip Y so pushing forward gives a positive value.
+              (let ((x (* (/ 1.0 128.0) (the float (- (-> pad leftx) 128))))
+                    (y (* (/ 1.0 128.0) (the float (- 127 (-> pad lefty))))))
+                (set! (-> pad stick0-dir) (atan (- x) y))
+                (set! (-> pad stick0-speed) (min 1.0 (sqrtf (+ (* x x) (* y y)))))
+                (when (< (-> pad stick0-speed) 0.3)
+                  (set! (-> pad stick0-speed) 0.0))))
+             (else
+              (set! (-> pad stick0-dir) 0.0)
+              (set! (-> pad stick0-speed) 0.0)))
+           (when (or (!= (-> pad button0-abs 0) (-> pad button0-abs 1))
+                     (< 0.3 (-> pad stick0-speed))
+                     (zero? (-> pad change-time)))
+             (set! (-> pad change-time) (get-current-time))))
+          (else (cpad-invalid! pad))))))
+  *cpad-list*)
+
+(defun buzz-stop! ((index int))
+  "Stop all vibration"
+  (cpad-set-buzz! (-> *cpad-list* cpads index) 0 0 (the-as time-frame 0))
+  (cpad-set-buzz! (-> *cpad-list* cpads index) 1 0 (the-as time-frame 0))
+  (none))
+
+(defmacro cpad-clear! (index &rest buttons)
+  "Clear these buttons for the rest of this frame."
+  `(begin
+     (set! (cpad-hold ,index) (logand (cpad-hold ,index) (lognot (pad-buttons ,@buttons))))
+     (set! (cpad-pressed ,index) (logand (cpad-pressed ,index) (lognot (pad-buttons ,@buttons))))))

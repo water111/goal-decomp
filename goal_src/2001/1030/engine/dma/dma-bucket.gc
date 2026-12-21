@@ -1,0 +1,39 @@
+
+(defun dma-buffer-add-buckets ((buf dma-buffer) (count int))
+  "Reserve a row of empty buckets at the front of the buffer."
+  (let* ((first (the-as dma-bucket (-> buf base)))
+         (bucket first))
+    (dotimes (i count)
+      ;; For an empty bucket, the head is also the tail.
+      (set! (-> bucket tag)
+            (new 'static 'dma-tag :id (dma-tag-id next)
+                 :addr (the-as uint (&+ bucket (size-of dma-bucket)))))
+      (set! (-> bucket last) (the-as (pointer dma-tag) bucket))
+      (&+! bucket (size-of dma-bucket)))
+    (set! (-> buf base) (the-as pointer bucket))
+    (the-as (inline-array dma-bucket) first)))
+
+(defun dma-buffer-patch-buckets ((buckets (inline-array dma-bucket)) (count int))
+  "Take an array of buckets and patch them into one large DMA chain.
+   The last bucket is patched into whatever comes next!"
+  (when (nonzero? buckets)
+    (dotimes (i count)
+      (set! (-> buckets 0 last 0 addr) (the-as uint (-> buckets 1)))
+      (set! (-> buckets 0 last) (the (pointer dma-tag) 0))
+      (&+! buckets (size-of dma-bucket))))
+  buckets)
+
+(defmacro bucket-tail (bucket)
+  "Get the pointer to the next field of the last tag.
+   It's more efficient to use this than the bitfield access."
+  `(-> (the (pointer pointer) (-> ,bucket last)) 1))
+
+(defun dma-bucket-insert-tag ((buckets (inline-array dma-bucket)) (index int)
+                              (start pointer) (end (pointer dma-tag)))
+  "Append a chain ending in a zero-length NEXT tag. end points at that tag."
+  (let ((bucket (-> buckets index)))
+    (set! (bucket-tail bucket) start)
+    (set! (-> bucket last) end)
+    start))
+
+(none)

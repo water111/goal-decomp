@@ -91,7 +91,9 @@ impl Asm {
             sym!("mtlo1") => Self::Generic(Opcode::Mtlo1),
             sym!("mflo1") => Self::Generic(Opcode::Mflo1),
             sym!("j") => Self::Generic(Opcode::Jr),
+            sym!("add.w") => Self::RegOrImm { immediate: Opcode::Addiu, variable: Opcode::Addu },
             sym!("sub.w") => Self::Generic(Opcode::Subu),
+            sym!("lui") => Self::Generic(Opcode::Lui),
             sym!("and.l") => Self::RegOrImm { immediate: Opcode::Andi, variable: Opcode::And },
             sym!("or.l") => Self::RegOrImm { immediate: Opcode::Ori, variable: Opcode::Or },
             sym!("sl.l") => Self::RegOrImm { immediate: Opcode::Dsll, variable: Opcode::Dsllv },
@@ -102,15 +104,19 @@ impl Asm {
             sym!("sub.vw") => Self::Generic(Opcode::Psubw),
             sym!("ceq.vw") => Self::Generic(Opcode::Pceqw),
             sym!("pack.vh") => Self::Generic(Opcode::Ppach),
+            sym!("rot3.vw") => Self::Generic(Opcode::Prot3w),
             sym!("add.s") => Self::Generic(Opcode::Adds),
             sym!("sub.s") => Self::Generic(Opcode::Subs),
             sym!("mul.s") => Self::Generic(Opcode::Muls),
             sym!("div.s") => Self::Generic(Opcode::Divs),
+            sym!("sqrt.s") => Self::Generic(Opcode::Sqrts),
             sym!("abs.s") => Self::Unary { scalar: Opcode::Abss, vector: Opcode::Vabs },
             sym!("adda.s") => Self::Generic(Opcode::Addas),
             sym!("mula.s") => Self::Generic(Opcode::Mulas),
             sym!("madda.s") => Self::Generic(Opcode::Maddas),
+            sym!("msuba.s") => Self::Generic(Opcode::Msubas),
             sym!("madd.s") => Self::Generic(Opcode::Madds),
+            sym!("msub.s") => Self::Generic(Opcode::Msubs),
             sym!("cvt.s.w") => Self::Unary { scalar: Opcode::Cvtsw, vector: Opcode::Vitof0 },
             sym!("cvt.w.s") => Self::Unary { scalar: Opcode::Cvtws, vector: Opcode::Vftoi0 },
             sym!("s.s") => Self::Memory(Opcode::Swc1),
@@ -218,22 +224,24 @@ impl FileCompiler<'_> {
                     _ => return Err(key.err("unknown or duplicate rlet option")),
                 }
             }
-            let fresh = alias.is_none();
             let (reg, ty) = if let Some((reg, old_ty)) = alias {
                 (reg, ty.unwrap_or(old_ty))
             } else {
                 let ty = ty.unwrap_or_else(|| self.ty("int"));
-                if self.value_type(ty)?.is_some_and(|v| v.fpr) {
-                    return Err(name.err("rlet needs an explicit register for float bindings"));
-                }
-                (IrReg::VReg(self.new_gpr_for_type(ty)?), ty)
+                let layout = self.memory_layout(ty)?;
+                let reg = self.current.function.new_reg(VRegDef {
+                    kind: layout.reg_kind(),
+                    layout,
+                    single_web: true,
+                });
+                (IrReg::VReg(reg), ty)
             };
 
             let lexical = lexical.unwrap_or(false);
-            if (fresh || lexical) && let IrReg::VReg(id) = reg {
-                self.current.function.regs[id.index()].single_web = true;
-            }
             if lexical {
+                if let IrReg::VReg(id) = reg {
+                    self.current.function.regs[id.index()].single_web = true;
+                }
                 reserved.push(reg.clone());
             }
             if scope

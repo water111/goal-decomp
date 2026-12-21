@@ -1,0 +1,224 @@
+
+(defmacro square (x)
+  "x * x"
+  (with-gensyms (value)
+    `(let ((,value ,x))
+       (* ,value ,value))))
+
+(defun truncate ((x float))
+  "Truncate x toward zero, returning a float
+   containing an integer."
+  (declare (inline))
+  (the float (the int x)))
+
+(defun integral? ((x float))
+  "Is x an integer?"
+  (= (truncate x) x))
+
+(defun fractional-part ((x float))
+  "The fractional part of a float. Eg: 1.23 -> 0.23. Returns negative values for negative inputs."
+  (- x (truncate x)))
+
+
+(deftype rgba (uint32)
+  ((r uint8)
+   (g uint8)
+   (b uint8)
+   (a uint8))
+  (:documentation "RGBA as packed 4 uint8's into a u32."))
+
+(defmacro static-rgba (r g b a)
+  "helper to make a new rgba constant."
+  `(new 'static 'rgba :r ,r :g ,g :b ,b :a ,a))
+
+(deftype xyzw (uint128)
+  ((x int32)
+   (y int32)
+   (z int32)
+   (w int32))
+  (:documentation "4x int32's packed into a uint128."))
+
+(deftype xyzwh (uint128)
+  ((x int16)
+   (y int16 :offset 32)
+   (z int16 :offset 64)
+   (w int16 :offset 96))
+  (:documentation "4x int16's packed into a uint128."))
+
+(defun log2 ((x int))
+  "Get floor(log2(x)) efficiently"
+  ;; convert to float, then get exponent
+  ;; and remove bias.
+  (+ (ash (the-as int (the float x)) -23) -127))
+
+(defun seek ((x float) (target float) (diff float))
+  "Move x toward target by at most diff without going past."
+  (let* ((x (the float x))
+         (target (the float target))
+         (diff (the float diff))
+         (delta (- target x)))
+    (cond
+      ((>= diff (abs delta))
+       target)
+      ((>= delta 0.0)
+       (+ x diff))
+      (else
+       (- x diff)))))
+
+(defun lerp ((y0 float) (y1 float) (x float))
+  "Linearly interpolate from y0 to y1 by the unclamped x."
+  (+ y0 (* x (- y1 y0))))
+
+(defun lerp-scale ((y0 float) (y1 float) (x float) (x0 float) (x1 float))
+  "Map x from [x0, x1] to [y0, y1], clamping the normalized x to [0, 1]."
+  (let ((scale (max 0.0 (min 1.0 (/ (- x x0) (- x1 x0))))))
+    (+ (* (- 1.0 scale) y0) (* scale y1))))
+
+(defun lerp-clamp ((y0 float) (y1 float) (x float))
+  "Linearly interpolate from y0 to y1 after clamping x to [0, 1]."
+  (cond
+    ((>= 0.0 x)
+     y0)
+    ((>= x 1.0)
+     y1)
+    (else
+     (+ (* (- 1.0 x) y0) (* x y1)))))
+
+(defun seekl ((x int) (target int) (diff int))
+  "Move x toward target by at most diff without going past."
+  (let ((delta (- target x)))
+    (cond
+      ((>= diff (abs delta))
+       target)
+      ((>= delta 0)
+       (+ x diff))
+      (else
+       (- x diff)))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;; random vu hardware
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; VU0 has a random number generator, which stores
+;; its state as a float in [1, 2). (likely storing only
+;; the fraction bits in hardware).
+;; This is implemented as a random number generator on the fraction bits,
+;; so it produces uniformly random values in this range.
+
+(defun rand-vu-init ((seed float))
+  "Initialize the VU0 random number generator"
+  (m R seed))
+
+;; this is _almost_ sqrt(2) = 1.414
+(rand-vu-init 1.418091058731079)
+
+(defun rand-vu ()
+  "Advance random number generator and return uniform random in [0, 1)."
+  (m vf1 R)
+  ;; this is trying to add in randomness by xoring in the square root.
+  ;; however, it doesn't actually wait for the sqrt operation to
+  ;; finish, so it xor's in whatever happened to be in Q before.
+  ;; on top of the less-than-ideal PS2 hardware RNG makes the randomness
+  ;; very poor.
+  (sqrt Q vf1 :x)
+  (m vf2 :x Q)
+  (xor R vf2 :x)
+  ;; advance rng, write to vf1
+  (rnext R vf1)
+  ;; subtract 1
+  (sub vf1 vf1 vf0 :w)
+  ;; return!
+  (the-as float vf1))
+
+(defun rand-vu-nostep ()
+  "Get the next random number without advancing the RNG."
+  (m vf1 R)
+  (sub vf1 vf1 vf0 :w)
+  (the-as float vf1)
+  )
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;; random vu utilities
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(defun rand-vu-float-range ((x0 float) (x1 float))
+  "Return float within [x0, x1)."
+  (+ x0 (* (rand-vu) (- x1 x0))))
+
+(defun rand-vu-percent? ((prob float))
+  "Return true with the given probability."
+  (>= prob (rand-vu)))
+
+(defun rand-vu-int-range ((first int) (second int))
+  "Return an integer between first and second, inclusive.
+   Operands can be in any order."
+  ;; expand range by one to make the result inclusive
+  (if (< first second)
+      (set! second (+ second 1))
+      (set! first (+ first 1)))
+  ;; sample
+  (let ((x (rand-vu-float-range (the float first) (the float second))))
+    ;; truncate rounds toward zero, so (-1, 1) all maps to zero.
+    ;; account for this
+    (if (< x 0.0)
+        (set! x (+ -1.0 x)))
+    (the int x)))
+
+(defun rand-vu-int-count ((maximum int))
+  "Return random integer in [0, maximum), maximum > 0."
+  (the int (* (rand-vu) (the float maximum))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;; Terrible Random Integer Generator
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(deftype random-generator (basic)
+  ((seed uint32))
+  (:documentation "Random 31-bit integer generator."))
+
+(define *random-generator* (new 'global 'random-generator))
+
+;; likely implemented by Eddie.
+(set! (-> *random-generator* seed) #x666edd1e)
+
+
+(defun rand-uint31-gen ((generator random-generator))
+  "Advance generator and return 31-bit random."
+
+  ;; This is a not-quite-right park-miller random generator.
+  ;; Park-Miller is
+  ;; (16807 * seed) % (2^31 - 1)
+  ;; but there's a trick to avoid the mod! Split into 31-bit low and high.
+  ;; (16807 * seed) = high * 2^31 + low
+  ;; we know that (1 * 2^32) % (2^31 - 1) = 1
+  ;; so           (n * n^32) % (2^31 - 1) = n
+  ;;    new_seed    = high + low
+  ;; This broken generator still does ok, it cycles through 28,099,609
+  ;; random values, compared to 2,147,483,646 in the correct version.
+  
+  (let ((seed (-> generator seed)))
+    (rlet ((low :type uint)
+           (high :type uint)
+           (carry :type uint))
+      ;; multiply by 16807 and get lower and upper 32 bits in low and high.
+      (set! high 16807)
+      (mult.w low high seed)
+      (m high hi)
+
+      ;; but we want low to be 31 bits, not 32, so we move the highest bit
+      ;; from low to high. Start by shifting high 1 to the right
+      (+! high high)
+      ;; get the highest bit of low in position 0
+      (sr.uw carry low 31)
+      ;; add it in.
+      (logior! high carry)
+      ;; now add them to get the mod!
+      (+! low high)
+
+      ;; BUG: if the addition above produces a nonzero bit in
+      ;; the top bit, we should carry it. But instead we discard it!
+      (sl.w low low 1)
+      (sr.uw low low 1)
+      (set! (-> generator seed) low))))
+
+(none)

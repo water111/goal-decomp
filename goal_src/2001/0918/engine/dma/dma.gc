@@ -1,0 +1,329 @@
+
+(defun dma-sync-hang ((bank dma-bank))
+  "Wait forever for the channel to finish."
+  (rlet ((status :type dma-chcr))
+    (label poll)
+    (l.w status bank)
+    (set! status (logand DMA_CHCR_STR status))
+    (nop) (nop)
+    (nop) (nop)
+    (b.nz status poll)
+    (nop))
+  (none))
+
+(defun dma-sync-crash ((bank dma-bank))
+  "Give up after five million tries."
+  (let ((count 5000000))
+    (while (nonzero? (logand DMA_CHCR_STR (-> bank chcr)))
+      (if (zero? count)
+          (assertion-failed)
+          (+! count -1))))
+  (none))
+
+(defmacro dma-wait (bank)
+  "Wait for dma completion using Sony library function."
+  `(dma-sync (the-as pointer ,bank) 0 0))
+
+(defmacro dma-address (addr)
+  "Strip off the EE mapping bits. Scratchpad gets its own bit in MADR and TADR."
+  (with-gensyms (a)
+    `(let ((,a ,addr))
+       (logior (logand ,a #xfffffff)
+               (if (= (logand ,a #x70000000) #x70000000)
+                   #x80000000
+                   0)))))
+
+(defmacro dma-start (bank chcr)
+  "Start dma by setting bank's channel control register."
+  `(begin
+     (sync.l)
+     (set! (-> ,bank chcr) ,chcr)
+     (sync.l)))
+
+(defun dma-send ((bank dma-bank) (addr uint) (qwc uint))
+  "Start a normal transfer. The buffer can be in scratchpad."
+  (dma-wait bank)
+  (flush-cache 0)
+  (sync.l)
+  (set! (-> bank madr) (dma-address addr))
+  (set! (-> bank qwc) qwc)
+  (dma-start bank DMA_CHCR_STR)
+  (none))
+
+(defmacro dma-start-chain (bank addr tte)
+  "Start dma chain transfer from tag address."
+  `(begin
+     (sync.l)
+     (set! (-> ,bank qwc) 0)
+     (set! (-> ,bank tadr) (dma-address ,addr))
+     (dma-start ,bank (new 'static 'dma-chcr :dir 1 :mod 1 :tte ,tte :str 1))))
+
+(defun dma-send-chain ((bank dma-bank-source) (addr uint))
+  "Start a chain, sending the upper half of each tag too."
+  (dma-wait bank)
+  (flush-cache 0)
+  (dma-start-chain bank addr 1)
+  (none))
+
+(defun dma-send-chain-no-tte ((bank dma-bank-source) (addr uint))
+  "Start a chain without sending the tags."
+  (dma-wait bank)
+  (flush-cache 0)
+  (dma-start-chain bank addr 0)
+  (none))
+
+(defun dma-send-chain-no-flush ((bank dma-bank-source) (addr uint))
+  "Start a chain, skipping the cache flush. User must handle data cache writeback."
+  (dma-wait bank)
+  (dma-start-chain bank addr 1)
+  (none))
+
+;; Scratchpad transfers. MADR is always the main memory end of the transfer.
+(defmacro dma-start-spr (bank mem spr qwc)
+  "Start a transfer to or from the scratchpad."
+  `(begin
+     (set! (-> ,bank madr) ,mem)
+     (set! (-> ,bank sadr) ,spr)
+     (set! (-> ,bank qwc) ,qwc)
+     (dma-start ,bank DMA_CHCR_STR)))
+
+(defmacro dma-transfer-spr (bank mem spr qwc wait?)
+  "Do a scratchpad transfer and maybe wait."
+  `(begin
+     (sync.l)
+     (dma-start-spr ,bank (logand ,mem #xfffffff) (logand ,spr #xfffffff) ,qwc)
+     (when ,wait? (dma-wait ,bank))))
+
+(defun dma-send-to-spr ((spr uint) (mem uint) (qwc uint) (wait? symbol))
+  "Send data to the scratchpad."
+  (let ((bank SPR_TO_BANK))
+    (dma-wait bank)
+    (flush-cache 0)
+    (dma-transfer-spr bank mem spr qwc wait?))
+  (none))
+
+(defun dma-send-to-spr-no-flush ((spr uint) (mem uint) (qwc uint) (wait? symbol))
+  "Send data to the scratchpad, skipping cache flush."
+  (let ((bank SPR_TO_BANK))
+    (dma-wait bank)
+    (dma-transfer-spr bank mem spr qwc wait?))
+  (none))
+
+(defun dma-send-from-spr ((mem uint) (spr uint) (qwc uint) (wait? symbol))
+  "Copy data from the scratchpad."
+  (let ((bank SPR_FROM_BANK))
+    (dma-wait bank)
+    (flush-cache 0)
+    (dma-transfer-spr bank mem spr qwc wait?))
+  (none))
+
+(defun dma-send-from-spr-no-flush ((mem uint) (spr uint) (qwc uint) (wait? symbol))
+  "Copy data from the scratchpad, skipping cache flush."
+  (let ((bank SPR_FROM_BANK))
+    (dma-wait bank)
+    (dma-transfer-spr bank mem spr qwc wait?))
+  (none))
+
+(defun dma-initialize ()
+  "Mask the tag mismatch error on both VIFs. Hardware bug."
+  (set! (-> VIF0_BANK err me0) 1)
+  (set! (-> VIF1_BANK err me0) 1)
+  (none))
+
+(defconstant VU0_DATA_MEM (the (pointer uint32) #x11004000))
+(defconstant VU1_DATA_MEM (the (pointer uint32) #x1100c000))
+
+(defun clear-vu0-mem ()
+  "Use EE-mapping of VU0 memory (slow) to fill with placeholder #xabadbeef data."
+  (let ((mem VU0_DATA_MEM))
+    (dotimes (i 1024)
+      (set! (-> mem i) #xabadbeef)))
+  (none))
+
+(defun clear-vu1-mem ()
+  "Use EE-mapping of VU1 memory (slow) to fill with placeholder #xabadbeef data."
+  (let ((mem VU1_DATA_MEM))
+    (dotimes (i 4096)
+      (set! (-> mem i) #xabadbeef)))
+  (none))
+
+(defmacro dump-vu-quad (mem i hex-format)
+  "Print the same four words in hex and as floats."
+  `(begin
+     (format 0 ,hex-format ,i
+             (-> ,mem (* ,i 4))
+             (-> ,mem (+ (* ,i 4) 1))
+             (-> ,mem (+ (* ,i 4) 2))
+             (-> ,mem (+ (* ,i 4) 3)))
+     (format 0 "      ~F ~F ~F ~F ~%"
+             (-> ,mem (* ,i 4))
+             (-> ,mem (+ (* ,i 4) 1))
+             (-> ,mem (+ (* ,i 4) 2))
+             (-> ,mem (+ (* ,i 4) 3)))))
+
+(defun dump-vu1-mem ()
+  "Print out vu1 memory"
+  (let ((mem VU1_DATA_MEM))
+    (dotimes (i 1024)
+      (dump-vu-quad mem i "~4,'0X: ~8,'0X ~8,'0X ~8,'0X ~8,'0X"))))
+
+(defun dump-vu1-range ((start int) (qwc int))
+  "Print out vu1 memory in a certain range."
+  (let ((mem VU1_DATA_MEM))
+    (dotimes (i qwc)
+      (let ((q (+ i start)))
+        (dump-vu-quad mem q "~4,'0X: ~8x ~8x ~8x ~8x")))))
+
+;; Argument to sony reset-graph to reset rendering hardware,
+;; changes between PAL and NTSC.
+(define *video-reset-parm* 2)
+
+(defun reset-vif1-path ()
+  "If DMA or rendering is hung, use Sony functions to reset rendering hardware."
+  (inspect VIF1_DMA_BANK)
+  (inspect VIF1_BANK)
+  (reset-path)
+  (reset-graph 1 1 *video-reset-parm* 1)
+  (format 0 "gkernel: vif1 path reset!~%")
+  (none))
+
+(defconstant SPR_SIZE_QW (the uint 1024))
+
+(defun ultimate-memcpy ((dst pointer) (src pointer) (bytes uint))
+  "Copy whole quadwords through scratchpad. Uses the entire scratchpad!"
+  (let ((to SPR_TO_BANK)
+        (from SPR_FROM_BANK)
+        (left (/ bytes 16)))
+    (flush-cache 0)
+    (dma-wait to)
+    (dma-wait from)
+    (while (> left (the uint 0))
+      (let ((qwc left))
+        (when (> qwc SPR_SIZE_QW)
+          (set! qwc SPR_SIZE_QW))
+        (set! left (- left qwc))
+        (sync.l)
+        (dma-start-spr to (the-as uint src) 0 qwc)
+        (dma-wait to)
+        (&+! src (* qwc 16))
+        (dma-start-spr from (the-as uint dst) 0 qwc)
+        (dma-wait from)
+        (&+! dst (* qwc 16)))))
+  (none))
+
+;; Patch a run of references to one symbol. A word of -1 gets the whole
+;; pointer. Otherwise fix up the symbol table offset in the instruction.
+(defun symlink2 ((data pointer) (sym pointer) (table (pointer uint8)))
+  "Link a symbol in a version 2 object. Low two bits give the number of extra bytes."
+  (declare (asm-func))
+  (rlet ((bias :bind 'lexical)
+         (hi :bind 'lexical)
+         (mask :bind 'lexical)
+         (absolute :bind 'lexical)
+         (delta :bind 'lexical)
+         (word :bind 'lexical)
+         (temp :bind 'lexical))
+    (or.l hi r0 #xffff)
+    (sub bias sym st)
+    (sl.w hi hi 16)
+    (or.l mask hi #xfffc)
+    (or.l absolute hi #xffff)
+    (l.bu delta table)
+    (add table table 1)
+
+    (label next)
+    (and.l word delta 3)
+    (l.bu temp table)
+    (b.z word ready)
+    (sl.l temp temp 8)
+
+    (or.l delta delta temp)
+    (add table table 1)
+    (and.l word delta 2)
+    (l.bu temp table)
+    (b.z word ready)
+    (sl.l temp temp 16)
+
+    (or.l delta delta temp)
+    (add table table 1)
+    (and.l word delta 1)
+    (l.bu temp table)
+    (b.z word ready)
+    (sl.l temp temp 24)
+
+    (or.l delta delta temp)
+    (add table table 1)
+
+    (label ready)
+    (and.l delta delta mask)
+    (l.bu temp table)
+    (add data data delta)
+    (add table table 1)
+    (l.w word data)
+    (nop)
+    (b.likely (= word absolute) patched)
+    (s.w sym data)
+
+    (add temp word bias)
+    (and.l word word hi)
+    (and.l temp temp #xffff)
+    (nop)
+    (or.l word word temp)
+    (l.bu temp table -1)
+    (s.w word data)
+    (nop)
+
+    (label patched)
+    (b.nz temp next)
+    (m delta temp)
+
+    (j ra)
+    (m v0 table)))
+
+(defun symlink3 ((data pointer) (sym pointer) (table (pointer uint8)))
+  "Link a symbol in a version 3 object. Each byte counts words to skip."
+  (declare (asm-func))
+  (rlet ((bias :bind 'lexical)
+         (hi :bind 'lexical)
+         (skip :bind 'lexical)
+         (absolute :bind 'lexical)
+         (delta :bind 'lexical) ;; Unused here, still reserved as in symlink2.
+         (word :bind 'lexical)
+         (temp :bind 'lexical))
+    (or.l hi r0 #xffff)
+    (sub bias sym st)
+    (sl.w hi hi 16)
+    (m skip (* 255 4))
+    (or.l absolute hi #xffff)
+
+    ;; #xff just advances the cursor. Get another byte.
+    (label next)
+    (l.bu temp table)
+    (add table table 1)
+    (sl.l temp temp 2)
+    (nop)
+    (b (= temp skip) next)
+    (add data data temp)
+
+    (l.w word data)
+    (l.bu temp table)
+    (b.likely (= word absolute) patched)
+    (s.w sym data)
+
+    (add temp word bias)
+    (and.l word word hi)
+    (and.l temp temp #xffff)
+    (nop)
+    (or.l word word temp)
+    (l.bu temp table)
+    (s.w word data)
+    (nop)
+
+    (label patched)
+    (b.nz temp next)
+    (nop)
+
+    (j ra)
+    (add v0 table 1)))
+
+(dma-initialize)

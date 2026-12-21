@@ -1,0 +1,337 @@
+;; Dump a DMA chain and the VIF commands in it.
+(declare (segment debug))
+
+(when *debug-segment*
+  (deftype vif-disasm-element (structure)
+    ((mask    uint32)
+     (tag     uint32)
+     (val     uint32)
+     (print   uint32)
+     (string1 string)
+     (string2 string)))
+
+  ;; print selects the format below. val is the number of bytes to skip per UNPACK element.
+  (defmacro vif-op (cmd kind &rest args)
+    `(new 'static 'vif-disasm-element :mask #x7f :tag (vif-tag-type ,cmd)
+          :print ,kind :string1 ,(symbol->string cmd) ,@args))
+
+  (defmacro vif-unpack-op (cmd stride)
+    ;; Ignore the mask bit when looking up UNPACK.
+    `(new 'static 'vif-disasm-element :mask #x6f :tag (vif-tag-type ,cmd)
+          :print 7 :val ,stride :string1 ,(symbol->string cmd)))
+
+  (define *vif-disasm-table*
+      (new 'static 'array vif-disasm-element 34
+           (vif-op nop 0)
+           (vif-op stcycl 2)
+           (vif-op offset 1 :string2 "offset")
+           (vif-op base 1 :string2 "base")
+           (vif-op itop 1 :string2 "addr")
+           (vif-op stmod 1 :string2 "mode")
+           (vif-op mskpath3 1 :string2 "mask")
+           (vif-op mark 1 :string2 "mark")
+           (vif-op flushe 0)
+           (vif-op flush 0)
+           (vif-op flusha 0)
+           (vif-op mscal 1 :string2 "addr")
+           (vif-op mscnt 0)
+           (vif-op mscalf 1 :string2 "addr")
+           (vif-op stmask 3 :string2 "mask")
+           (vif-op strow 4 :string2 "row")
+           (vif-op stcol 4 :string2 "col")
+           (vif-op mpg 5)
+           (vif-op direct 6)
+           (vif-op directhl 6)
+           (vif-unpack-op unpack-s-32 16)
+           (vif-unpack-op unpack-s-16 8)
+           (vif-unpack-op unpack-s-8 4)
+           (vif-unpack-op unpack-v2-32 8)
+           (vif-unpack-op unpack-v2-16 4)
+           (vif-unpack-op unpack-v2-8 2)
+           (vif-unpack-op unpack-v3-32 12)
+           (vif-unpack-op unpack-v3-16 6)
+           (vif-unpack-op unpack-v3-8 3)
+           (vif-unpack-op unpack-v4-32 16)
+           (vif-unpack-op unpack-v4-16 8)
+           (vif-unpack-op unpack-v4-8 4)
+           (vif-unpack-op unpack-v4-5 2)
+           (new 'static 'vif-disasm-element :print 8)))
+
+  (defmacro print-vif-quad (stream fmt packet payload i stride)
+    `(format ,stream ,fmt
+             (+ (+ (* ,i ,stride) 4) (the-as int ,packet))
+             (-> ,payload (* ,i 4))
+             (-> ,payload (+ (* ,i 4) 1))
+             (-> ,payload (+ (* ,i 4) 2))
+             (-> ,payload (+ (* ,i 4) 3))))
+
+  (defun disasm-vif-details ((stream symbol) (packet (pointer uint8)) (command vif-tag-type) (element-count int))
+    "Print element data for the supported VIF UNPACK formats."
+    (cond
+      ((= command (vif-tag-type unpack-v4-8))
+       (let ((payload (&-> packet 4)))
+         (dotimes (i element-count)
+           (print-vif-quad stream "  #x~X:    #x~2X #x~2X #x~2X #x~2X~%"
+                           packet payload i 4))))
+      ((= command (vif-tag-type unpack-s-8))
+       (let ((payload (&-> packet 4)))
+         (dotimes (i element-count)
+           ;; BUG: closed format too early, so these bytes never get printed.
+           (format stream "  #x~X:    #x~2x~%" (+ (+ i 4) (the-as int packet)))
+           (-> payload (* 3 i))
+           (-> payload (+ (* 3 i) 1)))))
+      ((= command (vif-tag-type unpack-v4-32))
+       (let ((payload (the-as (pointer uint32) (&-> packet 4))))
+         (dotimes (i element-count)
+           (print-vif-quad stream "  #x~X:    #x~8x #x~8x #x~8x #x~8x~%"
+                           packet payload i 16))))
+      ((= command (vif-tag-type unpack-v4-16))
+       (let ((payload (the-as (pointer uint16) (&-> packet 4))))
+         (dotimes (i element-count)
+           (print-vif-quad stream "  #x~X:    #x~4x #x~4x #x~4x #x~4x~%"
+                           packet payload i 8))))
+      ((= command (vif-tag-type unpack-v3-32))
+       (let ((payload (the-as (pointer uint32) (&-> packet 4))))
+         (dotimes (i element-count)
+           (format stream
+                   "  #x~X:    #x~8x #x~8x #x~8x~%"
+                   (+ (+ (* 12 i) 4) (the-as int packet))
+                   (-> (&+ payload (* 12 i)) 0)
+                   (-> payload (+ (* 3 i) 1))
+                   (-> payload (+ (* 3 i) 2))))))
+      ((= command (vif-tag-type unpack-v3-16))
+       (let ((payload (the-as (pointer uint16) (&-> packet 4))))
+         (dotimes (i element-count)
+           (format stream
+                   "  #x~X:    #x~4x #x~4x #x~4x~%"
+                   (+ (+ (* 6 i) 4) (the-as int packet))
+                   (-> (&+ payload (* 6 i)) 0)
+                   (-> payload (+ (* 3 i) 1))
+                   (-> payload (+ (* 3 i) 2))))))
+      ((= command (vif-tag-type unpack-v2-16))
+       (let ((payload (the-as (pointer uint16) (&-> packet 4))))
+         (dotimes (i element-count)
+           ;; BUG: still using the V3 stride for the loads.
+           (format stream
+                   "  #x~X:    #x~4x #x~4x~%"
+                   (+ (+ (* i 4) 4) (the-as int packet))
+                   (-> (&+ payload (* 6 i)) 0)
+                   (-> payload (+ (* 3 i) 1))))))
+      (else
+       (format stream "  #x~X:    Data format #b~b not yet supported, add it for yourself!~%"
+               (&-> packet 4) command)))
+    #f)
+
+  (defun disasm-vif-tag ((packet (pointer vif-tag)) (word-count int) (stream symbol) (details? symbol))
+    "Dump word-count words of VIF. Return how many bytes we ran past the end."
+    (let ((bytes 0))
+      (while (< bytes (* word-count 4))
+        (let ((step 4)
+              (tag (-> packet 0)))
+          (format stream "  #x~X:" packet)
+          (dotimes (index (-> *vif-disasm-table* length))
+            (let ((cmd (-> tag cmd)))
+              (when (= (logand cmd (-> *vif-disasm-table* index mask))
+                       (-> *vif-disasm-table* index tag))
+                (case (-> *vif-disasm-table* index print)
+                  (0 (format stream "  (~s :irq ~D)~%" (-> *vif-disasm-table* index string1) (-> tag irq)))
+                  (1
+                   (format stream
+                           "  (~s :irq ~D :~s #x~X)~%"
+                           (-> *vif-disasm-table* index string1)
+                           (-> tag irq)
+                           (-> *vif-disasm-table* index string2)
+                           (-> tag imm)))
+                  (2
+                   (let ((stcycl-imm (the-as vif-stcycl-imm (-> tag imm))))
+                     (format stream
+                             "  (~s :irq ~D :wl ~D :cl ~D)~%"
+                             (-> *vif-disasm-table* index string1)
+                             (-> tag irq)
+                             (-> stcycl-imm wl)
+                             (-> stcycl-imm cl))))
+                  (3
+                   (set! step 8)
+                   (format stream
+                           "  (~s :irq ~D :~s #x~X)~%"
+                           (-> *vif-disasm-table* index string1)
+                           (-> tag irq)
+                           (-> *vif-disasm-table* index string2)
+                           (-> packet 1)))
+                  (4
+                   (set! step 20)
+                   (format stream
+                           "  (~s :irq ~D :~s "
+                           (-> *vif-disasm-table* index string1)
+                           (-> tag irq)
+                           (-> *vif-disasm-table* index string2))
+                   (format stream "#x~X #x~X #x~X #x~X)~%"
+                           (-> packet 1) (-> packet 2) (-> packet 3) (-> packet 4)))
+                  (5
+                   (format stream
+                           "  (~s :irq ~D :instructions #x~D :addr #x~X)~%"
+                           (-> *vif-disasm-table* index string1)
+                           (-> tag irq)
+                           (-> tag num)
+                           (-> tag imm)))
+                  (6
+                   ;; BUG: meant (zero? (-> tag imm)). Even 0 is true here.
+                   (if (-> tag imm)
+                       (set! step #x100000)
+                       (set! step (* (-> tag imm) 16)))
+                   (format stream "  (~s :irq ~D :qwc #x~D)~%"
+                           (-> *vif-disasm-table* index string1) (-> tag irq) (-> tag imm))
+                   (let ((payload (&-> packet 1)))
+                     (dotimes (i (the-as int (-> tag imm)))
+                       (print-vif-quad stream "  #x~X:    #x~8x #x~8x #x~8x #x~8x~%"
+                                       packet payload i 16))))
+                  (7
+                   (set! step (+ (align (* (-> *vif-disasm-table* index val) (-> tag num)) 4) 4))
+                   (let ((unpack-imm (the-as vif-unpack-imm (-> tag imm))))
+                     (format stream
+                             "  (~s :irq ~D :num ~D :addr #x~X "
+                             (-> *vif-disasm-table* index string1)
+                             (-> tag irq)
+                             (-> tag num)
+                             (-> unpack-imm addr))
+                     (format stream
+                             ":msk ~D :flg ~D :usn ~D [skip ~d])~%"
+                             (-> tag msk)
+                             (-> unpack-imm flg)
+                             (-> unpack-imm usn)
+                             (the-as uint step))
+                     (when details?
+                       (disasm-vif-details stream (the-as (pointer uint8) packet)
+                                           (the-as vif-tag-type (logand cmd #xef))
+                                           (the-as int (-> tag num))))))
+                  (8 (format stream "  (*unknown* vif-tag #x~X)~%" (-> tag cmd))))
+                ;; First match wins. The last entry catches anything left over.
+                (set! index (-> *vif-disasm-table* length)))))
+          (+! bytes step)
+          (&+! packet step)))
+      (- bytes (* word-count 4))))
+
+  (defun disasm-dma-tag ((tag dma-tag) (stream symbol))
+    "Print one DMA tag, omitting zero-valued optional fields."
+    (format stream "(dma-tag ")
+    (format stream "~s" (enum->string dma-tag-id (-> tag id)))
+    (if (> (-> tag addr) (the uint 0)) (format stream " :addr #x~8x" (-> tag addr)))
+    (if (> (-> tag qwc) (the uint 0)) (format stream " :qwc ~d" (-> tag qwc)))
+    (if (> (-> tag spr) (the uint 0)) (format stream " :spr ~d" (-> tag spr)))
+    (if (> (-> tag irq) (the uint 0)) (format stream " :irq ~d" (-> tag irq)))
+    (if (> (-> tag pce) (the uint 0)) (format stream " :pce ~d" (-> tag pce)))
+    (format stream ")~%"))
+
+  (define *dma-disasm* #t)
+
+  (defmacro disasm-inline-vif (packet qwc mode output)
+    ;; With TTE, the last two words of the tag go to VIF too.
+    `(when ,mode
+       (disasm-vif-tag (&-> ,packet vif0) (+ (* ,qwc 4) 2) ,output (= ,mode 'details))))
+
+  (defun disasm-dma-list ((packet dma-packet) (vif-mode symbol) (verbose? symbol)
+                          (output symbol) (tag-limit int))
+    "Walk a source chain. Use 'details for VIF data, #t for commands only.
+   A negative tag limit dumps the whole chain."
+    (if verbose? (format output "~%--- ~X -----------------------------~%" packet))
+    (let ((done #f)
+          (total-qwc 0)
+          (total-tags 0)
+          (data (the-as uint 0))
+          (qwc 0)
+          ;; The DMA controller only has two return addresses.
+          (return-address-0 (the-as pointer 0))
+          (return-address-1 (the-as pointer 1))
+          (call-depth -1)
+          (tag (new 'static 'dma-tag)))
+      (while (not done)
+        (cond
+          ((not (valid? packet (the-as type #f) "dma-list tag pointer" #t output))
+           (format output "ERROR: dma-list tag pointer invalid~%")
+           (set! done 'error))
+          (else
+           (set! tag (-> packet dma))
+           ;; No data pointer to check on the first trip through.
+           (unless (or (zero? total-tags)
+                       (valid? data (the-as type #f) "dma-list data pointer" #t output))
+             (format output "ERROR: dma-list data pointer invalid~%")
+             (set! done 'error))
+           (when (logtest? (the-as dma-tag #x3ff0000) tag)
+             (format output "ERROR: dma tag has data in reserved bits ~X~%")
+             (set! done 'error))))
+        (when (or verbose? (= done 'error))
+          (format output "#x~8x: " packet)
+          (cond
+            ((zero? call-depth) (format output "  "))
+            ((= call-depth 1) (format output "    ")))
+          (disasm-dma-tag tag output))
+        (cond
+          (done)
+          ;; REF data lives elsewhere. The next tag is right here.
+          ((or (= (-> tag id) (dma-tag-id ref))
+               (= (-> tag id) (dma-tag-id refs))
+               (zero? (-> tag id)))  ;; REFE
+           (set! data (-> tag addr))
+           (set! qwc (-> tag qwc))
+           (when vif-mode
+             ;; A command in the tag can eat some of the data at ADDR.
+             (let ((skip (disasm-vif-tag (&-> packet vif0) 2 output (= vif-mode 'details))))
+               (disasm-vif-tag (the-as (pointer vif-tag) (+ data skip))
+                               (- (* qwc 4) (/ skip 4))
+                               output
+                               (= vif-mode 'details))))
+           (&+! packet (size-of dma-packet))
+           (if (= (-> tag id) (dma-tag-id refe)) (set! done #t)))
+          ;; CNT skips over the data to get to the next tag.
+          ((= (-> tag id) (dma-tag-id cnt))
+           (set! data (the-as uint (&+ packet (size-of dma-packet))))
+           (set! qwc (-> tag qwc))
+           (disasm-inline-vif packet qwc vif-mode output)
+           (&+! packet (* (1+ qwc) (size-of dma-packet))))
+          ;; NEXT jumps to ADDR after the data.
+          ((= (-> tag id) (dma-tag-id next))
+           (set! data (the-as uint (&+ packet (size-of dma-packet))))
+           (set! qwc (-> tag qwc))
+           (disasm-inline-vif packet qwc vif-mode output)
+           (when (= packet (-> tag addr))
+             (format output "ERROR: next tag creates infinite loop.~%")
+             (set! done 'error))
+           (set! packet (the-as dma-packet (-> tag addr))))
+          ;; CALL is like NEXT, but remember how to get back.
+          ((= (-> tag id) (dma-tag-id call))
+           (set! data (the-as uint (&+ packet (size-of dma-packet))))
+           (set! qwc (-> tag qwc))
+           (disasm-inline-vif packet qwc vif-mode output)
+           (set! packet (the-as dma-packet (-> tag addr)))
+           (+! call-depth 1)
+           ;; BUG: forgot to multiply qwc by 16 for the return address.
+           (if (zero? call-depth)
+               (set! return-address-0 (&+ (the-as pointer data) qwc))
+               (set! return-address-1 (&+ (the-as pointer data) qwc))))
+          ;; RET with an empty stack ends the chain.
+          ((= (-> tag id) (dma-tag-id ret))
+           (set! data (the-as uint (&+ packet (size-of dma-packet))))
+           (set! qwc (-> tag qwc))
+           (disasm-inline-vif packet qwc vif-mode output)
+           (case call-depth
+             (0 (set! packet (the-as dma-packet return-address-0)))
+             (1 (set! packet (the-as dma-packet return-address-1)))
+             (else (set! done #t)))
+           (+! call-depth -1))
+          ;; END still sends its data.
+          ((= (-> tag id) (dma-tag-id end))
+           (set! data (the-as uint (&+ packet (size-of dma-packet))))
+           (set! qwc (-> tag qwc))
+           (set! done #t)
+           (disasm-inline-vif packet qwc vif-mode output))
+          (else (format output "ERROR: Unknown DMA TAG command.~%") (set! done 'error)))
+        (+! total-qwc qwc)
+        (+! total-tags 1)
+        (if (and (>= tag-limit 0) (>= total-tags tag-limit)) (set! done #t)))
+      (when (or verbose? (= done 'error))
+        (format output "NOTICE: Total tags: ~d~%" total-tags)
+        (format output "NOTICE: Total QWC: ~d~%" total-qwc)
+        (format output "--------------------------------~%~%"))
+      (!= done 'error)))
+
+  ) ;; *debug-segment*

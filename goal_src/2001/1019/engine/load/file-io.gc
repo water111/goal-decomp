@@ -1,0 +1,112 @@
+;; File streams and versioned data files.
+
+(deftype file-stream (basic)
+  ((flags uint32 :print-as hex)
+   (mode  symbol)
+   (name  string)
+   (file  uint32))
+  (:documentation "Open file. Keep the layout in sync with the C kernel.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (name string) (mode symbol))
+      _type_)))
+
+(defmethod new file-stream ((allocation symbol) (type-to-make type) (name string) (mode symbol))
+  "Allocate file-stream object and open the file."
+  (let ((stream (object-new)))
+    (file-stream-open stream name mode)))
+
+(set! (method file-stream length) file-stream-length)
+
+(defun file-stream-read-string ((stream file-stream) (dst string))
+  "Read the whole file. Make sure dst is big enough!"
+  (clear dst)
+  (file-stream-read stream (-> dst data) (length stream))
+  dst)
+
+(deftype file-info (basic)
+  ((file-type      type)
+   (file-name      string)
+   (major-version  uint32)
+   (minor-version  uint32)
+   (maya-file-name string)
+   (tool-debug     string)
+   (mdb-file-name  string))
+  (:documentation "Common header on files built by the tools."))
+
+(defmethod print ((this file-info))
+  (format #t "#<~A ~A :version ~D.~D @ #x~X>"
+          (-> this type) (-> this file-name)
+          (-> this major-version) (-> this minor-version) this)
+  this)
+
+;; Both name builders use the same scratch string.
+(define *file-temp-string* (new 'global 'string 128 (the string #f)))
+
+(defenum file-kind
+  (level-bt
+   art-group
+   tpage
+   dir-tpage
+   level-vs
+   tx
+   vis)
+  :type int32)
+
+(defconstant LEVEL_FILE_VERSION 30)
+(defconstant ART_GROUP_FILE_VERSION 6)
+(defconstant TPAGE_FILE_VERSION 7)
+(defconstant TX_FILE_VERSION 1)
+
+(defun make-file-name ((kind file-kind) (name object) &key (version int 0) (unused symbol #f))
+  "Build the path to a data file. Texture pages use a number for the name."
+  (clear *file-temp-string*)
+  (cond
+    ((= kind (file-kind dir-tpage))
+     (format *file-temp-string* "texture-page~D/dir-tpages" TPAGE_FILE_VERSION))
+    ((= kind (file-kind tpage))
+     (format *file-temp-string* "texture-page~D/tpage-~S" TPAGE_FILE_VERSION name))
+    ((= kind (file-kind level-bt))
+     (format *file-temp-string* "level~D/~S-bt" LEVEL_FILE_VERSION name))
+    ((= kind (file-kind tx))
+     (format *file-temp-string* "res~D/~S-tx" TX_FILE_VERSION name))
+    ((= kind (file-kind level-vs))
+     (format *file-temp-string* "level~D/~S-vs" LEVEL_FILE_VERSION name))
+    ((= kind (file-kind vis))
+     (format *file-temp-string* "~S.VIS" name))
+    ((= kind (file-kind art-group))
+     (format *file-temp-string* "art-group~D/~S-ag"
+             (if (> version 0) version ART_GROUP_FILE_VERSION) name)))
+  *file-temp-string*)
+
+(defun make-vfile-name ((kind file-kind) (name string))
+  "Build a virtual path for the kernel."
+  (clear *file-temp-string*)
+  (cond
+    ((= kind (file-kind level-bt))
+     (format *file-temp-string* "$LEVEL/~S" name))
+    ((= kind (file-kind art-group))
+     (format *file-temp-string* "$ART_GROUP/~S" name)))
+  *file-temp-string*)
+
+(defun file-info-correct-version? ((info file-info) (kind file-kind) &key (version int 0))
+  "Check the file type and major version. Any minor version is ok."
+  (let ((expected (if (zero? version)
+                      (case kind
+                        (((file-kind tpage) (file-kind dir-tpage)) TPAGE_FILE_VERSION)
+                        (((file-kind level-bt)) LEVEL_FILE_VERSION)
+                        (((file-kind art-group)) ART_GROUP_FILE_VERSION))
+                      version))
+        (type-name (case kind
+                     (((file-kind tpage)) "texture-page")
+                     (((file-kind level-bt)) "bsp-header")
+                     (((file-kind art-group)) "art-group"))))
+    (cond
+      ((not (name= (-> info file-type symbol) type-name))
+       (msg-err "file ~A is of type ~S but needs to be ~S.~%"
+                (-> info file-name) (-> info file-type) type-name)
+       #f)
+      ((!= expected (-> info major-version))
+       (msg-err "file ~A is version ~D.~D, but needs to be ~D.x~%"
+                (-> info file-name) (-> info major-version) (-> info minor-version) expected)
+       #f)
+      (else #t))))

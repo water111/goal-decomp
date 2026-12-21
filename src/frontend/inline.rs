@@ -162,12 +162,9 @@ impl FileCompiler<'_> {
         if name == sym!(":inline-new") && !self.typespec_matches(ret, value.ty)? {
             return Err(form.err("inline constructor must return the initialized object"));
         }
-        // The inline return register takes the place of v0, even for (none).
+        // As with a call through v0, even a none result can be forwarded by the caller.
         let reg = self.new_gpr_for_type(ret)?;
         self.move_to(IrReg::VReg(reg), &value, MovePolicy::Coalesce, form)?;
-        if self.specs.get(ret).base == sym!("none") {
-            return Ok(self.none());
-        }
         Ok(Val::reg(ret, reg))
     }
 }

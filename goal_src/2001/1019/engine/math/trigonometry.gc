@@ -1,0 +1,728 @@
+;; TODO: this whole file needs cleanup
+(defconstant PI (* 2.0 PI_OVER_2))
+(defconstant TWO_PI (* 2.0 PI))
+(defconstant DEG_TO_RAD (/ TWO_PI ANGLE_UNITS_PER_TURN))
+(defconstant RAD_TO_DEG (/ ANGLE_UNITS_PER_TURN TWO_PI))
+
+(defmacro high-deg (angle)
+  "Shift an angle into the upper 16-bits of 64-bit integer"
+  `(ash (the int ,angle) 48))
+
+(defmacro low-deg (angle)
+  "Convert a high-deg angle back to floating point angle."
+  `(the float (ash ,angle -48)))
+
+(defun radmod ((angle float))
+  "Wrap radians to +/- pi."
+  (let ((x (+ PI angle)))
+    (if (> x 0.0)
+        (+ (- PI) (rem x TWO_PI))
+        (+ PI (rem x TWO_PI)))))
+
+(defun deg- ((angle float) (reference float))
+  "Subtract two angles, taking the short way around."
+  (low-deg (- (high-deg angle) (high-deg reference))))
+
+(defun deg-diff ((from float) (to float))
+  "Shortest turn from the first angle to the second."
+  (low-deg (- (high-deg to) (high-deg from))))
+
+(defun deg-seek ((in float) (target float) (max-diff float))
+  "Turn toward target by at most max-diff."
+  (let* ((in-int (high-deg in))
+         (target-int (high-deg target))
+         (max-diff-int (high-deg max-diff))
+         (diff (- target-int in-int))
+         (abs-diff (abs diff)))
+    (low-deg
+      (cond
+        ((< abs-diff 0) (+ in-int max-diff-int))
+        ((>= max-diff-int abs-diff) target-int)
+        ((>= diff 0) (+ in-int max-diff-int))
+        (else (- in-int max-diff-int))))))
+
+(defun deg-seek-smooth ((in float) (target float) (max-diff float) (amount float))
+  "Ease toward target, but never turn faster than max-diff."
+  (let ((step (* (deg- target in) amount)))
+    (when (< max-diff (abs step))
+      (if (>= step 0.0)
+          (set! step max-diff)
+          (set! step (- max-diff))))
+    (+ in step)))
+
+(defmacro clamp-lerp (lo hi t-val expr)
+  `(cond
+     ((>= 0.0 ,t-val) ,lo)
+     ((>= ,t-val 1.0) ,hi)
+     (else ,expr)))
+
+(defun deg-lerp-clamp ((from float) (to float) (amount float))
+  "Interpolate along the short arc."
+  (clamp-lerp from to amount
+    (low-deg (high-deg (+ from (* amount (deg-diff from to)))))))
+
+;; 2^-i and atan(2^-i), for rotating by successively smaller angles.
+(define binary-table
+  (new 'static 'array float 32
+       1.0  0.5  0.25  0.125
+       0.0625  0.03125  0.015625  0.0078125
+       0.00390625  0.001953125  0.0009765625  0.00048828125
+       0.00024414062  0.00012207031  0.000061035156  0.000030517578
+       0.000015258789  0.0000076293945  0.0000038146973  0.0000019073486
+       0.0000009536743  0.00000047683716  0.00000023841858  0.00000011920929
+       0.000000059604645  0.000000029802322  0.000000014901161  0.000000007450581
+       0.0000000037252903  0.0000000018626451  0.0000000009313226  0.0000000004656613))
+
+(define sincos-table
+  (new 'static 'array float 32
+       0.7853982  0.4636476  0.24497867  0.124354996
+       0.06241881  0.031239834  0.015623729  0.007812341
+       0.0039062302  0.0019531226  0.0009765622  0.0004882812
+       0.00024414062  0.00012207031  0.000061035156  0.000030517578
+       0.000015258789  0.0000076293945  0.0000038146973  0.0000019073486
+       0.0000009536743  0.00000047683716  0.00000023841858  0.00000011920929
+       0.000000059604645  0.000000029802322  0.000000014901161  0.000000007450581
+       0.0000000037252903  0.0000000018626451  0.0000000009313226  0.0000000004656613))
+
+;; Polynomial coefficients
+(defconstant SIN_C1 0.999998)
+(defconstant SIN_C3 -0.16666014)
+(defconstant SIN_C5 0.008326521)
+(defconstant SIN_C7 -0.0001956241)
+(defconstant SIN_C9 2.3042373e-06)
+(defconstant COS_C2 -0.49998003)
+(defconstant COS_C4 0.041620404)
+(defconstant COS_C6 -0.0013636408)
+(defconstant COS_C8 2.0170546e-05)
+
+(defun sin ((angle float))
+  "Sine of a GOAL angle."
+  (let* ((x (* DEG_TO_RAD (low-deg (high-deg angle))))
+         ;; MATCH: odd copy here
+         (sum x))
+    (set! sum (* SIN_C1 x))
+    (let* ((x2 (* x x))
+           (power (* x x2)))
+      (+! sum (* SIN_C3 power))
+      (*! power x2)
+      (+! sum (* SIN_C5 power))
+      (*! power x2)
+      (+! sum (* SIN_C7 power))
+      (*! power x2)
+      (+ sum (* SIN_C9 power)))))
+
+(defun sin-rad ((x float))
+  "Sine of an angle in radians. x should be between -pi and pi."
+  (rlet ((input :type float :bind 'lexical)
+         (x2 :type float :bind 'lexical)
+         (x3 :type float :bind 'lexical)
+         (x4 :type float :bind 'lexical)
+         (x5 :type float :bind 'lexical)
+         (x7 :type float :bind 'lexical)
+         (x9 :type float :bind 'lexical)
+         (c1 :type float :bind 'lexical)
+         (c3 :type float :bind 'lexical)
+         (c5 :type float :bind 'lexical)
+         (c7 :type float :bind 'lexical)
+         (c9 :type float :bind 'lexical)
+         (result :type float :bind 'lexical))
+    (m input x)
+    (mul.s x2 input input)
+    (m c1 SIN_C1)
+    (m c3 SIN_C3)
+    (mul.s x3 input x2)
+    (mul.s x4 x2 x2)
+    (m c5 SIN_C5)
+    (mul.s x5 x3 x2)
+    (mul.s x7 x4 x3)
+    (m c7 SIN_C7)
+    (mul.s x9 x5 x4)
+    (m c9 SIN_C9)
+    (mula.s input c1)
+    (madda.s x3 c3)
+    (madda.s x5 c5)
+    (madda.s x7 c7)
+    (madd.s result x9 c9)
+    result))
+
+(define *sin-poly-vec* (new 'static 'vector :x SIN_C3 :y SIN_C5 :z SIN_C7 :w SIN_C9))
+(define *sin-poly-vec2* (new 'static 'vector :x SIN_C1))
+
+(defun vector-sin-rad! ((dst vector) (src vector))
+  "Four sines at once. Angles in radians."
+  (rlet ((input :reg vf1)
+         (result :reg vf2)
+         (x2 :reg vf3)
+         (x3 :reg vf4)
+         (x4 :reg vf5)
+         (x5 :reg vf6)
+         (x7 :reg vf7)
+         (x9 :reg vf8)
+         (coefficients :reg vf9)
+         (linear-coefficient :reg vf10))
+    (l.q input src)
+    (mul x2 input input)
+    (l.q linear-coefficient *sin-poly-vec2*)
+    (l.q coefficients *sin-poly-vec*)
+    (mul x3 x2 input)
+    (mul x4 x2 x2)
+    (mul acc input linear-coefficient :x)
+    (mul x5 x3 x2)
+    (mul x7 x4 x3)
+    (madd acc acc x3 coefficients :x)
+    (mul x9 x5 x4)
+    (madd acc acc x5 coefficients :y)
+    (madd acc acc x7 coefficients :z)
+    (madd result acc x9 coefficients :w)
+    (s.q result dst)
+    dst))
+
+(defun cos-rad ((x float))
+  "Cosine in radians. x should be between -pi and pi."
+  (rlet ((input :type float :bind 'lexical)
+         (x2 :type float :bind 'lexical)
+         (x4 :reg f3)
+         (x6 :reg f4)
+         (x8 :reg f5)
+         (c0 :reg f7)
+         (c2 :reg f8)
+         (c4 :reg f9)
+         (c6 :reg f10)
+         (c8 :reg f11)
+         (result :reg f12))
+    (m input x)
+    (mul.s x2 input input)
+    (m c0 1.0)
+    (m c2 COS_C2)
+    (mul.s x4 x2 x2)
+    (m c4 COS_C4)
+    (m c6 COS_C6)
+    (mul.s x6 x4 x2)
+    (mul.s x8 x4 x4)
+    (m c8 COS_C8)
+    (mula.s c0 c0)
+    (madda.s c2 x2)
+    (madda.s c4 x4)
+    (madda.s c6 x6)
+    (madd.s result c8 x8)
+    result))
+
+(define *cos-poly-vec* (new 'static 'vector :x COS_C2 :y COS_C4 :z COS_C6 :w COS_C8))
+
+(defun vector-cos-rad! ((dst vector) (src vector))
+  "Four cosines at once. Angles in radians."
+  (rlet ((input :reg vf1)
+         (result :reg vf2)
+         (x2 :reg vf3)
+         (x4 :reg vf4)
+         (x6 :reg vf5)
+         (x8 :reg vf6)
+         (coefficients :reg vf9))
+    (l.q input src)
+    (sub result result result)
+    (l.q coefficients *cos-poly-vec*)
+    (mul x2 input input)
+    (add acc result vf0 :w)
+    (mul x4 x2 x2)
+    (madd acc acc x2 coefficients :x)
+    (mul x6 x4 x2)
+    (madd acc acc x4 coefficients :y)
+    (mul x8 x4 x4)
+    (madd acc acc x6 coefficients :z)
+    (madd result acc x8 coefficients :w)
+    (s.q result dst)
+    dst))
+
+(defun vector-sincos-rad! ((dst-sin vector) (dst-cos vector) (src vector))
+  "Four sines and cosines at once. Angles in radians."
+  (rlet ((input :reg vf1)
+         (x2 :reg vf2)
+         (x3 :reg vf3)
+         (x4 :reg vf4)
+         (x5 :reg vf5)
+         (x6 :reg vf6)
+         (x7 :reg vf7)
+         (x8 :reg vf8)
+         (x9 :reg vf9)
+         (sin-coefficients :reg vf10)
+         (sin-linear-coefficient :reg vf11)
+         (sin-result :reg vf12)
+         (cos-coefficients :reg vf13)
+         (cos-result :reg vf14))
+    (l.q input src)
+    (sub cos-result cos-result cos-result)
+    (l.q sin-linear-coefficient *sin-poly-vec2*)
+    (mul x2 input input)
+    (l.q sin-coefficients *sin-poly-vec*)
+    (l.q cos-coefficients *cos-poly-vec*)
+    (mul acc input sin-linear-coefficient :x)
+    (mul x3 x2 input)
+    (mul x4 x2 x2)
+    (mul x5 x3 x2)
+    (mul x6 x3 x3)
+    (mul x7 x4 x3)
+    (mul x8 x4 x4)
+    (mul x9 x5 x4)
+    (madd acc acc x3 sin-coefficients :x)
+    (madd acc acc x5 sin-coefficients :y)
+    (madd acc acc x7 sin-coefficients :z)
+    (madd sin-result acc x9 sin-coefficients :w)
+    (add acc cos-result vf0 :w)
+    (madd acc acc x2 cos-coefficients :x)
+    (madd acc acc x4 cos-coefficients :y)
+    (madd acc acc x6 cos-coefficients :z)
+    (madd cos-result acc x8 cos-coefficients :w)
+    (s.q sin-result dst-sin)
+    (s.q cos-result dst-cos)
+    (none)))
+
+(defun sincos-rad! ((out (pointer float)) (angle float))
+  "Get sin and cos together so we only have to do the powers once."
+  (rlet ((x :reg f1)
+         (x2 :reg f2)
+         (x3 :reg f3)
+         (x4 :reg f4)
+         (x5 :reg f5)
+         (x6 :reg f6)
+         (x7 :reg f7)
+         (x8 :reg f8)
+         (x9 :reg f9)
+         (one :reg f16)
+         (sine :reg f21)
+         (cosine :reg f22))
+    (m x angle)
+    (sub.s cosine cosine cosine)
+    (m f10 SIN_C1)
+    (m f11 SIN_C3)
+    (mul.s x2 x x)
+    (m f12 SIN_C5)
+    (m f14 SIN_C7)
+    (mula.s x f10)
+    (mul.s x3 x2 x)
+    (mul.s x4 x2 x2)
+    (m f15 SIN_C9)
+    (m f17 COS_C2)
+    (mul.s x5 x3 x2)
+    (mul.s x6 x3 x3)
+    (mul.s x7 x4 x3)
+    (mul.s x8 x4 x4)
+    (mul.s x9 x5 x4)
+    (madda.s x3 f11)
+    (madda.s x5 f12)
+    (madda.s x7 f14)
+    (madd.s sine x9 f15)
+    (m f18 COS_C4)
+    (m f19 COS_C6)
+    (m f20 COS_C8)
+    ;; BUG: forgot to load 1.0 into f16!
+    (mula.s one one)
+    (madda.s x2 f17)
+    (madda.s x4 f18)
+    (madda.s x6 f19)
+    (madd.s cosine x8 f20)
+    (s.s sine out)
+    (s.s cosine out 4)
+    (none)))
+
+(defmacro wrap-vector-radians! (out angles scale bits)
+  "Sign extend the low half of each angle, then scale to radians."
+  `(rlet ((packed :type uint128))
+     (cvt.w.s ,angles ,angles)
+     (m ,scale ,bits)
+     (m packed ,angles)
+     (sl.vw packed packed 16)
+     (sr.vw packed packed 16)
+     (m ,angles packed)
+     (cvt.s.w ,angles ,angles)
+     (mul ,angles ,angles ,scale :x)
+     (s.q ,angles ,out)
+     ,angles))
+
+(defun vector-rad<-vector-deg! ((out vector) (in vector))
+  "Wrap the angles and convert to radians."
+  (rlet ((bits) (angles :reg vf1) (scale :reg vf2))
+    (m bits (the-as int DEG_TO_RAD))
+    (l.q angles in)
+    (wrap-vector-radians! out angles scale bits)))
+
+(defun vector-rad<-vector-deg/2! ((out vector) (in vector))
+  "Half angles for quaternions. Halve before rounding!"
+  (rlet ((bits) (half) (angles :reg vf1) (scale :reg vf2))
+    (m bits (the-as int DEG_TO_RAD))
+    (m half (the-as int 0.5))
+    (l.q angles in)
+    (m scale half)
+    (mul angles angles scale :x)
+    (wrap-vector-radians! out angles scale bits)))
+
+(defun vector-sincos! ((out-sin vector) (out-cos vector) (in vector))
+  "Four sines and cosines of GOAL angles."
+  (let ((temp (new 'stack-no-clear 'vector)))
+    (vector-rad<-vector-deg! temp in)
+    (vector-sincos-rad! out-sin out-cos temp)))
+
+(defun tan-rad ((angle float))
+  "Tangent in radians."
+  ;; BUG: sin and cos take GOAL angles!
+  (/ (sin angle) (cos angle)))
+
+(defun cos ((angle float))
+  "Return cosine for an angle in rotation units."
+  (sin (+ (deg 90) angle)))
+
+(defun tan ((angle float))
+  "Return tangent for an angle in rotation units."
+  (/ (sin angle) (cos angle)))
+
+(defconstant ATAN_RAD_OFFSET 0.7853982)
+(defconstant ATAN_RAD_C1 0.99999934)
+(defconstant ATAN_RAD_C3 -0.33329856)
+(defconstant ATAN_RAD_C5 0.19946536)
+(defconstant ATAN_RAD_C7 -0.13908534)
+(defconstant ATAN_RAD_C9 0.09642004)
+(defconstant ATAN_RAD_C11 -0.055909887)
+(defconstant ATAN_RAD_C13 0.02186123)
+(defconstant ATAN_RAD_C15 -0.004054058)
+
+(defun atan0 ((y float) (x float))
+  "First quadrant atan. Rotate by -45 so the slope stays in [-1,1]."
+  (rlet ((u :reg f1)
+         (u2 :reg f2)
+         (u3 :reg f3)
+         (u4 :reg f4)
+         (u5 :reg f5)
+         (u7 :reg f6)
+         (u9 :reg f7)
+         (u11 :reg f8)
+         (u13 :reg f9)
+         (u15 :reg f10)
+         (c1 :reg f11)
+         (c3 :reg f12)
+         (c5 :reg f13)
+         (c7 :reg f14)
+         (c9 :reg f15)
+         (c11 :reg f16)
+         (c13 :reg f17)
+         (c15 :reg f18)
+         (offset :reg f19)
+         (cosine :reg f20)
+         (sine :reg f21))
+    (m cosine x)
+    (m sine y)
+    (sub.s u sine cosine)
+    (add.s u2 sine cosine)
+    (div.s u u u2)
+    (m offset (deg 45))
+    (m c1 10430.371)
+    (m c3 -3476.43)
+    (m c5 2080.4993)
+    (m c7 -1450.7126)
+    (m c9 1005.6975)
+    (mul.s u2 u u)
+    (m c11 -583.16125)
+    (m c13 228.02087)
+    (mul.s u3 u u2)
+    (mul.s u u c1)
+    (mul.s u4 u2 u2)
+    (m c15 -42.285355)
+    (mul.s u5 u3 u2)
+    (mul.s u7 u4 u3)
+    (mul.s u9 u5 u4)
+    (mul.s u11 u7 u4)
+    (mul.s u13 u9 u4)
+    (mul.s u15 u11 u4)
+    (adda.s u offset)
+    (madda.s u3 c3)
+    (madda.s u5 c5)
+    (madda.s u7 c7)
+    (madda.s u9 c9)
+    (madda.s u11 c11)
+    (madda.s u13 c13)
+    (madd.s offset u15 c15)
+    offset))
+
+(defun atan-series-rad ((reduced float))
+  "Evaluate the radian arctangent polynomial for reduced = (x - 1)/(x + 1), including pi/4."
+  (rlet ((u :type float :bind 'lexical)
+         (u2 :type float :bind 'lexical)
+         (u3 :type float :bind 'lexical)
+         (u4 :type float :bind 'lexical)
+         (u5 :type float :bind 'lexical)
+         (u7 :type float :bind 'lexical)
+         (u9 :type float :bind 'lexical)
+         (u11 :type float :bind 'lexical)
+         (u13 :type float :bind 'lexical)
+         (u15 :type float :bind 'lexical)
+         (c1 :type float :bind 'lexical)
+         (c3 :type float :bind 'lexical)
+         (c5 :type float :bind 'lexical)
+         (c7 :type float :bind 'lexical)
+         (c9 :type float :bind 'lexical)
+         (c11 :type float :bind 'lexical)
+         (c13 :type float :bind 'lexical)
+         (c15 :type float :bind 'lexical)
+         (offset :type float :bind 'lexical))
+    (m u reduced)
+    (mul.s u2 u u)
+    (m c1 ATAN_RAD_C1)
+    (m c3 ATAN_RAD_C3)
+    (mul.s u3 u u2)
+    (mul.s u4 u2 u2)
+    (m c5 ATAN_RAD_C5)
+    (mul.s u5 u3 u2)
+    (mul.s u7 u4 u3)
+    (m c7 ATAN_RAD_C7)
+    (mul.s u9 u5 u4)
+    (mul.s u11 u7 u4)
+    (m c9 ATAN_RAD_C9)
+    (mul.s u13 u9 u4)
+    (mul.s u15 u11 u4)
+    (m c11 ATAN_RAD_C11)
+    (m offset ATAN_RAD_OFFSET)
+    (mul.s u u c1)
+    (m c13 ATAN_RAD_C13)
+    (m c15 ATAN_RAD_C15)
+    (adda.s u offset)
+    (madda.s u3 c3)
+    (madda.s u5 c5)
+    (madda.s u7 c7)
+    (madda.s u9 c9)
+    (madda.s u11 c11)
+    (madda.s u13 c13)
+    (madd.s offset u15 c15)
+    offset))
+
+(defun atan-rad ((value float))
+  "Return inverse tangent in radians."
+  (declare (allow-inline))
+  (atan-series-rad (/ (+ -1.0 value) (+ 1.0 value))))
+
+(defun sign ((value float))
+  "Return -1, 0, or 1 according to value's sign."
+  (cond
+    ((> value 0.0) 1.0)
+    ((< value 0.0) -1.0)
+    (else 0.0)))
+
+(defun atan2-rad ((y float) (x float))
+  "Angle of (x,y) in radians."
+  (cond
+    ((zero? x) (* PI_OVER_2 (sign y)))
+    ((and (< y 0.0) (< x 0.0))
+     (+ (- PI) ((inline atan-rad) (/ y x))))
+    ((< y 0.0)
+     (- ((inline atan-rad) (- (/ y x)))))
+    ((< x 0.0)
+     (- PI ((inline atan-rad) (- (/ y x)))))
+    (else
+     ((inline atan-rad) (/ y x)))))
+
+;; Range reduction uses split ln(2)/32 and split powers of two.
+(defconstant EXP_LIMIT 220.420807)
+(defconstant EXP_TINY 2.98023224e-08)
+(defconstant EXP_INVERSE_LOG_STEP 46.1662407)
+(defconstant EXP_LOG_STEP_HIGH 0.0216608047)
+(defconstant EXP_LOG_STEP_LOW 4.46439614e-08)
+(defconstant EXP_HALF 0.500004053)
+(defconstant EXP_SIXTH 0.16666764)
+(defconstant EXP_MAX 3.40282347e+38)
+
+(deftype float-type (uint32) ())
+
+;; lead[i] + trail[i] = 2^(i/32). Keep the low bits around till the last add.
+(define exp-slead
+  (new 'static 'inline-array float 32
+       1.0  1.0218964  1.0442734  1.0671387
+       1.0905075  1.1143799  1.1387863  1.1637192
+       1.1892014  1.2152405  1.2418518  1.2690506
+       1.2968369  1.3252335  1.354248  1.3839035
+       1.4142075  1.4451752  1.4768219  1.5091629
+       1.5422058  1.5759735  1.6104889  1.645752
+       1.6817856  1.7186127  1.7562485  1.7947083
+       1.8340073  1.8741608  1.9151993  1.9571381))
+
+(define exp-strail
+  (new 'static 'inline-array float 32
+       0.0  0.0000007863494  0.00000040596257  0.0000017288019
+       0.00000022534104  0.0000068597833  0.0000023188388  0.0000056815315
+       0.0000057600223  0.0000068814647  0.000006005433  0.0000003590472
+       0.0000027016238  0.000003183687  0.000007500062  0.000006378546
+       0.000006103877  0.0000056360786  0.0000042465254  0.0000015247614
+       0.000005014861  0.000007334366  0.0000014403477  0.000003525029
+       0.000007247011  0.000006627224  0.0000036862523  0.00000082304996
+       0.0000008232258  0.0000068675085  0.000007281612  0.000006062652))
+
+(defun exp ((x float))
+  "e to the x."
+  (let ((ax (abs x)))
+    (cond
+      ((> ax EXP_LIMIT)
+       (if (> x 0.0) EXP_MAX 0.0))
+      ((< ax EXP_TINY)
+       (+ 1.0 x))
+      (else
+       (rlet ((value :type float :bind 'lexical)
+              (unused1 :type float :bind 'lexical)
+              (remainder-high :type float :bind 'lexical)
+              (remainder-low :type float :bind 'lexical)
+              (remainder :type float :bind 'lexical)
+              (correction :type float :bind 'lexical)
+              (polynomial :type float :bind 'lexical)
+              (table-sum :type float :bind 'lexical)
+              (scaled-result :type float :bind 'lexical)
+              (unused2 :type float :bind 'lexical)
+              (table-high :type float :bind 'lexical)
+              (table-low :type float :bind 'lexical)
+              (log-step-high :type float :bind 'lexical)
+              (log-step-low :type float :bind 'lexical)
+              (half :type float :bind 'lexical)
+              (sixth :type float :bind 'lexical)
+              (inverse-log-step :type float :bind 'lexical)
+              (multiple-float :type float :bind 'lexical)
+              (index-float :type float :bind 'lexical)
+              (steps)
+              (index)
+              (multiple)
+              (exponent))
+         ;; Take out steps * ln(2)/32. Split large steps to keep the low bits.
+         (m inverse-log-step EXP_INVERSE_LOG_STEP)
+         (m log-step-high EXP_LOG_STEP_HIGH)
+         (m log-step-low EXP_LOG_STEP_LOW)
+         (m half EXP_HALF)
+         (m sixth EXP_SIXTH)
+         (m value x)
+         (mul.s value value inverse-log-step)
+         (cvt.w.s value value)
+         (m steps value)
+         (set! index (logand steps 31))
+         (set! multiple (- steps index))
+         (b (>= 512 (abs steps)) small-step)
+         (nop)
+
+         (m multiple-float multiple)
+         (m index-float index)
+         (cvt.s.w multiple-float multiple-float)
+         (cvt.s.w index-float index-float)
+         (mul.s multiple-float multiple-float log-step-high)
+         (mul.s index-float index-float log-step-high)
+         (m value x)
+         (sub.s multiple-float value multiple-float)
+         (b reduced)
+         (sub.s remainder-high multiple-float index-float)
+
+         (label small-step)
+         (m multiple-float steps)
+         (cvt.s.w multiple-float multiple-float)
+         (mul.s multiple-float multiple-float log-step-high)
+         (m value x)
+         (sub.s remainder-high value multiple-float)
+
+         (label reduced)
+         (set! exponent (- steps))
+         (m multiple-float exponent)
+         (cvt.s.w multiple-float multiple-float)
+         (mul.s remainder-low multiple-float log-step-low)
+         (set! exponent (ash multiple -5))
+
+         ;; e^r - 1 is about r + r^2/2 + r^3/6.
+         (add.s remainder remainder-high remainder-low)
+         (mul.s polynomial remainder sixth)
+         (add.s polynomial half polynomial)
+         (mul.s polynomial remainder polynomial)
+         (mul.s polynomial remainder polynomial)
+         (add.s correction remainder-low polynomial)
+         (add.s correction remainder-high correction)
+
+         ;; Multiply back by 2^(index/32), then fix up the exponent.
+         (l.s table-high (&+ exp-slead (* index (element-psize-of float))))
+         (l.s table-low (&+ exp-strail (* index (element-psize-of float))))
+         (add.s table-sum table-high table-low)
+         (mul.s scaled-result table-sum correction)
+         (add.s scaled-result table-low scaled-result)
+         (add.s scaled-result scaled-result table-high)
+         (m index scaled-result)
+         (the-as float (+ index (ash (logand exponent 511) 23))))))))
+
+(defun atan ((y float) (x float))
+  "Angle of (x,y) in GOAL units."
+  (if (and (= x 0.0) (= y 0.0))
+    0.0
+    (cond
+      ((and (< x 0.0) (< y 0.0))
+       (+ (deg -180) (atan0 (- y) (- x))))
+      ((< y 0.0)
+       (- (atan0 (- y) x)))
+      ((< x 0.0)
+       (- (deg 180) (atan0 y (- x))))
+      (else
+       (atan0 y x)))))
+
+(defun asin ((value float))
+  "Inverse sine. Clamp to just under 90 degrees if we go out of range."
+  (let ((negative #f)
+        (angle 0.0))
+    (when (< value 0.0)
+      (set! value (- value))
+      (set! negative #t))
+    (cond
+      ((< 1.0 value)
+       (set! angle (deg 89.99998)))
+      (else
+       (let ((cosine (sqrtf (- 1.0 (square value)))))
+         (set! angle (atan0 value cosine)))))
+    (if negative
+        (- angle)
+        angle)))
+
+(defun acos ((value float))
+  "Return inverse cosine in rotation units."
+  (- (deg 90) (asin value)))
+
+(defun acos-rad ((value float))
+  "Return inverse cosine in radians."
+  (cond
+    ((>= value 0.0)
+     (let* ((sine (sqrtf (- 1.0 (square value))))
+            (reduced (/ (- sine value) (+ sine value))))
+       (atan-series-rad reduced)))
+    (else
+     (let* ((sine (sqrtf (- 1.0 (square value))))
+            (reduced (/ (+ sine value) (- sine value))))
+       (- PI (atan-series-rad reduced))))))
+
+(defun sinerp ((minimum float) (maximum float) (amount float))
+  "Interpolate from minimum to maximum with a quarter-sine ease-out curve."
+  (lerp minimum maximum (sin (* (deg 90) amount))))
+
+(defun sinerp-clamp ((minimum float) (maximum float) (amount float))
+  (clamp-lerp minimum maximum amount (sinerp minimum maximum amount)))
+
+(defun coserp ((minimum float) (maximum float) (amount float))
+  "Interpolate from minimum to maximum with a quarter-cosine ease-in curve."
+  (lerp minimum maximum (- 1.0 (cos (* (deg 90) amount)))))
+
+(defun coserp-clamp ((minimum float) (maximum float) (amount float))
+  (clamp-lerp minimum maximum amount (coserp minimum maximum amount)))
+
+(defun coserp180 ((minimum float) (maximum float) (amount float))
+  "Interpolate with a half-cosine ease-in/ease-out curve."
+  (lerp minimum maximum (* 0.5 (- 1.0 (cos (* (deg 180) amount))))))
+
+(defun coserp180-clamp ((minimum float) (maximum float) (amount float))
+  (clamp-lerp minimum maximum amount (coserp180 minimum maximum amount)))
+
+(defun ease-in-out ((total int) (progress int))
+  "Map integer progress to a smooth zero-to-one sine/cosine ease over total steps."
+  (cond
+    ((>= progress total)
+     1.0)
+    ((<= progress 0)
+     0.0)
+    (else
+     (let ((halfway (ash total -1)))
+       (if (< halfway progress)
+           (let ((remaining (- progress total)))
+             (+ 0.5 (* 0.5 (sin (- (deg 90) (/ (* (deg 90) (the float remaining))
+                                             (the float halfway)))))))
+           (- 0.5 (* 0.5 (cos (/ (* (deg 90) (the float progress))
+                                 (the float halfway))))))))))

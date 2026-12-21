@@ -7,8 +7,8 @@ use crate::ee::{
 };
 use crate::intern::{SymId, SymbolTable};
 use crate::ir::{
-    Address, AsmOperand, BranchCondition, DataLink, Function, Ir, IrReg, MemoryLayout, MovePolicy, MoveWidth,
-    RegKind, STACK_ALIGNMENT, STACK_HEADER_SIZE, StaticData, VRegDef,
+    Address, AsmOperand, BranchCondition, DataLink, FloatLoad, Function, Ir, IrReg, MemoryLayout,
+    MovePolicy, MoveWidth, RegKind, STACK_ALIGNMENT, STACK_HEADER_SIZE, StaticData, VRegDef,
 };
 use crate::objectfile::*;
 use crate::regalloc::*;
@@ -84,7 +84,7 @@ impl Ir {
                 src.push(IrReg::Hreg(gprr(Gpr::S7)));
                 Some(dst.clone())
             }
-            Ir::Float(dst, _) => {
+            Ir::Float(dst, ..) => {
                 src.push(IrReg::Hreg(gprr(Gpr::FP)));
                 Some(dst.clone())
             }
@@ -443,7 +443,7 @@ impl StackFrame {
             .code
             .iter()
             .any(|ir| matches!(ir, Ir::Float(..) | Ir::Integer(..) | Ir::Static(..)));
-        let gpr_base = if function.local_bytes > 0 || save_ra || save_fp {
+        let gpr_base = if function.local_bytes > 0 || save_ra || save_fp || saved != 0 {
             (STACK_HEADER_SIZE + function.local_bytes).next_multiple_of(STACK_ALIGNMENT)
         } else {
             0
@@ -859,7 +859,7 @@ impl Codegen {
                         function: entry,
                     };
                     let op = match ir {
-                        Ir::Float(_, value) => {
+                        Ir::Float(_, value, _) => {
                             load.record(&mut seg.floats, value);
                             match inst.dst {
                                 Some(Register::Gpr(_)) => Opcode::Lw,
@@ -948,14 +948,16 @@ impl Codegen {
             .iter_mut()
             .map(|s| SegmentBuilder::new(s, st))
             .collect();
-        // Integer literals enter the pool in source order. Floats enter as we
-        // emit code, in reverse function order. This matters on hash collisions.
+        // Pool direct loads in source order. Float operands enter the pool
+        // during emission, in reverse function order. Hash collisions make this visible.
         for function in functions.iter() {
-            let pool = &mut segments[function.segment].integers;
+            let segment = &mut segments[function.segment];
             for ir in &function.code {
-                if let Ir::Integer(_, value) = ir {
-                    pool.insert(value, Vec::new());
-                }
+                match ir {
+                    Ir::Integer(_, value) => segment.integers.insert(value, Vec::new()),
+                    Ir::Float(_, value, FloatLoad::Direct) => segment.floats.insert(value, Vec::new()),
+                    _ => continue,
+                };
             }
         }
         for (i, function) in functions.iter_mut().enumerate().rev() {

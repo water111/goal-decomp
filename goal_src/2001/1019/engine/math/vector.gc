@@ -1,0 +1,710 @@
+(defun vector-cross! ((dst vector) (a vector) (b vector))
+  "Cross product of a and b. Leaves w undefined."
+  (declare (inline))
+  (l.q vf1 a)
+  (l.q vf2 b)
+  (opmul acc vf1 vf2)
+  (opmsub vf3 acc vf2 vf1)
+  (s.q vf3 dst)
+  dst)
+
+(defun vector+float! ((dst vector) (v vector) (amount float))
+  "Add amount to each of xyz and set w to 1."
+  (m vf6 amount)
+  (l.q vf4 v)
+  (add vf5 :w vf0 vf0 :x)
+  (add vf5 :xyz vf4 vf6 :x)
+  (s.q vf5 dst)
+  dst)
+
+(defun vector*! ((dst vector) (a vector) (b vector))
+  "Multiply component by component and set w to 1."
+  (l.q vf4 a)
+  (l.q vf5 b)
+  (add vf6 :w vf0 vf0 :x)
+  (mul vf6 :xyz vf4 vf5)
+  (s.q vf6 dst)
+  dst)
+
+(defun vector+*! ((dst vector) (base vector) (v vector) (scale float))
+  "Add scale times v to base and set w to 1."
+  (m vf7 scale)
+  (l.q vf5 v)
+  (l.q vf4 base)
+  (add vf6 :w vf0 vf0 :x)
+  (mul acc :xyz vf5 vf7 :x)
+  (madd vf6 :xyz acc vf4 vf0 :w)
+  (s.q vf6 dst)
+  dst)
+
+(defun vector-*! ((dst vector) (base vector) (v vector) (scale float))
+  "Subtract scale times v from base and set w to 1."
+  (m vf7 scale)
+  (l.q vf5 v)
+  (l.q vf4 base)
+  (add vf6 :w vf0 vf0 :x)
+  (mul acc :xyz vf4 vf0 :w)
+  (msub vf6 :xyz acc vf5 vf7 :x)
+  (s.q vf6 dst)
+  dst)
+
+(defun vector/! ((dst vector) (a vector) (b vector))
+  "Divide a by b component by component and set w to 1."
+  ;; Do the x divide on the EE while the VU works on y.
+  (rlet ((x))
+    (l.q vf5 b)
+    (div Q vf0 :w vf5 :y)
+    (add vf6 :w vf0 vf0 :x)
+    (l.q vf4 a)
+    (l.s f1 a)
+    (l.s f2 b)
+    (div.s f1 f1 f2)
+    (m x f1)
+    (wait.q)
+    (mul vf6 :y vf4 Q)
+    (nop.vf) (nop.vf)
+    (div Q vf0 :w vf5 :z)
+    (m vf7 x)
+    (add vf6 :x vf0 vf7 :x)
+    (wait.q)
+    (mul vf6 :z vf4 Q)
+    (nop.vf) (nop.vf)
+    (s.q vf6 dst)
+    dst))
+
+(defun vector-float*! ((dst vector) (src vector) (scale float))
+  "Scale xyz and set w to 1."
+  (declare (inline))
+  (l.q vf1 src)
+  (m vf2 scale)
+  (add vf1 :w vf0 vf0 :x)
+  (mul vf1 :xyz vf1 vf2 :x)
+  (s.q vf1 dst)
+  dst)
+
+(defun vector-average! ((dst vector) (a vector) (b vector))
+  "Average xyz and set w to 1."
+  (rlet ((half))
+    (m half (the-as int 0.5))
+    (l.q vf1 a)
+    (l.q vf2 b)
+    (m vf3 half)
+    (add vf4 :w vf0 vf0 :x)
+    (mul acc vf1 vf3 :x)
+    (madd vf4 :xyz acc vf2 vf3 :x)
+    (s.q vf4 dst)
+    dst))
+
+(defun vector+float*! ((dst vector) (base vector) (v vector) (scale float))
+  "Add scale times v to base and set w to 1."
+  (l.q vf2 v)
+  (l.q vf1 base)
+  (m vf3 scale)
+  (add vf4 :w vf0 vf0 :x)
+  (mul acc vf2 vf3 :x)
+  (madd vf4 :xyz acc vf1 vf0 :w)
+  (s.q vf4 dst)
+  dst)
+
+(defun vector--float*! ((dst vector) (base vector) (v vector) (scale float))
+  "Subtract scale times v from base and set w to 1."
+  (l.q vf2 v)
+  (l.q vf1 base)
+  (m vf3 scale)
+  (add vf4 :w vf0 vf0 :x)
+  (mul acc vf1 vf0 :w)
+  (msub vf4 :xyz acc vf2 vf3 :x)
+  (s.q vf4 dst)
+  dst)
+
+(defun vector-float/! ((dst vector) (src vector) (divisor float))
+  "Divide xyz by divisor and set w to 1."
+  (m vf3 divisor)
+  (div Q vf0 :w vf3 :x)
+  (l.q vf1 src)
+  (add vf4 :w vf0 vf0 :x)
+  (wait.q)
+  (mul vf4 :xyz vf1 Q)
+  (nop.vf) (nop.vf)
+  (s.q vf4 dst)
+  dst)
+
+(defun vector-negate! ((dst vector) (src vector))
+  "Negate xyz and set w to 1."
+  (l.q vf1 src)
+  (sub vf4 :xyz vf0 vf1)
+  (add vf4 :w vf0 vf0 :x)
+  (s.q vf4 dst)
+  dst)
+
+(defun vector-negate-in-place! ((v vector))
+  "Negate xyz in place and leave w alone."
+  (l.q vf1 v)
+  (sub vf1 :xyz vf0 vf1)
+  (s.q vf1 v)
+  v)
+
+(defun vector= ((a vector) (b vector))
+  "Compare xyz bit for bit. Ignore w."
+  (rlet ((equal :type symbol) (mask :type uint) (left :type uint128) (right :type uint128))
+    (set! equal #t)
+    (m mask #xffff)
+    (l.q left a)
+    (set! mask (ash mask 48))
+    (l.q right b)
+    (ceq.vw left left right)
+    (pack.vh left r0 left)
+    ;; A match gives sixteen ones. Force w to match, then add one.
+    (set! mask (logior left mask))
+    (+! mask 1)
+    (b.z mask done) (nop)
+
+    (set! equal #f)
+    (label done)
+    equal))
+
+(defmacro vu-sum-xyz! (dst src)
+  "Put the sum of xyz in dst.w."
+  `(begin
+     (mul acc :w vf0 ,src :x)
+     (madd acc :w acc vf0 ,src :y)
+     (madd ,dst :w acc vf0 ,src :z)))
+
+(defun vector-delta ((a vector) (b vector))
+  "Sum of the absolute differences in xyz."
+  (l.q vf1 a)
+  (l.q vf2 b)
+  (sub vf1 vf2 vf1)
+  (abs.s vf1 vf1)
+  (vu-sum-xyz! vf3 vf1)
+  (add vf3 :x vf0 vf3 :w)
+  (the-as float vf3))
+
+(defun vector-seek! ((v vector) (target vector) (max-step float))
+  "Move up to max-step on each axis and set w to 1."
+  (m vf4 max-step)
+  (l.q vf1 target)
+  (l.q vf2 v)
+  (add vf1 :w vf0 vf0 :x)
+  (sub vf5 :x vf0 vf4 :x)
+  (sub vf3 :xyz vf1 vf2)
+  (min.vf vf3 :xyz vf3 vf4 :x)
+  (max.vf vf3 :xyz vf3 vf5 :x)
+  (add vf1 :xyz vf2 vf3)
+  (s.q vf1 v)
+  v)
+
+;; Scale the whole step down when it's too long. Clipping each component
+;; separately would change the direction.
+(defmacro seek-2d! (v target max-step alpha axis)
+  `(let ((d (- (-> ,target ,axis) (-> ,v ,axis)))
+         (dz (- (-> ,target z) (-> ,v z))))
+     (when (or (!= d 0.0) (!= dz 0.0))
+       (let* ((step (* d ,alpha))
+              (step-z (* dz ,alpha))
+              (len (sqrtf (+ (* step step) (* step-z step-z)))))
+         (cond
+           ((>= ,max-step len)
+            (+! (-> ,v ,axis) step)
+            (+! (-> ,v z) step-z))
+           (else
+            (let ((scale (/ ,max-step len)))
+              (+! (-> ,v ,axis) (* scale step))
+              (+! (-> ,v z) (* scale step-z)))))))))
+
+(defun vector-seek-2d-xz-smooth! ((v vector) (target vector) (max-step float) (alpha float))
+  "Move a fraction of the way to target in xz, up to max-step."
+  (seek-2d! v target max-step alpha x)
+  v)
+
+(defun vector-seek-2d-yz-smooth! ((v vector) (target vector) (max-step float) (alpha float))
+  "Move a fraction of the way to target in yz, up to max-step."
+  (seek-2d! v target max-step alpha y)
+  v)
+
+(defun vector-seek-3d-smooth! ((v vector) (target vector) (max-step float) (alpha float))
+  "Move a fraction of the way to target in xyz, up to max-step."
+  (let ((dx (- (-> target x) (-> v x)))
+        (dy (- (-> target y) (-> v y)))
+        (dz (- (-> target z) (-> v z))))
+    (when (or (!= dx 0.0) (!= dy 0.0) (!= dz 0.0))
+      (let* ((x (* dx alpha))
+             (y (* dy alpha))
+             (z (* dz alpha))
+             (len (sqrtf (+ (* x x) (* y y) (* z z)))))
+        (cond
+          ((>= max-step len)
+           (+! (-> v x) x)
+           (+! (-> v y) y)
+           (+! (-> v z) z))
+          (else
+           (let ((scale (/ max-step len)))
+             (+! (-> v x) (* scale x))
+             (+! (-> v y) (* scale y))
+             (+! (-> v z) (* scale z))))))))
+  v)
+
+(defun seek-with-smooth ((value float) (target float) (max-step float) (alpha float) (deadband float))
+  "Snap to target once we're close enough."
+  (let ((diff (- target value)))
+    (if (>= deadband (abs diff))
+        target
+        (let ((step (* diff alpha))
+              (min-step (- max-step)))
+          (cond
+            ((< step min-step) (set! step min-step))
+            ((< max-step step) (set! step max-step)))
+          (+ step value)))))
+
+(defun vector-identity! ((v vector))
+  "Set all four components to 1."
+  (set! (-> v x) 1.0)
+  (set! (-> v y) 1.0)
+  (set! (-> v z) 1.0)
+  (set! (-> v w) 1.0)
+  v)
+
+(defmacro fsec (seconds)
+  `(* TIME_FRAMES_PER_SECOND ,seconds))
+
+(defun vector-seconds ((dst vector) (src vector))
+  "Convert xyz from seconds to game time at 300 ticks per second. Leave w alone."
+  (set! (-> dst x) (fsec (-> src x)))
+  (set! (-> dst y) (fsec (-> src y)))
+  (set! (-> dst z) (fsec (-> src z)))
+  dst)
+
+(defun vector-seconds! ((v vector))
+  "Convert xyz from seconds to game time in place. Leave w alone."
+  (set! (-> v x) (fsec (-> v x)))
+  (set! (-> v y) (fsec (-> v y)))
+  (set! (-> v z) (fsec (-> v z)))
+  v)
+
+;; Integrate a velocity over the current frame.
+(defun vector-v! ((velocity vector))
+  "Turn velocity into a step for this frame. Set w to 1."
+  (vector-float*! velocity velocity (seconds-per-frame))
+  velocity)
+
+(defun vector-v+! ((result vector) (position vector) (velocity vector))
+  "Add one frame of velocity to position and set w to 1."
+  (vector+float*! result position velocity (seconds-per-frame))
+  result)
+
+(defun vector-v*float+! ((result vector) (position vector) (velocity vector) (velocity-scale float))
+  "Add one frame of scaled velocity to position and set w to 1."
+  (vector+float*! result position velocity (* velocity-scale (seconds-per-frame)))
+  result)
+
+(defun vector-v++! ((position vector) (velocity vector))
+  "Advance position in place by one frame of velocity. Set w to 1."
+  (vector+float*! position position velocity (seconds-per-frame))
+  position)
+
+(defun vector-v*float! ((delta-p vector) (velocity vector) (scale float))
+  "Get this frame's step from a scaled velocity. Set w to 1."
+  (vector-float*! delta-p velocity (* scale (seconds-per-frame))))
+
+(defun vector-v*float++! ((position vector) (velocity vector) (scale float))
+  "Advance position in place by one frame of scaled velocity. Set w to 1."
+  (vector+float*! position position velocity (* scale (seconds-per-frame)))
+  position)
+
+(defun vector-to-ups! ((dst vector) (src vector))
+  "Convert a step per frame to units per second and set w to 1."
+  (l.q vf1 src)
+  (m at (frames-per-second))
+  (m vf2 at)
+  (m vf1 :w vf0)
+  (mul vf1 :xyz vf1 vf2 :x)
+  (s.q vf1 dst)
+  dst)
+
+(defun vector-from-ups! ((dst vector) (src vector))
+  "Convert units per second to a step per frame and set w to 1."
+  (l.q vf1 src)
+  (m at (seconds-per-frame))
+  (m vf2 at)
+  (m vf1 :w vf0)
+  (mul vf1 :xyz vf1 vf2 :x)
+  (s.q vf1 dst)
+  dst)
+
+(defmacro vu-sqrt-w! (v)
+  "Put sqrt(w) in x. Set up the multiply while Q is busy."
+  `(begin
+     (sqrt Q ,v :w)
+     (add ,v :x vf0 vf0 :w)
+     (wait.q)
+     (mul ,v :x ,v Q)
+     (nop.vf) (nop.vf)))
+
+(defun vector-length ((v vector))
+  "Length of xyz."
+  (l.q vf1 v)
+  (mul vf1 vf1 vf1)
+  (vu-sum-xyz! vf1 vf1)
+  (vu-sqrt-w! vf1)
+  (the-as float vf1))
+
+(defun vector-length-squared ((v vector))
+  "Squared length of xyz."
+  (l.q vf1 v)
+  (add vf2 :x vf0 vf0 :w)
+  (mul vf1 vf1 vf1)
+  (mul acc :x vf2 vf1 :x)
+  (madd acc :x acc vf2 vf1 :y)
+  (madd vf1 :x acc vf2 vf1 :z)
+  (the-as float vf1))
+
+(defun vector-xz-length-squared ((v vector))
+  "Squared length in the xz plane."
+  (+ (* (-> v x) (-> v x)) (* (-> v z) (-> v z))))
+
+(defun vector-xz-length ((v vector))
+  "Length in the xz plane."
+  (sqrtf (+ (* (-> v x) (-> v x)) (* (-> v z) (-> v z)))))
+
+(defmacro vu-square-diff! (a b)
+  "Leave the squared differences in vf1."
+  `(begin
+     (l.q vf2 ,a)
+     (l.q vf3 ,b)
+     (sub vf1 vf3 vf2)
+     (mul vf1 vf1 vf1)))
+
+(defun vector-vector-distance ((a vector) (b vector))
+  "Distance between a and b in xyz."
+  (vu-square-diff! a b)
+  (vu-sum-xyz! vf1 vf1)
+  (vu-sqrt-w! vf1)
+  (the-as float vf1))
+
+(defun vector-vector-distance-squared ((a vector) (b vector))
+  "Squared distance between a and b in xyz."
+  (vu-square-diff! a b)
+  (add vf1 :x vf1 vf1 :y)
+  (add vf1 :x vf1 vf1 :z)
+  (the-as float vf1))
+
+(defun vector-vector-xz-distance ((a vector) (b vector))
+  "Distance between a and b in the xz plane."
+  (vu-square-diff! a b)
+  (mul acc :w vf0 vf1 :x)
+  (madd vf1 :w acc vf0 vf1 :z)
+  (vu-sqrt-w! vf1)
+  (the-as float vf1))
+
+(defun vector-vector-xz-distance-squared ((a vector) (b vector))
+  "Squared distance between a and b in the xz plane."
+  (vu-square-diff! a b)
+  (add vf1 :x vf1 vf1 :z)
+  (the-as float vf1))
+
+(defmacro start-normalize! (v length)
+  "Start Q = length / |v|. Leave |v| squared in vf2.w."
+  `(rlet ((scale))
+     (l.q vf1 ,v)
+     (mul vf2 :xyz vf1 vf1)
+     (m scale ,length)
+     (m vf3 scale)
+     (vu-sum-xyz! vf2 vf2)
+     (rsqrt Q vf3 :x vf2 :w)))
+
+(defun vector-normalize! ((v vector) (length float))
+  "Scale xyz to the requested length and leave w alone."
+  (start-normalize! v length)
+  (wait.q)
+  (mul vf1 :xyz vf1 Q)
+  (nop.vf) (nop.vf) (nop.vf)
+  (s.q vf1 v)
+  v)
+
+(defun vector-normalize-ret-len! ((v vector) (length float))
+  "Scale xyz to length and return the original length. Keep w."
+  (start-normalize! v length)
+  (add vf2 :x vf0 vf2 :w)
+  (rlet ((old-length))
+    (m old-length (sqrtf (the-as float vf2)))
+    (wait.q)
+    (mul vf1 :xyz vf1 Q)
+    (nop.vf) (nop.vf) (nop.vf)
+    (s.q vf1 v)
+    (the-as float old-length)))
+
+(defun vector-normalize-copy! ((out vector) (value vector) (target-length float))
+  "Copy xyz at the requested length and set w to 1."
+  (let ((old-length (vector-length value)))
+    (cond
+      ((= 0.0 old-length)
+       (set! (-> out quad) (-> value quad)))
+      (else
+       (set! target-length (/ target-length old-length))
+       (set! (-> out x) (* (-> value x) target-length))
+       (set! (-> out y) (* (-> value y) target-length))
+       (set! (-> out z) (* (-> value z) target-length)))))
+  (set! (-> out w) 1.0)
+  out)
+
+(defun vector-xz-normalize! ((value vector) (target-length float))
+  "Scale xz to the requested length. Leave y and w alone."
+  (let ((old-length (vector-xz-length value)))
+    (when (!= 0.0 old-length)
+      (set! target-length (/ target-length old-length))
+      (*! (-> value x) target-length)
+      (*! (-> value z) target-length)))
+  value)
+
+(defun vector-length-max! ((value vector) (maximum float))
+  "Shorten xyz to maximum if too long. Leave w alone."
+  (let ((current-length (vector-length value)))
+    (unless (or (= current-length 0.0) (< current-length maximum))
+      (set! current-length (/ current-length maximum))
+      (when (!= 0.0 current-length)
+        (set! (-> value x) (/ (-> value x) current-length))
+        (set! (-> value y) (/ (-> value y) current-length))
+        (set! (-> value z) (/ (-> value z) current-length)))))
+  value)
+
+(defun vector-xz-length-max! ((value vector) (maximum float))
+  "Limit the length in xz. Leave y and w alone."
+  (let ((current-length (vector-xz-length value)))
+    (unless (or (= current-length 0.0) (< current-length maximum))
+      (set! current-length (/ current-length maximum))
+      (when (!= 0.0 current-length)
+        (set! (-> value x) (/ (-> value x) current-length))
+        (set! (-> value z) (/ (-> value z) current-length)))))
+  value)
+
+(defun vector-rotate-around-y! ((out vector) (value vector) (angle float))
+  "Rotate about the y axis and keep y and w."
+  (let ((z (-> value z))
+        (x (-> value x))
+        (cosine (cos angle))
+        (sine (sin angle)))
+    (set! (-> out quad) (-> value quad))
+    (set! (-> out z) (- (* z cosine) (* x sine)))
+    (set! (-> out x) (+ (* z sine) (* x cosine)))
+    out))
+
+(defun rotate-y<-vector+vector ((from vector) (to vector))
+  "Get the yaw from one point to another."
+  (atan (- (-> to x) (-> from x)) (- (-> to z) (-> from z))))
+
+(defun vector-cvt.w.s! ((out vector4w) (value vector))
+  "Truncate four floats to signed words."
+  (l.q vf1 value)
+  (cvt.w.s vf1 vf1)
+  (s.q vf1 out)
+  out)
+
+(defun vector-cvt.s.w! ((out vector) (value vector4w))
+  "Convert four signed words to floats."
+  (l.q vf1 value)
+  (cvt.s.w vf1 vf1)
+  (s.q vf1 out)
+  out)
+
+(defun rot-zxy-from-vector! ((out vector) (forward vector))
+  "Get ZXY angles for the forward direction with zero roll."
+  ;; Undo yaw first so we can read off pitch.
+  (let* ((z (-> forward z))
+         (x (-> forward x))
+         (yaw (atan x z)))
+    (set! (-> out y) yaw)
+    (let* ((inverse-yaw (- yaw))
+           (horizontal-length (- (* z (cos inverse-yaw)) (* x (sin inverse-yaw))))
+           (pitch (atan (- (-> forward y)) horizontal-length)))
+      (set! (-> out x) pitch)))
+  (set! (-> out z) 0.0)
+  out)
+
+(defun rot-zyx-from-vector! ((out vector) (forward vector))
+  "Get ZYX angles for the forward direction with zero roll."
+  ;; Undo pitch first so we can read off yaw.
+  (let* ((z (-> forward z))
+         (negative-y (- (-> forward y)))
+         (pitch (atan negative-y z)))
+    (set! (-> out x) pitch)
+    (let* ((inverse-pitch (- pitch))
+           (horizontal-length (- (* z (cos inverse-pitch)) (* negative-y (sin inverse-pitch))))
+           (yaw (atan (-> forward x) horizontal-length)))
+      (set! (-> out y) yaw)))
+  (set! (-> out z) 0.0)
+  out)
+
+(defun vector-lerp! ((out vector) (a vector) (b vector) (alpha float))
+  "Interpolate xyz from a to b and set w to 1."
+  (declare (inline))
+  (l.q vf1 a)
+  (l.q vf2 b)
+  (m vf4 alpha)
+  (add vf3 :w vf0 vf0 :x)
+  (sub vf2 vf2 vf1)
+  (mul vf2 vf2 vf4 :x)
+  (add vf3 :xyz vf1 vf2)
+  (s.q vf3 out)
+  out)
+
+(defun vector-lerp-clamp! ((out vector) (a vector) (b vector) (alpha float))
+  "Interpolate xyz with w set to 1. Copy the full vector at either end."
+  (clamp-lerp (set! (-> out quad) (-> a quad))
+              (set! (-> out quad) (-> b quad))
+              alpha
+              (vector-lerp! out a b alpha))
+  out)
+
+(defun vector4-lerp! ((out vector) (a vector) (b vector) (alpha float))
+  "Interpolate all four components from a to b."
+  (declare (inline))
+  (l.q vf1 a)
+  (l.q vf2 b)
+  (m vf4 alpha)
+  (sub vf2 vf2 vf1)
+  (mul vf2 vf2 vf4 :x)
+  (add vf3 vf1 vf2)
+  (s.q vf3 out)
+  out)
+
+(defun vector4-lerp-clamp! ((out vector) (a vector) (b vector) (alpha float))
+  "Interpolate all four components with alpha clamped to [0, 1]."
+  (clamp-lerp (set! (-> out quad) (-> a quad))
+              (set! (-> out quad) (-> b quad))
+              alpha
+              (vector4-lerp! out a b alpha))
+  out)
+
+(defun vector-degi ((out vector4w) (angles vector))
+  "Put each angle in the high half of a word so it wraps at one turn."
+  (rlet ((packed :type uint128))
+    (l.q vf1 angles)
+    (cvt.w.s vf1 vf1)
+    (m packed vf1)
+    (sl.vw packed packed 16)
+    (s.q packed out)
+    out))
+
+(defun vector-degf ((out vector) (angles vector4w))
+  "Unpack four signed angles."
+  (rlet ((packed :type uint128))
+    (l.q packed angles)
+    (sr.vw packed packed 16)
+    (m vf1 packed)
+    (cvt.s.w vf1 vf1)
+    (s.q vf1 out)
+    out))
+
+(defun vector-degmod ((out vector) (angles vector))
+  "Wrap all four angles into the signed half turn range."
+  (rlet ((packed :type uint128))
+    (l.q vf1 angles)
+    (cvt.w.s vf1 vf1)
+    (m packed vf1)
+    (sl.vw packed packed 16)
+    (sr.vw packed packed 16)
+    (m vf1 packed)
+    (cvt.s.w vf1 vf1)
+    (s.q vf1 out)
+    out))
+
+;; Like vector-degmod, but subtract while the angles are still packed.
+(defun vector-deg-diff ((out vector) (a vector) (b vector))
+  "Store the wrapped difference a - b and return the quadword."
+  (rlet ((right :type uint128) (left :type uint128))
+    (l.q vf1 a)
+    (l.q vf2 b)
+    (cvt.w.s vf1 vf1)
+    (cvt.w.s vf2 vf2)
+    (m left vf1)
+    (m right vf2)
+    (sl.vw left left 16)
+    (sl.vw right right 16)
+    (sub.vw right left right)
+    (sr.vw right right 16)
+    (m vf1 right)
+    (cvt.s.w vf1 vf1)
+    (s.q vf1 out)
+    vf1))
+
+(defun vector-deg-lerp-clamp! ((out vector) (a vector) (b vector) (amount float))
+  "Interpolate angles along the short arc. Copy the full vector at either end."
+  (clamp-lerp (vector-copy! out a) (vector-copy! out b) amount
+    (begin
+      (set! (-> out x) (deg-lerp-clamp (-> a x) (-> b x) amount))
+      (set! (-> out y) (deg-lerp-clamp (-> a y) (-> b y) amount))
+      (set! (-> out z) (deg-lerp-clamp (-> a z) (-> b z) amount))
+      (set! (-> out w) 1.0)))
+  out)
+
+;; These four wound up with their doc strings in the code.
+(defun vector3s-copy! ((out vector3s) (v vector3s))
+  "Copy xyz."
+  (declare (inline))
+  "Copy a vector3s"
+  (vector3s-copy-macro! out v))
+
+(defun vector3s+! ((out vector3s) (a vector3s) (b vector3s))
+  "Add xyz."
+  (declare (inline))
+  "Add 2 vectors3."
+  (set! (-> out x) (+ (-> a x) (-> b x)))
+  (set! (-> out y) (+ (-> a y) (-> b y)))
+  (set! (-> out z) (+ (-> a z) (-> b z)))
+  out)
+
+(defun vector3s*float! ((out vector3s) (v vector3s) (scale float))
+  "Scale xyz."
+  (declare (inline))
+  "mult vectors3 by float"
+  (set! (-> out x) (* (-> v x) scale))
+  (set! (-> out y) (* (-> v y) scale))
+  (set! (-> out z) (* (-> v z) scale))
+  out)
+
+(defun vector3s-! ((out vector3s) (a vector3s) (b vector3s))
+  "Subtract b from a in xyz."
+  (declare (inline))
+  "Subtract 2 vectors3: c = (a - b)."
+  (set! (-> out x) (- (-> a x) (-> b x)))
+  (set! (-> out y) (- (-> a y) (-> b y)))
+  (set! (-> out z) (- (-> a z) (-> b z)))
+  out)
+
+(defun spheres-overlap? ((a sphere) (b sphere))
+  "Touching counts. Compare squared distance to the square of the sum of radii."
+  (l.q vf1 a)
+  (l.q vf2 b)
+  (sub vf3 :xyz vf1 vf2)
+  (mul vf3 :xyz vf3 vf3)
+  (add vf4 :w vf1 vf2 :w)
+  (mul vf4 :w vf4 vf4 :w)
+  (add vf3 :x vf3 vf3 :y)
+  (add vf3 :x vf3 vf3 :z)
+  (add vf4 :x vf0 vf4 :w)
+  (rlet ((radius-squared) (distance-squared))
+    (m radius-squared vf4)
+    (m distance-squared vf3)
+    (>= (the-as float radius-squared) (the-as float distance-squared))))
+
+(defun sphere<-vector! ((out sphere) (center vector))
+  "Move the center without changing the radius."
+  (let ((radius (-> out r)))
+    (set! (-> out quad) (-> center quad))
+    (set! (-> out r) radius)
+    out))
+
+(defun sphere<-vector+r! ((out sphere) (center vector) (radius float))
+  "Copy the center and put the radius in w."
+  (set! (-> out quad) (-> center quad))
+  (set! (-> out r) radius)
+  out)
+
+(defun rand-vu-sphere-point! ((out vector) (radius float))
+  "Pick a direction from a cube and a random length. Favors the corners."
+  (vector-set! out
+               (rand-vu-float-range -1.0 1.0)
+               (rand-vu-float-range -1.0 1.0)
+               (rand-vu-float-range -1.0 1.0)
+               1.0)
+  (vector-normalize! out (rand-vu-float-range 0.0 radius)))

@@ -1,0 +1,138 @@
+(defun set-eul! ((dst euler-angles) (a float) (b float) (c float) (order int))
+  (set! (-> dst x) a)
+  (set! (-> dst y) b)
+  (set! (-> dst z) c)
+  (set! (-> dst w) (the float order))
+  dst)
+
+(defmacro eul-rotating? (order)
+  "Do the axes turn along with the object?"
+  `(= (logand ,order 1) 1))
+
+(defmacro eul-repeat? (order)
+  "Do we come back to the first axis, e.g. xyx?"
+  `(= (logand (ash ,order -1) 1) 1))
+
+(defmacro eul-parity (order)
+  "Starting at x, 0 goes to y and 1 goes to z."
+  `(logand (ash ,order -2) 1))
+
+(defmacro eul-axes! (order i j k)
+  "Walk around xyz forwards or backwards. k is the leftover axis even for xyx."
+  (with-gensyms (parity)
+    `(let ((,parity (eul-parity ,order)))
+       (set! ,i (-> EulSafe (logand (ash ,order -3) 3)))
+       (set! ,j (-> EulNext (+ ,i ,parity)))
+       (set! ,k (-> EulNext (+ (- 1 ,parity) ,i))))))
+
+(defmacro eul-swap! (v)
+  ;; For rotating axes the last angle goes first.
+  (with-gensyms (first)
+    `(let ((,first (-> ,v x)))
+       (set! (-> ,v x) (-> ,v z))
+       (set! (-> ,v z) ,first))))
+
+(defmacro eul-negate! (v)
+  ;; Odd parity flips the handedness. Turn everything the other way.
+  `(begin
+     (set! (-> ,v x) (- (-> ,v x)))
+     (set! (-> ,v y) (- (-> ,v y)))
+     (set! (-> ,v z) (- (-> ,v z)))))
+
+(defun eul->matrix ((dst matrix) (src euler-angles))
+  "Build a rotation matrix for any of the 24 Euler orders."
+  (matrix-identity! dst)
+  (let ((v (new 'stack-no-clear 'vector)))
+    (set! (-> v quad) (-> src quad))
+    (when (eul-rotating? (the int (-> v w)))
+      (eul-swap! v))
+    (when (= (eul-parity (the int (-> v w))) 1)
+      (eul-negate! v))
+
+    ;; Call the last axis h since it might be i again.
+    (let* ((ci (cos (-> v x)))
+           (cj (cos (-> v y)))
+           (ch (cos (-> v z)))
+           (si (sin (-> v x)))
+           (sj (sin (-> v y)))
+           (sh (sin (-> v z)))
+           (cc (* ci ch))
+           (cs (* ci sh))
+           (sc (* si ch))
+           (ss (* si sh))
+           (i 0)
+           (j 0)
+           (k 0))
+      (eul-axes! (the int (-> v w)) i j k)
+      (cond
+        ((eul-repeat? (the int (-> v w)))
+         (set! (-> dst vector i i) cj)
+         (set! (-> dst vector i j) (* sj si))
+         (set! (-> dst vector i k) (* sj ci))
+         (set! (-> dst vector j i) (* sj sh))
+         (set! (-> dst vector j j) (- cc (* cj ss)))
+         (set! (-> dst vector j k) (- (- sc) (* cj cs)))
+         (set! (-> dst vector k i) (- (* sj ch)))
+         (set! (-> dst vector k j) (+ cs (* cj sc)))
+         (set! (-> dst vector k k) (+ (- ss) (* cj cc))))
+        (else
+         (set! (-> dst vector i i) (* cj ch))
+         (set! (-> dst vector i j) (+ (- cs) (* sj sc)))
+         (set! (-> dst vector i k) (+ ss (* sj cc)))
+         (set! (-> dst vector j i) (* cj sh))
+         (set! (-> dst vector j j) (+ cc (* sj ss)))
+         (set! (-> dst vector j k) (+ (- sc) (* sj cs)))
+         (set! (-> dst vector k i) (- sj))
+         (set! (-> dst vector k j) (* cj si))
+         (set! (-> dst vector k k) (* cj ci))))))
+  dst)
+
+(defun matrix->eul ((dst euler-angles) (src matrix) (order int))
+  "Pick the Euler angles for this order. At gimbal lock just zero the last angle."
+  (let ((i 0)
+        (j 0)
+        (k 0))
+    (eul-axes! order i j k)
+    (cond
+      ((eul-repeat? order)
+       (let ((sy (sqrtf (+ (square (-> src vector i j))
+                           (square (-> src vector i k))))))
+         (cond
+           ((< 0.00001 sy)
+            (set! (-> dst x) (atan (-> src vector i j) (-> src vector i k)))
+            (set! (-> dst y) (atan sy (-> src vector i i)))
+            (set! (-> dst z) (atan (-> src vector j i) (- (-> src vector k i)))))
+           (else
+            (set! (-> dst x) (atan (- (-> src vector j k)) (-> src vector j j)))
+            (set! (-> dst y) (atan sy (-> src vector i i)))
+            (set! (-> dst z) 0.0)))))
+      (else
+       (let ((cy (sqrtf (+ (square (-> src vector i i))
+                           (square (-> src vector j i))))))
+         (cond
+           ((< 0.00001 cy)
+            (set! (-> dst x) (atan (-> src vector k j) (-> src vector k k)))
+            (set! (-> dst y) (atan (- (-> src vector k i)) cy))
+            (set! (-> dst z) (atan (-> src vector j i) (-> src vector i i))))
+           (else
+            (set! (-> dst x) (atan (- (-> src vector j k)) (-> src vector j j)))
+            (set! (-> dst y) (atan (- (-> src vector k i)) cy))
+            (set! (-> dst z) 0.0)))))))
+  (when (= (eul-parity order) 1)
+    (eul-negate! dst))
+  (when (eul-rotating? order)
+    (eul-swap! dst))
+  (set! (-> dst w) (the float order))
+  dst)
+
+(defun eul->quat ((dst quaternion) (src euler-angles))
+  (let ((mat (new 'stack-no-clear 'matrix)))
+    (eul->matrix mat src)
+    (matrix->quaternion dst mat))
+  dst)
+
+(defun quat->eul ((dst euler-angles) (src quaternion) (order int))
+  (let ((mat (new 'stack-no-clear 'matrix)))
+    (quaternion->matrix mat src)
+    (matrix->eul dst mat order))
+  dst)

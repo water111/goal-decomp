@@ -1,0 +1,138 @@
+
+(deftype dma-packet (structure)
+  ((dma  dma-tag :print-as hex)
+   (vif0 vif-tag :print-as hex)
+   (vif1 vif-tag :print-as hex)
+   (quad uint128 :overlay-at dma))
+  (:documentation "128-bit DMA command packet with a 64-bit dma-tag followed by two vif-tags."))
+
+(make-inline-array-class dma-packet)
+
+(deftype dma-gif-packet (structure)
+  ((dma-vif dma-packet :inline #t)
+   (gif     uint64 2)
+   (quad    uint128 2 :overlay-at dma-vif))
+  (:documentation
+   "32-byte DMA command packet, consisteng of a dmatag, two vif tags, and a giftag.
+    This is useful for a DMA -> VIF1 -> GIF transfer."))
+
+(deftype dma-buffer (basic)
+  ((allocated-length int32)
+   (base             pointer)
+   (end              pointer)
+   (data             uint64 1))
+  (:documentation "Buffer to hold generated DMA data.")
+  (:dynamic-size #t)
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (size int)) _type_)))
+
+(defmethod new dma-buffer ((allocation symbol) (type-to-make type) (size int))
+  "Allocate a new dma-buffer with room for size bytes."
+  ;; BUG: should be -8 for the single uint64 in data.
+  (let ((buf (object-new (+ (-> type-to-make size) -4 size))))
+    (set! (-> buf base) (-> buf data))
+    (set! (-> buf allocated-length) size)
+    buf))
+
+(defun dma-buffer-inplace-new ((buf dma-buffer) (size int))
+  "Use the existing memory as a dma-buffer."
+  (set! (-> buf base) (-> buf data))
+  (set! (-> buf allocated-length) size)
+  buf)
+
+(defmethod length ((this dma-buffer))
+  "Get the number of bytes allocated."
+  (-> this allocated-length))
+
+(defmethod asize-of ((this dma-buffer))
+  "Get the size in memory"
+  ;; BUG -4 should be -8.
+  (+ (-> dma-buffer size) -4 (-> this allocated-length)))
+
+(defun dma-buffer-length ((buf dma-buffer))
+  "Number of quadwords used so far."
+  (qwc-from-bytes (&- (-> buf base) (-> buf data))))
+
+(defun dma-buffer-free ((buf dma-buffer))
+  "Number of quadwords left."
+  (qwc-from-bytes (&- (-> buf end) (-> buf base))))
+
+(defmacro dma-buffer-reset (buffer)
+  (with-gensyms (buf)
+    `(let ((,buf ,buffer))
+       (set! (-> ,buf base) (-> ,buf data))
+       (set! (-> ,buf end) (&+ (-> ,buf data) (-> ,buf allocated-length))))))
+
+(defmacro dma-buffer-add-uint64 (buffer &rest values)
+  "Append 64-bit words in order, then advance the buffer once."
+  (with-gensyms (buf dest)
+    (let ((i 0))
+      `(let* ((,buf ,buffer)
+              (,dest (the-as (pointer uint64) (-> ,buf base))))
+         ,@(map (lambda (value)
+                  (let ((store `(set! (-> ,dest ,i) (the-as uint64 ,value))))
+                    (set! i (+ i 1))
+                    store))
+                values)
+         (set! (-> ,buf base) (&+ ,dest (* (size-of uint64) ,(length values))))))))
+
+(defmacro dma-buffer-add-gif-tag (buffer tag regs)
+  `(dma-buffer-add-uint64 ,buffer ,tag ,regs))
+
+(defmacro dma-buffer-add-packet (buffer dma vif0 vif1)
+  "Add a dma-packet to the buffer."
+  (with-gensyms (buf packet)
+    `(let* ((,buf ,buffer)
+            (,packet (the-as dma-packet (-> ,buf base))))
+       (set! (-> ,packet dma) ,dma)
+       (set! (-> ,packet vif0) ,vif0)
+       (set! (-> ,packet vif1) ,vif1)
+       (set! (-> ,buf base) (&+ (the-as pointer ,packet) (size-of dma-packet))))))
+
+(defmacro dma-buffer-add-cnt-vif2 (buffer qwc vif0 vif1)
+  `(dma-buffer-add-packet ,buffer
+     (new 'static 'dma-tag :id (dma-tag-id cnt) :qwc ,qwc)
+     ,vif0 ,vif1))
+
+(defmacro dma-buffer-add-ret (buffer)
+  `(dma-buffer-add-packet ,buffer (new 'static 'dma-tag :id (dma-tag-id ret))
+     (new 'static 'vif-tag) (new 'static 'vif-tag)))
+
+(defmacro dma-buffer-add-ref-vif2 (buf qwc addr vif0 vif1)
+  "Reference qwc quadwords at addr and send two VIF commands with the tag."
+  `(dma-buffer-add-packet ,buf
+     (new 'static 'dma-tag :id (dma-tag-id ref) :qwc ,qwc :addr (the-as uint ,addr))
+     ,vif0 ,vif1))
+
+(defun dma-buffer-add-vu-function ((buf dma-buffer) (program vu-function) (flush-path-3 int))
+  "Upload a microprogram."
+  (let ((src (-> program data))
+        (left (-> program qlength))
+        (origin (-> program origin)))
+    (while (> left 0)
+      ;; mpg counts 64-bit instructions and is a u8, so only 127 quadwords per
+      ;; transfer max.
+      (let ((qwc (min 127 left)))
+        (dma-buffer-add-ref-vif2 buf qwc src
+          (new 'static 'vif-tag :cmd (if (zero? flush-path-3)
+                                         (vif-tag-type flushe)
+                                         (vif-tag-type flusha)))
+          (new 'static 'vif-tag :cmd (vif-tag-type mpg) :imm origin :num (* qwc 2)))
+        (&+! src (* qwc 16))
+        (set! left (- left qwc))
+        (+! origin (* qwc 2))))))
+
+(defmacro check-dma-buffer (buf)
+  "Break on DMA buffer overflow."
+  `(when (< (-> ,buf allocated-length) (&- (-> ,buf base) (-> ,buf data)))
+     (assertion-failed)))
+
+(defun dma-buffer-send ((bank dma-bank) (buf dma-buffer))
+  "Send the DMA in the buffer. (not chain mode)"
+  (check-dma-buffer buf)
+  (dma-send bank (the-as uint (-> buf data)) (dma-buffer-length buf)))
+
+(defun dma-buffer-send-chain ((bank dma-bank-source) (buf dma-buffer))
+  "Send the DMA in the buffer. (chain mode)"
+  (check-dma-buffer buf)
+  (dma-send-chain bank (the-as uint (-> buf data))))

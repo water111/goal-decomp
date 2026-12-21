@@ -1,0 +1,85 @@
+(defenum timer-clock-selection
+  (busclk busclk/16 busclk/256 hblank)
+  :type uint8)
+
+(deftype timer-mode (uint32)
+  ((clks timer-clock-selection :size 2)
+   (gate uint8 :size 1)  ;; enable gating
+   (gats uint8 :size 1)  ;; hblank or vblank
+   (gatm uint8 :size 2)  ;; gate mode
+   (zret uint8 :size 1)  ;; clear on compare
+   (cue  uint8 :size 1)  ;; count enable
+   (cmpe uint8 :size 1)  ;; compare interrupt
+   (ovfe uint8 :size 1)  ;; overflow interrupt
+   (equf uint8 :size 1)  ;; compare flag
+   (ovff uint8 :size 1))) ;; overflow flag
+
+(deftype timer-bank (structure)
+  ((count uint32 :print-as hex)
+   (mode  timer-mode :offset 16 :print-as hex)
+   (comp  uint32 :offset 32 :print-as hex))
+  (:documentation "EE timer memory map."))
+
+;; Only timers 0 and 1 have a hold register.
+(deftype timer-hold-bank (timer-bank)
+  ((hold uint32 :offset 48 :print-as hex)))
+
+(defconstant TIMER0_BANK (the timer-hold-bank #x10000000))
+(defconstant TIMER1_BANK (the timer-hold-bank #x10000800))
+(defconstant TIMER2_BANK (the timer-bank #x10001000))
+(defconstant TIMER3_BANK (the timer-bank #x10001800))
+
+(deftype stopwatch (basic)
+  ((prev-time-elapsed int64)
+   (start-time        int64)
+   (begin-level       int32))
+  (:documentation "Counts CPU cycles using the cop0 Count register."))
+
+;; 2.5 million bus clocks per NTSC frame.
+(define *ticks-per-frame* (/ 2500000 256))
+
+(defun timer-init ((timer timer-bank) (mode timer-mode))
+  "Initialize a timer in the given mode and reset count."
+  (set! (-> timer mode) mode)
+  (set! (-> timer count) 0)
+  (none))
+
+(timer-init TIMER1_BANK (new 'static 'timer-mode :clks (timer-clock-selection busclk/256) :cue 1))
+
+(deftype profile-frame (structure)
+  ((name       symbol)
+   (time-stamp uint32)
+   (color      rgba))
+  (:documentation "recorded profiler event."))
+
+(defmethod inspect ((this profile-frame))
+  (declare (segment debug))
+  (format #t "[~8x] profile-frame~%" this)
+  (format #t "~Tname: ~A~%" (-> this name))
+  (format #t "~Ttime-stamp: ~D~%" (-> this time-stamp))
+  (format #t "~Tcolor: ~D ~D ~D~%" (-> this color r) (-> this color g) (-> this color b))
+  this)
+
+(deftype-extern dma-buffer)
+
+(deftype profile-bar (basic)
+  ((profile-frame-count int32)
+   (cache-time          time-frame) ;; last update in real-frame-counter ticks
+   (data                profile-frame 1024 :inline #t))
+  (:documentation "on-screen profiler, divided into colored bar segments per each event.")
+  (:methods
+    (defmethod new ((heap symbol) (type type)) _type_)
+    (defmethod get-frame-ticks ((this _type_)) uint)
+    (defmethod reset ((this _type_)) _type_)
+    (defmethod add-frame ((this _type_) (name symbol) (color rgba)) profile-frame)
+    (defmethod add-end-frame ((this _type_) (name symbol) (color rgba)) profile-frame)
+    (defmethod draw ((this _type_) (buf dma-buffer) (y int)) float)))
+
+(defmethod get-frame-ticks ((this profile-bar))
+  (-> this data (- (-> this profile-frame-count) 2) time-stamp))
+
+(defmacro add-ee-profile-frame (name &key (r 0) &key (g 0) &key (b 0) &key (a #x80))
+  "Create a new profile frame at the current time."
+  `(when *debug-segment*
+     (add-frame (-> *display* frames (-> *display* on-screen) frame profile-bar 0)
+                ,name (static-rgba ,r ,g ,b ,a))))

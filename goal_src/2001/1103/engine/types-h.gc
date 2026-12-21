@@ -5,24 +5,30 @@
 ;; The meter is chosen so integer distance still has good precision.
 ;; The angle is chosen so integer angles have good precision, and wrapping
 ;; can be done by masking an integer.
-;; Game time is reprented in 300ths of a second so PAL (50 Hz) and NTSC (60 Hz)
-;; video modes both use an integer number of time-frames per frame.
 
 (defconstant UNITS_PER_METER 4096.0)
 (defconstant ANGLE_UNITS_PER_TURN 65536.0)
 
 (defmacro meters (x)
+  "Get a distance in meters."
   `(* UNITS_PER_METER ,(* 1.0 x)))
 
 (defmacro deg (x)
   `(* ANGLE_UNITS_PER_TURN ,(* (/ 1.0 360.0) x)))
+
+(defconstant TIME_FRAMES_PER_SECOND 300.0)
 
 (deftype time-frame (int64)
   ()
   (:documentation
    "Game time in 300ths of a second."))
 
+(defun-extern get-current-time () time-frame)
+(defun-extern get-integral-current-time () time-frame)
+
 (deftype part-id (uint32)
   ()
   (:documentation
    "Index in particle table."))
+
+(deftype-extern level)

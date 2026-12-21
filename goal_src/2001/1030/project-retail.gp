@@ -12,4 +12,55 @@
   )
 
 (library engine
-  ("types-h" kernel))
+  ("types-h" kernel)
+  ("vu1-macros" kernel)
+  (library math
+    ("math" kernel)
+    ("vector-h" kernel)
+    ("gravity-h" "types-h" kernel)
+    ("bounding-box-h" "vector-h" kernel)
+    ("matrix-h" "vector-h" kernel)
+    ("quaternion-h" "vector-h" kernel)
+    ("euler-h" "vector-h" kernel)
+    ("transform-h" "vector-h" kernel)
+    ("geometry-h" "quaternion-h" "vector-h" kernel)
+    ("trigonometry-h" "vector-h" kernel)
+    ("transformq-h" "trigonometry-h" "types-h" "vector-h" "transform-h" "quaternion-h" kernel)
+    ("bounding-box" "bounding-box-h")
+    ("matrix" "matrix-h" "trigonometry-h")
+    ("transform" "transform-h" "matrix")
+    ("quaternion" "geometry-h" "quaternion-h" "matrix" "math")
+    ("euler" "euler-h" "quaternion")
+    ("geometry" "types-h" "geometry-h" "quaternion" "vector-h")
+    ("trigonometry" "trigonometry-h" "types-h" "math")
+    )
+  (library sound
+    ("gsound-h" "types-h" "vector-h"))
+  "timer"
+  "video-h"
+  "vu1-user-h"
+  (library dma
+    ("dma-h" "vif-h")
+    ("dma" "dma-h")
+    ("dma-buffer" "dma")
+    ("dma-bucket" "dma-buffer")
+    ("dma-disasm" "dma-buffer"))
+  (library ps2
+    ("timer-h" "types-h" "math")
+    ("timer" "timer-h")
+    ("vif-h" kernel)
+    ("video-h" "dma-h")
+    ("pad" "types-h" "trigonometry-h")
+    ("gs" "video-h" "dma-buffer" "math" "vector-h"))
+  ("vector" "display-h" "trigonometry")
+  (library load
+    ("file-io" kernel)
+    ("loader-h" "types-h"))
+  (library level
+    ("level-h" "loader-h" "texture-h" "vu1-user-h"))
+  (library gfx
+    ("vu1-user-h" "types-h")
+    ("display-h" "gs" "timer-h" "dma-bucket")
+    ("texture-h" "file-io" "types-h" "gs")
+    (library rendering
+      ("math-camera-h" "matrix-h" "quaternion-h"))))

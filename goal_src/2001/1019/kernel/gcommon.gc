@@ -273,6 +273,19 @@
 
 (defun-extern malloc ((heap symbol) (size integer)) pointer)
 (defun-extern nothing () none)
+(defun-extern flush-cache ((mode int)) none)
+(defun-extern dma-sync ((bank pointer) (mode int) (timeout int)) int)
+(defun-extern reset-path () none)
+(defun-extern reset-graph ((mode int) (inter int) (omode int) (ffmode int)) none)
+
+(deftype-extern cpad-info)
+(defun-extern cpad-open ((pad cpad-info) (number int)) cpad-info)
+(defun-extern cpad-get-data ((pad cpad-info)) cpad-info)
+
+(deftype-extern file-stream)
+(defun-extern file-stream-open ((stream file-stream) (name string) (mode symbol)) file-stream)
+(defun-extern file-stream-length ((stream file-stream)) int)
+(defun-extern file-stream-read ((stream file-stream) (data pointer) (size int)) int)
 
 ;; GOAL linker options
 (defenum link-flag
@@ -561,6 +574,19 @@
 (defmacro align16 (x)
   "Round up to the nearest multiple of 16."
   `(align ,x 16))
+
+(defmacro qwc-from-bytes (bytes)
+  "Convert a byte count to a quadword count, rounding up."
+  `(/ (the uint (+ ,bytes 15)) 16))
+
+(defmacro enum->string (type value)
+  (with-gensyms (id)
+    `(let ((,id ,value))
+       (cond
+         ,@(map (lambda (name)
+                  `((= ,id (,type ,name)) ,(symbol->string name)))
+                (get-enum-vals type))
+         (else "*unknown*")))))
 
 (defmacro bit-list-enum->string (type value stream)
   "Print the names of set bits from high to low."
@@ -990,6 +1016,14 @@
     The stride of the array is stashed in the type object itself, in heap-base.")
   (:methods
     (defmethod new ((heap symbol) (type type) (count int)) _type_)))
+
+(defmacro make-inline-array-class (type-name)
+  "Create an inline-array-class for the given type."
+  (let ((array-name (string->symbol (string-append (symbol->string type-name) "-array"))))
+    `(begin
+      (deftype ,array-name (inline-array-class)
+        ((data ,type-name :inline #t 0 :overlay-at storage)))
+      (set! (-> ,array-name heap-base) (size-of ,type-name)))))
 
 (defmethod new inline-array-class ((allocation symbol) (type-to-make type) (count int))
   "Allocate an inline array with count elements."

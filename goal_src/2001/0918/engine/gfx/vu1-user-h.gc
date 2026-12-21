@@ -1,0 +1,77 @@
+(defenum vu1-renderer-mask
+  ((sky              3)
+   (ocean            4)
+   (ocean-wave       5)
+   (tfrag            6)
+   (tie-near         7)
+   (tie              8)
+   (generic          9)
+   (merc            10)
+   (shrubbery       11)
+   (shrub-near      12)
+   (billboard       13)
+   (trans-shrubbery 14)
+   (trans-tfrag     15)
+   (sprite          16)
+   (shadow          17)
+   (depth-cue       18)
+   (unknown-19      19)  ;; TODO: name
+   (unknown-20      20)) ;; TODO: name
+  :bit-list #t
+  :type uint32)
+
+;; Copy the menu settings once per frame so we don't switch renderers mid-frame.
+(define *vu1-enable-user-menu*
+  (vu1-renderer-mask sky ocean ocean-wave
+                     tfrag tie-near tie generic merc
+                     shrubbery shrub-near billboard trans-shrubbery trans-tfrag
+                     sprite shadow depth-cue unknown-19 unknown-20))
+
+(define *vu1-enable-user* (vu1-renderer-mask))
+
+;; These sink types tell renderers where to build their chains.
+;; The generic renderer has additional state that must be shared across draws,
+;; tracked in the generic-bucket-state.
+
+(defenum bucket-id
+  ((merc-tfrag-tex0      9)
+   (generic-tfrag-tex0  10)
+   (merc-tfrag-tex1     15)
+   (generic-tfrag-tex1  16)
+   (merc-pris0          17)
+   (generic-pris0       18)
+   (merc-pris1          19)
+   (generic-pris1       20)
+   (merc-alpha-tex      21)
+   (generic-alpha-tex   22)
+   (merc-pris-common    42)
+   (generic-pris-common 43)
+   (merc-water0         44)
+   (generic-water0      45)
+   (merc-water1         46)
+   (generic-water1      47))
+  :type int32)
+
+(deftype dma-foreground-sink (basic)
+  ((bucket                   bucket-id)
+   (foreground-texture-page  int8)
+   (foreground-texture-level int8)
+   (foreground-output-bucket int8))
+  (:documentation "Where to send foreground DMA for a level."))
+
+(deftype generic-bucket-state (structure)
+  ((gifbuf-adr uint32)
+   (inbuf-adr  uint32))
+  (:align-inline #f)
+  (:documentation "State of the generic renderer within a bucket, shared between multiple users"))
+
+(deftype generic-dma-foreground-sink (dma-foreground-sink)
+  ((state generic-bucket-state :inline #t))
+  (:documentation "Where to send generic foreground DMA for a level."))
+
+(deftype dma-foreground-sink-group (basic)
+  ((sink         dma-foreground-sink 3)
+   (merc-sink    dma-foreground-sink :overlay-at (-> sink 0))
+   (generic-sink generic-dma-foreground-sink :overlay-at (-> sink 1))
+   (level        level))
+  (:documentation "Where to send DMA for foreground rendering."))

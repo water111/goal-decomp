@@ -1,0 +1,12 @@
+;; Euler angles
+
+;; From Shoemake's EulerAngles in Game Programming Gems.
+;; Look up the first axis, then walk around xyz with EulNext.
+(define EulSafe (new 'static 'array int32 4 0 1 2 0))
+(define EulNext (new 'static 'array int32 4 1 2 0 1))
+
+;; xyz are the three angles in order. w holds the order code as a float.
+;; Bits 4-3 pick the first axis, bit 2 reverses the cycle, bit 1 repeats
+;; the first axis and bit 0 picks a rotating frame.
+(deftype euler-angles (vector)
+  ())

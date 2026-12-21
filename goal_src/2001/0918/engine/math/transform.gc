@@ -1,0 +1,56 @@
+(defmethod print ((this transform))
+  (format #t "#<transform @ #x~X~%" this)
+  (format #t "~T~Ttrans:~F ~F ~F ~F ~%"
+          (-> this trans x) (-> this trans y) (-> this trans z) (-> this trans w))
+  (format #t "~T~Trot:  ~F ~F ~F ~F ~%"
+          (-> this rot x) (-> this rot y) (-> this rot z) (-> this rot w))
+  (format #t "~T~Tscale:~F ~F ~F ~F>"
+          (-> this scale x) (-> this scale y) (-> this scale z) (-> this scale w))
+  this)
+
+(defmethod new trs ((allocation symbol) (type-to-make type))
+  "Create a transform with zero translation and rotation and unit scale."
+  (let ((this (object-new)))
+    (set! (-> this trans w) 1.0)
+    (set! (-> this rot w) 1.0)
+    (vector-identity! (-> this scale))
+    this))
+
+(defun transform-matrix-calc! ((tf transform) (dst matrix))
+  "Scale, rotate about Z, X and Y in that order, then translate."
+  (let ((step (new 'stack 'matrix))
+        (temp (new 'stack 'matrix)))
+    (matrix-identity! dst)
+    (matrix-translate! dst (-> tf trans))
+    (matrix-rotate-y! step (-> tf rot y))
+    (matrix*! temp step dst)
+    (matrix-rotate-x! step (-> tf rot x))
+    (matrix*! dst step temp)
+    (matrix-rotate-z! step (-> tf rot z))
+    (matrix*! temp step dst)
+    (matrix-scale! step (-> tf scale))
+    (matrix*! dst step temp)))
+
+(defun transform-matrix-parent-calc! ((tf transform) (dst matrix) (parent-scale vector))
+  "Create a transform from dst that also cancels the parent's scale after local rotation and before translation.
+   This is how some animation software like MAYA represents skeletal animation."
+  (let ((step (new 'stack 'matrix))
+        (temp (new 'stack 'matrix)))
+    (matrix-identity! temp)
+    (matrix-translate! temp (-> tf trans))
+    (matrix-inv-scale! step parent-scale)
+    (matrix*! dst step temp)
+
+    (matrix-rotate-y! step (-> tf rot y))
+    (matrix*! temp step dst)
+    (matrix-rotate-x! step (-> tf rot x))
+    (matrix*! dst step temp)
+    (matrix-rotate-z! step (-> tf rot z))
+    (matrix*! temp step dst)
+    (matrix-scale! step (-> tf scale))
+    (matrix*! dst step temp)))
+
+(defun trs-matrix-calc! ((tf trs) (dst matrix))
+  "Build a matrix from a boxed transform."
+  ;; a bit of a hack, the memory layout of the contents starting a transform is the same.
+  (transform-matrix-calc! (the-as transform (-> tf trans)) dst))

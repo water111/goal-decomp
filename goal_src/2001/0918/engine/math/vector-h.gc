@@ -1,0 +1,409 @@
+;; Type definitions/inline functions for bit array and vector types.
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; bit array
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(deftype bit-array (basic)
+  ((length           int32)
+   (allocated-length int32)
+   (bytes            uint8 1 :align 32 :print-as nothing))
+  (:documentation "dynamically-sized bit array.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (length int))
+      _type_)
+    (defmethod get-bit ((this _type_) (idx int))
+      symbol)
+    (defmethod clear-bit ((this _type_) (idx int))
+      none)
+    (defmethod set-bit ((this _type_) (idx int))
+      none)
+    (defmethod clear-all ((this _type_))
+      _type_)))
+
+(defmacro bytes-for-bits (bits)
+  `(/ (align ,bits 8) 8))
+
+(defmethod new bit-array ((allocation symbol) (type-to-make type) (length int))
+  "Allocate a bit-array for length bits."
+  (let ((this (object-new
+               (+ (-> type-to-make size)
+                  (bytes-for-bits length)
+                  -1)))) ;; -1 because bytes is length 1.
+    (set! (-> this length) length)
+    (set! (-> this allocated-length) length)
+    this))
+
+(defmethod length ((this bit-array))
+  "Return the length in bits."
+  (-> this length))
+
+(defmethod asize-of ((this bit-array))
+  "Get the size in memory."
+  (+ (-> this type size)
+     (bytes-for-bits (-> this allocated-length))))
+
+(defmethod get-bit ((this bit-array) (i int))
+  "Is bit i set?"
+  (let ((byte (-> this bytes (/ i 8))))
+    (logtest? byte (ash 1 (mod i 8)))))
+
+(defmethod clear-bit ((this bit-array) (i int))
+  "Clear bit i."
+  (let ((byte (logand (-> this bytes (/ i 8))
+                      (lognot (ash 1 (mod i 8))))))
+    (set! (-> this bytes (/ i 8)) byte))
+  (none))
+
+(defmethod set-bit ((this bit-array) (i int))
+  "Set bit i"
+  (let ((byte (logior (-> this bytes (/ i 8))
+                      (ash 1 (mod i 8)))))
+    (set! (-> this bytes (/ i 8)) byte))
+  (none))
+
+(defmethod clear-all ((this bit-array))
+  "Set all bits to 0."
+  (countdown (i (/ (logand -8 (+ (-> this allocated-length) 7)) 8))
+             (nop!)
+             (nop!)
+             (set! (-> this bytes i) 0))
+  this)
+
+(deftype vector4ub (structure)
+  ((data uint8 4)
+   (x    uint8 :overlay-at (-> data 0))
+   (y    uint8 :overlay-at (-> data 1))
+   (z    uint8 :overlay-at (-> data 2))
+   (w    uint8 :overlay-at (-> data 3))
+   (clr  uint32 :overlay-at (-> data 0)))
+  (:pad-inline-arrays #f)
+  (:documentation "vector of 4 uint8")
+  (:allow-array-access #t))
+
+(deftype vector4b (structure)
+  ((data int8 4)
+   (x    int8 :overlay-at (-> data 0))
+   (y    int8 :overlay-at (-> data 1))
+   (z    int8 :overlay-at (-> data 2))
+   (w    int8 :overlay-at (-> data 3)))
+  (:pad-inline-arrays #f)
+  (:documentation "vector of 4 int8")
+  (:allow-array-access #t))
+
+(deftype vector2h (structure)
+  ((data int16 2)
+   (x    int16 :overlay-at (-> data 0))
+   (y    int16 :overlay-at (-> data 1)))
+  (:allow-array-access #t)
+  (:documentation "vector of 2 int16")
+  (:pad-inline-arrays #f))
+
+(deftype vector2uh (structure)
+  ((data uint16 2)
+   (x    uint16 :overlay-at (-> data 0))
+   (y    uint16 :overlay-at (-> data 1))
+   (val  uint32 :overlay-at (-> data 0)))
+  (:allow-array-access #t)
+  (:documentation "vector of 2 uint16")
+  (:pad-inline-arrays #f))
+
+(deftype vector3h (structure)
+  ((data int16 2)
+   (x    int16 :overlay-at (-> data 0))
+   (y    int16 :overlay-at (-> data 1))
+   (z    int16))
+  (:allow-array-access #t)
+  (:documentation "vector of 3 int16")
+  (:pad-inline-arrays #f))
+
+(deftype vector2w (structure)
+  ((data int32 2)
+   (x    int32 :overlay-at (-> data 0))
+   (y    int32 :overlay-at (-> data 1)))
+  (:allow-array-access #t)
+  (:documentation "vector of 2 int32"))
+
+(deftype vector3w (structure)
+  ((data int32 3)
+   (x    int32 :overlay-at (-> data 0))
+   (y    int32 :overlay-at (-> data 1))
+   (z    int32 :overlay-at (-> data 2)))
+  (:allow-array-access #t)
+  (:documentation "vector of 3 int32"))
+
+(deftype vector4w (structure)
+  ((data  uint32 4)
+   (x     int32 :overlay-at (-> data 0))
+   (y     int32 :overlay-at (-> data 1))
+   (z     int32 :overlay-at (-> data 2))
+   (w     int32 :overlay-at (-> data 3))
+   (dword uint64 2 :overlay-at (-> data 0))
+   (quad  uint128 :overlay-at (-> data 0)))
+  (:allow-array-access #t)
+  (:documentation "vector of 4 int32"))
+
+(defmethod print ((this vector4w))
+  (format #t "#<vector4w ~D ~D ~D ~D @ #x~X>" (-> this x) (-> this y) (-> this z) (-> this w) this)
+  this)
+
+(deftype vector4w-2 (structure)
+  ((data   int32 8)
+   (quad   uint128 2 :overlay-at (-> data 0))
+   (vector vector4w 2 :inline #t :overlay-at (-> data 0)))
+  (:documentation "two vector4w's")
+  (:pad-inline-arrays #f))
+
+(deftype vector4w-3 (structure)
+  ((data   int32 12)
+   (quad   uint128 3 :overlay-at (-> data 0))
+   (vector vector4w 3 :inline #t :overlay-at (-> data 0)))
+  (:documentation "three vector4w's")
+  (:pad-inline-arrays #f))
+
+(deftype vector4w-4 (structure)
+  ((data   int32 16)
+   (quad   uint128 4 :overlay-at (-> data 0))
+   (vector vector4w 4 :inline #t :overlay-at (-> data 0)))
+  (:documentation "four vector4w's")
+  (:pad-inline-arrays #f))
+
+(deftype vector4h (structure)
+  ((data int16 4)
+   (x    int16 :overlay-at (-> data 0))
+   (y    int16 :overlay-at (-> data 1))
+   (z    int16 :overlay-at (-> data 2))
+   (w    int16 :overlay-at (-> data 3))
+   (long uint64 :overlay-at (-> data 0)))
+  (:documentation "vector of 4 int16's")
+  (:pad-inline-arrays #f))
+
+(deftype vector8h (structure)
+  ((data int16 8)
+   (quad uint128 :overlay-at (-> data 0)))
+  (:documentation "vector of 8 int16's"))
+
+(deftype vector16b (structure)
+  ((data int8 8)
+   (quad uint128 :overlay-at (-> data 0)))
+  (:documentation "vector of 16 int8's"))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; vector types (floating point)
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(deftype vector (structure)
+  ((data float 4)
+   (x    float :overlay-at (-> data 0))
+   (y    float :overlay-at (-> data 1))
+   (z    float :overlay-at (-> data 2))
+   (w    float :overlay-at (-> data 3))
+   (quad uint128 :overlay-at (-> data 0)))
+  (:documentation "vector of 4 floats.")
+  (:inline-new (lambda ((obj vector))
+                 (vector-zero! obj)))
+  (:allow-array-access #t))
+
+(defmethod inspect ((this vector))
+  (format #t "[~8x] vector~%" this)
+  (format #t "~T[~F] [~F] [~F] [~F]~%" (-> this x) (-> this y) (-> this z) (-> this w))
+  this)
+
+(defmethod print ((this vector))
+  (format #t "#<vector ~F ~F ~F ~F @ #x~X>" (-> this x) (-> this y) (-> this z) (-> this w) this)
+  this)
+
+(defmacro static-vector (x y z w)
+  `(new 'static 'vector :x ,x :y ,y :z ,z :w ,w))
+
+(define *null-vector*     (static-vector 0. 0. 0. 1.))
+(define *identity-vector* (static-vector 1. 1. 1. 1.))
+(define *x-vector*        (static-vector 1. 0. 0. 1.))
+(define *y-vector*        (static-vector 0. 1. 0. 1.))
+(define *z-vector*        (static-vector 0. 0. 1. 1.))
+(define *up-vector*       (static-vector 0. 1. 0. 1.))
+
+(deftype vector4s-3 (structure)
+  ((data   float 12)
+   (quad   uint128 3 :overlay-at (-> data 0))
+   (vector vector 3 :inline #t :overlay-at (-> data 0))))
+
+;; create vector-array class.
+(make-inline-array-class vector)
+
+(deftype rgbaf (vector)
+  ((r float :overlay-at x)
+   (g float :overlay-at y)
+   (b float :overlay-at z)
+   (a float :overlay-at w))
+  (:documentation "floating point rgba color."))
+
+(deftype plane (vector)
+  ((a float :overlay-at x)
+   (b float :overlay-at y)
+   (c float :overlay-at z)
+   (d float :overlay-at w))
+  (:documentation "plane in ax + by + cz = d form."))
+
+(deftype sphere (vector)
+  ((r float :overlay-at w))
+  (:documentation "sphere as x, y, z origin + radius in w."))
+
+(deftype isphere (vec4s)
+  (:documentation "sphere with int32 x, y, z, radius, packed into a uint128."))
+
+(deftype box8s (structure)
+  ((data   float 8)
+   (quad   uint128 2 :overlay-at (-> data 0))
+   (vector vector 2 :inline #t :overlay-at (-> data 0))
+   (min    vector :inline #t :overlay-at (-> vector 0))
+   (max    vector :inline #t :overlay-at (-> vector 1)))
+  (:documentation "Axis-aligned bounding box stored as integer min and max points."))
+
+(make-inline-array-class box8s)
+
+(deftype cylinder (structure)
+  ((origin vector :inline #t)
+   (axis   vector :inline #t)
+   (radius float)
+   (length float))
+  (:documentation
+   "A capsule. Origin is the center of one endcap, axis is a unit vector
+    pointing to the other endcap, and length is the distance between
+    endcap centers.")
+  (:methods
+    (defmethod debug-draw ((this _type_) (color vector4w))
+      none)
+    (defmethod ray-intersect ((this _type_) (origin vector) (dir vector))
+      float)))
+
+(deftype cylinder-flat (structure)
+  ((origin vector :inline #t)
+   (axis   vector :inline #t)
+   (radius float)
+   (length float))
+  (:documentation
+   "A cylinder. Origin is the center of one endcap, axis is a unit vector
+    pointing to the other endcap, and length is the distance between
+    endcap centers.")
+  (:methods
+    (defmethod debug-draw ((this _type_) (color vector4w))
+      none)
+    (defmethod ray-intersect ((this _type_) (origin vector) (dir vector))
+      float)))
+
+;; TODO used by light-volume stuff?
+(deftype vertical-planes (structure)
+  ((data uint128 4)))
+
+;; TODO used by light-volume stuff?
+(deftype vertical-planes-array (basic)
+  ((length uint32)
+   (data   vertical-planes :inline #t 0)))
+
+(deftype qword (structure)
+  ((data     uint32 4)
+   (byte     uint8 16 :overlay-at (-> data 0))
+   (hword    uint16 8 :overlay-at (-> data 0))
+   (word     uint32 4 :overlay-at (-> data 0))
+   (dword    uint64 2 :overlay-at (-> data 0))
+   (quad     uint128 :overlay-at (-> data 0))
+   (vector   vector :inline #t :overlay-at (-> data 0))
+   (vector4w vector4w :inline #t :overlay-at (-> data 0)))
+  (:documentation "utility to re-interpret a 16-byte quadword many ways."))
+
+(deftype vector3s (structure)
+  ((data float 3)
+   (x    float :overlay-at (-> data 0))
+   (y    float :overlay-at (-> data 1))
+   (z    float :overlay-at (-> data 2)))
+  (:documentation "vector of 3 floats.")
+  (:allow-array-access #t))
+
+(defmacro vector-set! (dst x y z w)
+  (with-gensyms (v)
+    `(let ((,v ,dst))
+       (set! (-> ,v x) ,x)
+       (set! (-> ,v y) ,y)
+       (set! (-> ,v z) ,z)
+       (set! (-> ,v w) ,w)
+       ,v)))
+
+(defmacro vector3s-copy-macro! (dst src)
+  `(begin
+     (set! (-> ,dst x) (-> ,src x))
+     (set! (-> ,dst y) (-> ,src y))
+     (set! (-> ,dst z) (-> ,src z))
+     ,dst))
+
+(defun-extern vector-cross! ((dst vector) (a vector) (b vector)) vector)
+(defun-extern vector-float*! ((dst vector) (src vector) (scale float)) vector)
+
+(defmacro vu-hsum! (v)
+  "Sum all four lanes into w. Clobbers acc.w."
+  `(begin
+     (add acc :w ,v ,v :z)
+     (madd acc :w acc vf0 ,v :y)
+     (madd ,v :w acc vf0 ,v :x)))
+
+(defun vector-dot ((a vector) (b vector))
+  "Compute dot product of two vectors. xyz component only"
+  (declare (inline))
+  (l.q vf1 a)
+  (l.q vf2 b)
+  (mul vf1 vf1 vf2)
+  ;; reduce
+  (add vf1 :x vf1 vf1 :y)
+  (add vf1 :x vf1 vf1 :z)
+  (the-as float vf1))
+
+(defun vector4-dot ((a vector) (b vector))
+  "Compute dot product of two vectors. xyz and w included."
+  (l.q vf1 a)
+  (l.q vf2 b)
+  (mul vf1 vf1 vf2)
+
+  ;; reduce. This is an odd implementation that does multiply-adds
+  ;; I wonder why they didn't copy vector-dot... maybe this avoids stall?
+  (add vf3 :x vf0 vf0 :w) ;; vf3.x = 1
+  (mul acc :x vf3 vf1 :x) ;; acc.x = x
+  (madd acc :x acc vf3 vf1 :y) ;; x + y
+  (madd acc :x acc vf3 vf1 :z)
+  (madd vf1 :x acc vf3 vf1 :w)
+  (the-as float vf1))
+
+
+(defun-extern vector+! ((dst vector) (a vector) (b vector)) vector)
+(defun-extern vector-! ((dst vector) (a vector) (b vector)) vector)
+(defun-extern vector-negate! ((dst vector) (src vector)) vector)
+(defun-extern vector+float*! ((dst vector) (a vector) (b vector) (scale float)) vector)
+(defun-extern vector-normalize! ((v vector) (length float)) vector)
+(defun-extern vector-normalize-copy! ((dst vector) (v vector) (length float)) vector)
+(defun-extern vector-normalize-ret-len! ((v vector) (length float)) float)
+(defun-extern vector-vector-distance ((a vector) (b vector)) float)
+(defun-extern vector-vector-distance-squared ((a vector) (b vector)) float)
+(defun-extern vector-identity! ((dst vector)) vector)
+(defun-extern vector-length ((v vector)) float)
+(defun-extern vector-xz-length ((v vector)) float)
+(defun-extern vector-xz-normalize! ((v vector) (length float)) vector)
+
+(defun vector-zero! ((v vector))
+  "Set a vector to zero."
+  (declare (inline))
+  (set! (-> v quad) 0)
+  v)
+
+(defun vector-reset! ((dst vector))
+  "Set a vector to 0, 0, 0, 1"
+  (declare (inline))
+  (s.q vf0 dst)
+  dst)
+
+(defun vector-copy! ((dst vector) (src vector))
+  "Copy from src to dst."
+  (declare (inline))
+  (set! (-> dst quad) (-> src quad))
+  dst)
+
+
+(define *zero-vector* (static-vector 0. 0. 0. 0.))

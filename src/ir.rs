@@ -319,6 +319,11 @@ pub enum MovePolicy {
     Keep, // also disables coalescing
 }
 
+pub enum FloatLoad {
+    Direct,
+    Operand,
+}
+
 pub enum Ir {
     Align(u32),
     Move {
@@ -335,7 +340,7 @@ pub enum Ir {
     },
     Call(u8),
     Integer(VRegId, i64),
-    Float(IrReg, f32),
+    Float(IrReg, f32, FloatLoad),
     Symbol(VRegId, SymId),
     Static(VRegId, Address),
     LoadGlobal(IrReg, SymId),

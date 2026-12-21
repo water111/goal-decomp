@@ -1,0 +1,291 @@
+;; Sound playback actually happens on the separate I/O processor.
+;; GOAL code uses RPCs to control sound.
+
+(defenum sound-group
+  (sfx
+   music
+   dialog
+   sog3    ;; TODO: name
+   ambient
+   sog5    ;; TODO: name
+   sog6    ;; TODO: name
+   sog7)   ;; TODO: name
+  :bit-list #t
+  :type uint8)
+
+(deftype sound-id (uint32)
+  ()
+  (:methods
+    (defmethod unused-9 () none))
+  (:documentation "unique identifier for a playing sound."))
+
+(deftype sound-bank-id (uint32)
+  ())
+
+(deftype sound-name (uint128)
+  ((lo uint64)
+   (hi uint64))
+  (:documentation "16-byte sound name, contains characters"))
+
+;; command to sound-player on IOP
+(defenum sound-command
+  (load-bank
+   load-music
+   unload-bank
+   play
+   pause-sound
+   stop-sound
+   continue-sound
+   set-param
+   set-master-volume
+   pause-group
+   stop-group
+   continue-group
+   get-irx-version
+   set-falloff-curve
+   set-sound-falloff
+   reload-info
+   set-language
+   set-flava
+   set-reverb
+   set-ear-trans
+   shutdown
+   list-sounds
+   unload-music
+   set-fps)
+  :type uint16)
+
+;; mask for sound settings
+(defenum sound-mask
+  (volume
+   pitch
+   bend
+   unused
+   time
+   trans
+   fo-min
+   fo-max
+   fo-curve)
+  :bit-list #t
+  :type uint16)
+
+;; Keep these in sync with OVERLORD.
+(deftype sound-rpc-cmd (structure)
+  ((rsvd1   uint16)
+   (command sound-command))
+  (:documentation "main overlord sound RPC header."))
+
+(deftype sound-play-parms (structure)
+  ((mask      sound-mask)
+   (pitch-mod int16)
+   (bend      int16)
+   (fo-min    int16)
+   (fo-max    int16)
+   (fo-curve  int8)
+   (priority  int8)
+   (volume    int32)
+   (trans     int32 3)
+   (group     sound-group))
+  (:documentation "options for playing a sound.")
+  (:align-inline #f))
+
+(deftype sound-rpc-bank-cmd (sound-rpc-cmd)
+  ((bank-name sound-name))
+  (:documentation "parent type for any command naming a sound bank."))
+
+(deftype sound-rpc-sound-cmd (sound-rpc-cmd)
+  ((id sound-id))
+  (:documentation "parent type for any command naming a sound by ID."))
+
+(deftype sound-rpc-group-cmd (sound-rpc-cmd)
+  ((group sound-group))
+  (:documentation "parent type for any command naming a sound group."))
+
+(deftype sound-rpc-load-bank (sound-rpc-bank-cmd)
+  ()
+  (:documentation "Load the bank to the IOP memory."))
+
+(deftype sound-rpc-load-music (sound-rpc-bank-cmd)
+  ()
+  (:documentation "Load the music to the IOP memory."))
+
+(deftype sound-rpc-unload-bank (sound-rpc-bank-cmd)
+  ()
+  (:documentation "unload a sound bank from IOP memory."))
+
+(deftype sound-rpc-play (sound-rpc-sound-cmd)
+  ((name  sound-name)
+   (parms sound-play-parms :inline #t))
+  (:documentation "start playing a sound!"))
+
+(deftype sound-rpc-pause-sound (sound-rpc-sound-cmd)
+  ()
+  (:documentation "pause a playing sound by ID."))
+
+(deftype sound-rpc-stop-sound (sound-rpc-sound-cmd)
+  ()
+  (:documentation "stop and discard a playing sound by ID."))
+
+(deftype sound-rpc-continue-sound (sound-rpc-sound-cmd)
+  ()
+  (:documentation "unpause a paused sound by ID."))
+
+(deftype sound-rpc-set-param (sound-rpc-sound-cmd)
+  ((parms     sound-play-parms :inline #t)
+   (auto-time int32)
+   (auto-from int32))
+  (:documentation "Adjust the parameters of a playing sound by ID."))
+
+(deftype sound-rpc-set-master-volume (sound-rpc-group-cmd)
+  ((volume int32))
+  (:documentation "Set the volume of an entire sound group."))
+
+(deftype sound-rpc-pause-group (sound-rpc-group-cmd)
+  ()
+  (:documentation "Pause all sounds in a group."))
+
+(deftype sound-rpc-stop-group (sound-rpc-group-cmd)
+  ()
+  (:documentation "abort all sounds in a group."))
+
+(deftype sound-rpc-continue-group (sound-rpc-group-cmd)
+  ()
+  (:documentation "unpause all paused sounds in a group."))
+
+(deftype sound-rpc-get-irx-version (sound-rpc-cmd)
+  ((major   uint32)
+   (minor   uint32)
+   (ee-addr uint32))
+  (:documentation "get the OVERLORD driver version, and inform it
+                   of the EE address to send per-frame status updates."))
+
+(deftype sound-rpc-set-language (sound-rpc-cmd)
+  ((lang uint32)) ;; TODO: enum?
+  (:documentation "set the sound language."))
+
+(deftype sound-rpc-set-falloff-curve (sound-rpc-cmd)
+  ((curve   int32)
+   (falloff int32)
+   (ease    int32))
+  (:documentation "set falloff curve parameters.")) ;; TODO: for all sounds?
+
+(deftype sound-rpc-set-sound-falloff (sound-rpc-cmd)
+  ((name  sound-name)
+   (curve int32)
+   (min   int32)
+   (max   int32))
+  (:documentation "Adjust the falloff parameters for a specific sound."))
+
+(deftype sound-rpc-reload-info (sound-rpc-cmd)
+  ()
+  (:documentation "Force OVERLORD to reload sound metadata."))
+
+(deftype sound-rpc-set-reverb (sound-rpc-cmd)
+  ((core   uint8)
+   (reverb int32)
+   (left   uint32)
+   (right  uint32))
+  (:documentation "Adjust reverb settings."))
+
+(deftype sound-rpc-set-ear-trans (sound-rpc-cmd)
+  ((ear-trans int32 3)
+   (cam-trans int32 3)
+   (cam-angle int32))
+  (:documentation "Set the position of the ear, for stereo sound/falloff calculations."))
+
+(deftype sound-rpc-set-flava (sound-rpc-cmd)
+  ((flava uint8))
+  (:documentation "set the music flavor/variation."))
+
+(deftype sound-rpc-shutdown (sound-rpc-cmd)
+  ())
+
+(deftype sound-rpc-set-fps (sound-rpc-cmd)
+  ((fps uint8)))
+
+(deftype sound-rpc-list-sounds (sound-rpc-cmd)
+  ())
+
+(deftype sound-rpc-unload-music (sound-rpc-cmd)
+  ())
+
+(deftype sound-rpc-union (structure)
+  ((data              uint32 20)
+   (load-bank         sound-rpc-load-bank :overlay-at data)
+   (unload-bank       sound-rpc-unload-bank :overlay-at data)
+   (play              sound-rpc-play :overlay-at data)
+   (pause-sound       sound-rpc-pause-sound :overlay-at data)
+   (stop-sound        sound-rpc-stop-sound :overlay-at data)
+   (continue-sound    sound-rpc-continue-sound :overlay-at data)
+   (set-param         sound-rpc-set-param :overlay-at data)
+   (set-master-volume sound-rpc-set-master-volume :overlay-at data)
+   (pause-group       sound-rpc-pause-group :overlay-at data)
+   (stop-group        sound-rpc-stop-group :overlay-at data)
+   (continue-group    sound-rpc-continue-group :overlay-at data)
+   (get-irx-version   sound-rpc-get-irx-version :overlay-at data)
+   (set-falloff-curve sound-rpc-set-falloff-curve :overlay-at data)
+   (set-sound-falloff sound-rpc-set-sound-falloff :overlay-at data)
+   (reload-info       sound-rpc-reload-info :overlay-at data)
+   (set-language      sound-rpc-set-language :overlay-at data)
+   (set-reverb        sound-rpc-set-reverb :overlay-at data)
+   (set-ear-trans     sound-rpc-set-ear-trans :overlay-at data)
+   (set-flava         sound-rpc-set-flava :overlay-at data)
+   (set-fps           sound-rpc-set-fps :overlay-at data)
+   (shutdown          sound-rpc-shutdown :overlay-at data)
+   (list-sounds       sound-rpc-list-sounds :overlay-at data)
+   (unload-music      sound-rpc-unload-music :overlay-at data))
+  (:documentation "union of all possible sound overlord commands."))
+
+(deftype sound-spec (basic)
+  ((mask            sound-mask)
+   (num             float)
+   (group           sound-group)
+   (sound-name-char uint8 16 :offset 16)
+   (sound-name      sound-name :overlay-at sound-name-char)
+   (trans           float 4)
+   (volume          int32)
+   (pitch-mod       int32)
+   (bend            int32)
+   (fo-min          int16)
+   (fo-max          int16)
+   (fo-curve        int8)
+   (priority        int8)
+   (auto-time       int32)
+   (auto-from       int32))
+  (:documentation "GOAL-side options for playing a sound."))
+
+(define *current-sound-id* (the sound-id #x10000))
+
+(deftype-extern entity)
+
+(deftype ambient-sound (basic)
+  ((spec         sound-spec)
+   (playing-id   sound-id)
+   (trans        vector :inline #t :print-as vector)
+   (name         sound-name)
+   (play-time    time-frame)
+   (time-base    time-frame)
+   (time-random  time-frame)
+   (volume       int32)
+   (pitch        int32)
+   (falloff-near int32)
+   (falloff-far  int32)
+   (falloff-mode int32)
+   (params       (pointer float))
+   (param-count  int32)
+   (entity       entity)
+   (sound-count  int32))
+  (:documentation "An ambient, background sound.")
+  (:methods
+    (defmethod new ((heap symbol) (type type) (src basic) (pos vector)) _type_)
+    (defmethod update! ((this _type_)) none)
+    (defmethod change-sound! ((this _type_) (name sound-name)) none)
+    (defmethod update-trans! ((this _type_) (pos vector)) none)
+    (defmethod update-vol! ((this _type_) (volume int)) none)
+    (defmethod stop! ((this _type_)) none)))
+
+(define *sound-bank-1* #f)
+(define *sound-bank-2* #f)
+
+(defun-extern string->sound-name ((str string)) sound-name)
+(defun-extern sound-set-ear-trans ((ear vector) (camera vector) (angle float)) int)
