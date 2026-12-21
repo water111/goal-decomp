@@ -344,13 +344,25 @@ impl FileCompiler<'_> {
         let mut method = vec![inspect, params];
 
         let basic = matches!(&ty.kind, TypeKind::Structure(s) if s.tag_offset == BASIC_TAG_OFFSET);
-        let type_arg = if basic {
-            heap.alloc_list(&[deref, this, symbol(sym!("type"))], at)
+        // Process subclasses delegate inherited fields to the parent's inspector.
+        let parent = ty.parent.and_then(|id| self.defs.try_lookup_type(id, name.span));
+        let (inherited, indent) = if let Some(parent) = parent
+            && let TypeKind::Structure(s) = &parent.kind
+            && s.process_size.is_some()
+        {
+            let lookup = heap.alloc_list(&[symbol(sym!("method")), symbol(parent.name), inspect], at);
+            method.push(heap.alloc_list(&[lookup, this], at));
+            (s.fields.len(), "~T~T")
         } else {
-            heap.alloc_list(&[quote, name], at)
+            let type_arg = if basic {
+                heap.alloc_list(&[deref, this, symbol(sym!("type"))], at)
+            } else {
+                heap.alloc_list(&[quote, name], at)
+            };
+            let header = heap.alloc_string("[~8x] ~A~%".into(), at);
+            method.push(heap.alloc_list(&[format, stream, header, this, type_arg], at));
+            (0, "~T")
         };
-        let header = heap.alloc_string("[~8x] ~A~%".into(), at);
-        method.push(heap.alloc_list(&[format, stream, header, this, type_arg], at));
 
         let mut field = |id, spec, array, inline, print_as| -> Result<(), Error> {
             if print_as == Some(sym!("nothing")) {
@@ -364,7 +376,7 @@ impl FileCompiler<'_> {
                     Array::Constant(n) => n,
                     Array::Dynamic => 0,
                 };
-                format!("~T{field_name}[{len}] @ #x~X~%")
+                format!("{indent}{field_name}[{len}] @ #x~X~%")
             } else {
                 let info = if base == ty.name {
                     Some(ty)
@@ -391,7 +403,7 @@ impl FileCompiler<'_> {
                     }
                     None => "~A".into(),
                 };
-                format!("~T{field_name}: {directive}~%")
+                format!("{indent}{field_name}: {directive}~%")
             };
             let text = heap.alloc_string(text, at);
             method.push(heap.alloc_list(&[format, stream, text, value], at));
@@ -399,7 +411,7 @@ impl FileCompiler<'_> {
         };
         match &ty.kind {
             TypeKind::Structure(s) => {
-                for f in &s.fields {
+                for f in &s.fields[inherited..] {
                     if basic && f.name == sym!("type") {
                         continue;
                     }

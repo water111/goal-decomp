@@ -49,8 +49,8 @@ impl FileCompiler<'_> {
         args: ListIterator,
         form: Object,
     ) -> Result<Val, Error> {
-        let reg = self.copy_parameter(addr, form)?;
-        self.inline_call(sym!(":inline-new"), init, vec![reg], args, form)
+        let receiver = self.copy_parameter(addr, form)?;
+        self.inline_call(sym!(":inline-new"), init, vec![receiver], args, form)
     }
 
     pub(super) fn compile_with_inline(
@@ -122,7 +122,7 @@ impl FileCompiler<'_> {
         &mut self,
         name: SymId,
         f: InlineFunction,
-        mut values: Vec<VRegId>,
+        mut values: Vec<(VRegId, TypeSpecId)>,
         mut args: ListIterator,
         form: Object,
     ) -> Result<Val, Error> {
@@ -147,9 +147,10 @@ impl FileCompiler<'_> {
         let spec = self.specs.get(f.ty);
         let ret = *spec.args.last().unwrap();
         self.current.behavior = spec.behavior;
+        // The signature checks the arguments, but the inline body sees their actual types.
+        self.current.params = values;
         let mut scope = Scope::new();
-        for ((param, reg), &ty) in f.params.into_iter().zip(values).zip(spec.args.iter()) {
-            self.current.params.push((reg, ty));
+        for (param, &(reg, ty)) in f.params.into_iter().zip(&self.current.params) {
             scope.insert(param, (Binding::Register(IrReg::VReg(reg)), ty));
         }
         self.current.scopes.push(scope);

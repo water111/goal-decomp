@@ -153,13 +153,18 @@ impl FileCompiler<'_> {
         amount: u8,
         form: Object,
     ) -> Result<VRegId, Error> {
+        let (op, shift) = Self::shift_immediate(op, amount);
+        self.gpr_op(op, [VReg(src), imm(shift)], form)
+    }
+
+    pub(super) fn shift_immediate(op: Opcode, amount: u8) -> (Opcode, Immediate) {
         let op = match (op, amount >= 32) {
             (Opcode::Dsll, true) => Opcode::Dsll32,
             (Opcode::Dsra, true) => Opcode::Dsra32,
             (Opcode::Dsrl, true) => Opcode::Dsrl32,
             (op, _) => op,
         };
-        self.gpr_op(op, [VReg(src), imm(Immediate::ShiftAmount(amount & 31))], form)
+        (op, Immediate::ShiftAmount(amount & 31))
     }
 
     pub(super) fn fixed_ash(
@@ -447,22 +452,25 @@ impl FileCompiler<'_> {
     ) -> Result<Val, Error> {
         let [value, shift] = args.collect_exact(&self.goos.heap)?;
         let (src, ty, mode) = self.integer_operand(value, "ash requires an integer")?;
-        let count = self.compile_form(shift, false)?;
-        if self.math_mode(count.ty, shift)? == MathMode::Float {
-            return Err(shift.err("expected an integer shift count"));
-        }
-        if let Some(n) = count.integer() {
+        let (shift, constant) = self.fold(shift)?;
+        if let Some(count) = constant {
+            let n = count
+                .into_val()
+                .integer()
+                .ok_or_else(|| shift.err("expected an integer shift count"))?;
             return self.fixed_ash(Val::reg(ty, src), mode, n, form);
         }
-        // Shift left for a nonnegative count, otherwise right by its negation.
-        let amount = self.to_vreg(&count, RegKind::Gpr, shift)?;
-        let dst = self.gpr_copy(IrReg::VReg(src), form)?;
+
+        // Save the value before evaluating the variable shift count.
+        let src = self.gpr_copy(IrReg::VReg(src), form)?;
+        let (amount, _, _) = self.integer_operand(shift, "expected an integer shift count")?;
+        let dst = self.new_gpr();
         let done = self.current.function.new_label();
         self.emit(Ir::branch(BranchCondition::GeZero(IrReg::VReg(amount)), done, true), form)?;
-        self.asm(Opcode::Dsllv, [VReg(dst), VReg(dst), VReg(amount)], form)?;
+        self.asm(Opcode::Dsllv, [VReg(dst), VReg(src), VReg(amount)], form)?;
         let neg = self.gpr_op(Opcode::Dsubu, [gpr(Gpr::R0), VReg(amount)], form)?;
         let right = if mode.is_signed() { Opcode::Dsrav } else { Opcode::Dsrlv };
-        self.asm(right, [VReg(dst), VReg(dst), VReg(neg)], form)?;
+        self.asm(right, [VReg(dst), VReg(src), VReg(neg)], form)?;
         self.current.function.bind_label(done);
         Ok(Val::reg(ty, dst))
     }

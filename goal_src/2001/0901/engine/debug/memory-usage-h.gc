@@ -1,0 +1,157 @@
+;; The renderer, level loader and process heap walker keep memory statistics
+;; by category. Each object's mem-usage method adds its allocations to the
+;; supplied block and visits the objects it owns.
+
+(declare (segment debug))
+(declare (debug-load #f))
+
+;; Indices into memory-usage-block.data.
+(defenum mem-usage-id
+  (drawable-group
+   tfragment
+   tfragment-base
+   tfragment-common
+   tfragment-level0
+   tfragment-level1
+   tfragment-color
+   tfragment-debug
+   tfragment-pal
+
+   tie-fragment
+   tie-gif
+   tie-points
+   tie-colors
+   tie-draw-points
+   tie-debug
+   tie-near
+   tie-pal
+   tie-generic
+   instance-tie
+   instance-tie-colors0
+   instance-tie-colors1
+   instance-tie-colors2
+   instance-tie-colors3
+   instance-tie-colors*
+
+   prototype-bucket-shrub
+   generic-shrub
+   generic-shrub-data
+   shrubbery
+   shrubbery-object
+   shrubbery-vertex
+   shrubbery-color
+   shrubbery-stq
+   shrubbery-pal
+   billboard
+   instance-shrubbery
+   pris-fragment
+
+   (entity 43)
+   camera
+   nav-mesh
+
+   (res 48)
+   ambient
+   collide-fragment-0
+   collision-poly-0
+   collision-vertex-0
+   collide-fragment-1
+   collision-poly-1
+   collision-vertex-1
+
+   bsp-main
+   bsp-misc
+   bsp-node
+   bsp-leaf-vis-self
+   bsp-leaf-vis-adj
+   draw-node
+   pat
+   level-code
+   entity-links ;; also used for ambient-links
+
+   joint
+   joint-anim-compressed
+   joint-anim-compressed-control
+   joint-anim-fixed
+   joint-anim-frame
+   art-group
+   art-mesh-anim
+   art-mesh-geo
+   art-joint-geo
+   art-joint-anim
+   merc-ctrl
+   joint-anim-drawable
+   blend-shape
+   collide-mesh
+
+   texture
+   string
+   array
+   sprite
+   depth-cue
+   debug
+   sky
+   pris-generic
+
+   4k-dead-pool
+   8k-dead-pool
+   16k-dead-pool
+   nk-dead-pool
+   target-dead-pool
+   camera-dead-pool
+   debug-dead-pool
+
+   process-active
+   heap-total
+   heap-process
+   heap-header
+   heap-thread
+   heap-root
+   heap-draw-control
+   heap-joint-control
+   heap-cspace
+   heap-bone
+   heap-part
+   heap-collide-prim
+   heap-misc
+   shadow-geo)
+  :type uint32)
+
+;; Used counts the requested bytes. Total includes padding for alignment.
+(deftype memory-usage-info (structure)
+  ((name  string)
+   (count int32)
+   (used  int32)
+   (total int32))
+  (:documentation "Allocation count and byte totals for one category."))
+
+;; Length is one past the highest category in use. Work-bsp records the
+;; BSP being traversed.
+(deftype memory-usage-block (basic)
+  ((work-bsp basic)
+   (length   int32)
+   (data     memory-usage-info 108 :inline #t))
+  (:documentation "Memory statistics for all categories.")
+  (:methods
+    (defmethod reset! ((this _type_)) _type_)
+    (defmethod calculate-total ((this _type_)) int)
+    (defmethod print-mem-usage ((this _type_) (lev level) (destination object)) none)))
+
+(defmacro mem-usage-add! (usage kind count size)
+  "Record an allocation and its size rounded up to the next quadword."
+  (with-gensyms (bytes)
+    `(begin
+       (set! (-> ,usage length) (max (1+ (the int (mem-usage-id ,kind))) (-> ,usage length)))
+       (set! (-> ,usage data (mem-usage-id ,kind) name) ,(symbol->string kind))
+       (+! (-> ,usage data (mem-usage-id ,kind) count) ,count)
+       (let ((,bytes ,size))
+         (+! (-> ,usage data (mem-usage-id ,kind) used) ,bytes)
+         (+! (-> ,usage data (mem-usage-id ,kind) total) (align16 ,bytes))))))
+
+(defun-extern mem-size ((value basic) (print? symbol) (flags mem-usage-flags)) int)
+
+(define *mem-usage* (new 'debug 'memory-usage-block))
+(define *dma-mem-usage* (new 'debug 'memory-usage-block))
+
+;; Shared by the callbacks that walk the process tree.
+(define *temp-mem-usage* (the memory-usage-block #f))

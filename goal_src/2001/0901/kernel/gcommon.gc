@@ -274,6 +274,8 @@
 (defun-extern malloc ((heap symbol) (size integer)) pointer)
 (define-extern nothing function)
 (defun-extern flush-cache ((mode int)) none)
+(defun-extern gs-store-image ((packet object) (dest pointer)) object)
+(defun-extern sync-path ((mode int) (timeout int)) int)
 (defun-extern dma-sync ((bank pointer) (mode int) (timeout int)) int)
 (defun-extern reset-path () none)
 (defun-extern reset-graph ((mode int) (inter int) (omode int) (ffmode int)) none)
@@ -286,6 +288,8 @@
 (defun-extern file-stream-open ((stream file-stream) (name string) (mode symbol)) file-stream)
 (defun-extern file-stream-length ((stream file-stream)) int)
 (defun-extern file-stream-read ((stream file-stream) (data pointer) (size int)) int)
+(defun-extern file-stream-write ((stream file-stream) (data pointer) (size uint)) uint)
+(defun-extern file-stream-close ((stream file-stream)) file-stream)
 
 ;; GOAL linker options
 (defenum link-flag
@@ -298,6 +302,9 @@
   :bit-list #t
   :type int32)
 
+(define-extern global kheap)
+(defun-extern loado ((name string) (heap kheap)) object)
+(define-extern loading-level kheap)
 (defun-extern dgo-load ((package string) &key (allocation kheap global)
                         (flags link-flag (link-flag output-load-msg output-load-true-msg
                                                     execute-login print-login))
@@ -327,6 +334,13 @@
          (lambda (:name ,name :class behavior :type ,type) ,args
            ,@(first parts))
        ,@(second parts))))
+
+(defmacro define-perm (name type value)
+  "Keep the old value across reloads unless it is unset or false."
+  `(begin
+     (define-extern ,name ,type)
+     (when (or (not ,name) (zero? ,name))
+       (set! ,name ,value))))
 
 (defmacro defun-debug (name args &rest body)
   "Define a function that is only loaded when debug is enabled. Otherwise
@@ -575,9 +589,14 @@
   "Round up to the nearest multiple of 16."
   `(align ,x 16))
 
+(defmacro div-up (count unit)
+  "Divide a nonnegative count by a positive unit, rounding up.
+   Use a constant or variable for unit since it appears twice."
+  `(/ (+ ,count ,unit -1) ,unit))
+
 (defmacro qwc-from-bytes (bytes)
   "Convert a byte count to a quadword count, rounding up."
-  `(/ (the uint (+ ,bytes 15)) 16))
+  `(div-up (the uint ,bytes) 16))
 
 (defmacro enum->string (type value)
   (with-gensyms (id)
@@ -1017,9 +1036,10 @@
   (:methods
     (defmethod new ((heap symbol) (type type) (count int)) _type_)))
 
-(defmacro make-inline-array-class (type-name)
-  "Create an inline-array-class for the given type."
-  (let ((array-name (string->symbol (string-append (symbol->string type-name) "-array"))))
+(defmacro make-inline-array-class (type-name &key (name #f))
+  "Define an inline array class. The default name is the element type followed by -array."
+  (let ((array-name (or name
+                        (string->symbol (string-append (symbol->string type-name) "-array")))))
     `(begin
       (deftype ,array-name (inline-array-class)
         ((data ,type-name :inline #t 0 :overlay-at storage)))
@@ -1180,7 +1200,7 @@
 (defun qmem-copy<-! ((destination pointer) (source pointer) (byte-count int))
   "Copy aligned quadwords in ascending order, rounding byte-count up to 16."
   (let ((result destination))
-    (countdown (remaining (/ (+ byte-count 15) 16))
+    (countdown (remaining (div-up byte-count 16))
                (set! (-> (the (pointer uint128) destination))
                      (-> (the (pointer uint128) source)))
                (&+! destination 16)
@@ -1190,7 +1210,7 @@
 (defun qmem-copy->! ((destination pointer) (source pointer) (byte-count int))
   "Copy aligned quadwords in descending order, rounding byte-count up to 16."
   (let ((result destination))
-    (let* ((quad-count (/ (+ byte-count 15) 16))
+    (let* ((quad-count (div-up byte-count 16))
            (destination-end (&+ destination (* quad-count 16)))
            (source-end (&+ source (* quad-count 16))))
       (countdown (remaining quad-count)

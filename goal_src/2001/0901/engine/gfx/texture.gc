@@ -1,0 +1,1449 @@
+;; Textures are grouped into texture pages (tpages). Each page has a numeric
+;; ID and is stored in a file named after that ID. For example, the HUD
+;; textures belong to page 1032, stored in tpage-1032.go.
+;;
+;; Each page contains a table of texture records and up to three segments
+;; of image data. A texture ID combines the page ID with the index of the
+;; texture's record in that table.
+;;
+;; At load time we pick a spot in VRAM for each segment and fix up the
+;; addresses of the mip levels and palettes. Shaders in geometry
+;; reference a texture. When we log in a shader we fix-up its texture
+;; reference and link it onto the list of shaders using that texture.
+;;
+;; There isn't room in VRAM for everything at once.
+;;   Fixed textures get uploaded once and we free the image data in RAM.
+;;   Common pages all use the same stretch of VRAM. We keep the images
+;;   in RAM and upload what we need just before drawing each bucket.
+;;   TFRAG keeps its smaller mips in common and puts segment 2 in near
+;;   VRAM. Each level owns one end of near and the two share the middle,
+;;   this is likely to prevent the larger resolution textures from
+;;   thrashing and uploading on every frame. In general, the layout doesn't
+;;   seem optimal to avoid uploads, there is no attempt to scatter textures
+;;   to different parts of VRAM when possible.
+;;
+;; The pool remembers which tpage last wrote each 16 KB chunk. If the
+;; right data is still there we can skip that part of the transfer.
+;; The images are laid out on disk so we can upload them all as 128 pixel
+;; wide strips of CT32, even the 4 and 8 bit textures.
+;;
+;; Watch the units. Segment sizes and destinations are in 32-bit words.
+;; Texture addresses are in GS blocks (64 words). A GS page is 2048 words
+;; and a pool chunk is two GS pages.
+
+(defmethod print ((this texture-page))
+  "Print a short description of a texture page."
+  (format #t
+          "#<texture-page ~S :length ~D :dest #x~X :size ~DK @ #x~X>"
+          (-> this name)
+          (-> this length)
+          (/ (-> this segment 0 dest) 64)
+          (/ (-> this size) 256)
+          this)
+  this)
+
+(defmethod length ((this texture-page))
+  "The number of texture slots on this page."
+  (-> this length))
+
+(defmethod asize-of ((this texture-page))
+  "Get the size in bytes, doesn't include texture image data itself."
+  (+ (-> this type size) (* (-> this length) (size-of pointer))))
+
+(defmethod mem-usage ((this texture-page) (usage memory-usage-block) (flags mem-usage-flags))
+  "Charge this page's texture records and retained image data to texture memory usage."
+  (declare (segment debug))
+  (mem-usage-add! usage texture (-> this length)
+                  ;; BUG: this subtracts the size of image data.
+                  ;; this is probably meant to subtract off images that removed from
+                  ;; EE, but two issues: not all images are removed from EE,
+                  ;; and (asize-of this) doesn't include image data either.
+    (let ((bytes (- (asize-of this) (* (-> this size) 4))))
+      (dotimes (i (-> this length))
+        (when (-> this data i)
+          (+! bytes (size-of texture))))
+      bytes))
+  this)
+
+(defun texture-bpp ((texture-format gs-psm))
+  "Return the bits per pixel for a texture format."
+  (case texture-format
+    (((gs-psm mt8)) 8)
+    (((gs-psm mt4)) 4)
+    (((gs-psm ct16) (gs-psm ct16s) (gs-psm mz16) (gs-psm mz16s)) 16)
+    (else 32)))
+
+(defun texture-qwc ((width int) (height int) (texture-format gs-psm))
+  "Return the quadword count needed for an image of the given dimensions and format, rounded up."
+  (let ((bits-per-pixel (texture-bpp texture-format)))
+    (div-up (* width height bits-per-pixel) 128)))
+
+(defun physical-address ((address pointer))
+  "Get the physical address for DMA."
+  (the pointer (logand #xfffffff (the int address))))
+
+(defun dma-buffer-add-ref-texture ((buf dma-buffer) (data pointer)
+                                   (tex-w int) (tex-h int) (tex-format gs-psm))
+  "Send image data by reference. The caller sets up the GS destination."
+  (let ((data-ptr (physical-address data))
+        (qwc (texture-qwc tex-w tex-h tex-format)))
+    ;; NLOOP is 15 bits. Set EOP only on the last packet.
+    (while (> qwc 0)
+      (let ((amount (min 32767 qwc)))
+        (let ((eop (if (= qwc amount) 1 0)))
+          (dma-buffer-add-cnt-vif2 buf 1
+            (new 'static 'vif-tag :cmd (vif-tag-type nop))
+            (new 'static 'vif-tag :cmd (vif-tag-type direct) :imm 1))
+          (dma-buffer-add-gif-tag buf (new 'static 'gif-tag :flg (gif-flag image) :nloop amount :eop eop) 0))
+        (dma-buffer-add-ref-vif2 buf amount data-ptr
+          (new 'static 'vif-tag :cmd (vif-tag-type nop))
+          (new 'static 'vif-tag :cmd (vif-tag-type direct) :imm amount))
+        (&+! data-ptr (* amount 16))
+        (set! qwc (- qwc amount))))))
+
+(defmethod print ((this texture))
+  "Print the texture format and the address of each mip level."
+  (declare (segment debug))
+  (format #t
+          "#<texture ~20S psm: ~6S  ~4D x ~4D  num-mips: ~D :size ~4DK "
+          (-> this name)
+          (psm->string (-> this psm))
+          (-> this w)
+          (-> this h)
+          (-> this num-mips)
+          (/ (-> this size) 256))
+  (dotimes (i (-> this num-mips))
+    (format #t " #x~X/~X" (-> this dest i) (-> this width i)))
+  (if (< (texture-bpp (-> this psm)) 16) (format #t " :clut #x~X/1" (-> this clutdest)))
+  (format #t " @ #x~X>" this)
+  this)
+
+;; Swizzled block numbers within an 8 KB GS page.
+
+(define ct32-24-block-table
+  (new 'static 'array int32 32
+        0  1  4  5 16 17 20 21
+        2  3  6  7 18 19 22 23
+        8  9 12 13 24 25 28 29
+       10 11 14 15 26 27 30 31))
+
+(define mz32-24-block-table
+  (new 'static 'array int32 32
+       16 17 20 21  0  1  4  5
+       18 19 22 23  2  3  6  7
+       24 25 28 29  8  9 12 13
+       26 27 30 31 10 11 14 15))
+
+(define ct16-block-table
+  (new 'static 'array int32 32
+        0  2  8 10
+        1  3  9 11
+        4  6 12 14
+        5  7 13 15
+       16 18 24 26
+       17 19 25 27
+       20 22 28 30
+       21 23 29 31))
+
+(define ct16s-block-table
+  (new 'static 'array int32 32
+        0  2 16 18
+        1  3 17 19
+        8 10 24 26
+        9 11 25 27
+        4  6 20 22
+        5  7 21 23
+       12 14 28 30
+       13 15 29 31))
+
+(define mz16-block-table
+  (new 'static 'array int32 32
+       16 18 24 26
+       17 19 25 27
+       20 22 28 30
+       21 23 29 31
+        0  2  8 10
+        1  3  9 11
+        4  6 12 14
+        5  7 13 15))
+
+(define mz16s-block-table
+  (new 'static 'array int32 32
+       16 18  0  2
+       17 19  1  3
+       24 26  8 10
+       25 27  9 11
+       20 22  4  6
+       21 23  5  7
+       28 30 12 14
+       29 31 13 15))
+
+(define mt8-block-table
+  (new 'static 'array int32 32
+        0  1  4  5 16 17 20 21
+        2  3  6  7 18 19 22 23
+        8  9 12 13 24 25 28 29
+       10 11 14 15 26 27 30 31))
+
+(define mt4-block-table
+  (new 'static 'array int32 32
+        0  2  8 10
+        1  3  9 11
+        4  6 12 14
+        5  7 13 15
+       16 18 24 26
+       17 19 25 27
+       20 22 28 30
+       21 23 29 31))
+
+(defun gs-find-block ((block-x int) (block-y int) (texture-format gs-psm))
+  "Map a block coordinate to its swizzled block index within a GS page."
+  (cond
+    ((= texture-format (gs-psm ct32)) (-> ct32-24-block-table (+ block-x (* block-y 8))))
+    ((= texture-format (gs-psm ct24)) (-> ct32-24-block-table (+ block-x (* block-y 8))))
+    ((= texture-format (gs-psm ct16)) (-> ct16-block-table (+ block-x (* block-y 4))))
+    ((= texture-format (gs-psm ct16s)) (-> ct16s-block-table (+ block-x (* block-y 4))))
+    ((= texture-format (gs-psm mz32)) (-> mz32-24-block-table (+ block-x (* block-y 8))))
+    ((= texture-format (gs-psm mz24)) (-> mz32-24-block-table (+ block-x (* block-y 8))))
+    ((= texture-format (gs-psm mz16)) (-> mz16-block-table (+ block-x (* block-y 4))))
+    ((= texture-format (gs-psm mz16s)) (-> mz16s-block-table (+ block-x (* block-y 4))))
+    ((= texture-format (gs-psm mt8)) (-> mt8-block-table (+ block-x (* block-y 8))))
+    ((= texture-format (gs-psm mt4)) (-> mt4-block-table (+ block-x (* block-y 4))))
+    (else 0)))
+
+(defun gs-page-width ((texture-format gs-psm))
+  "Return the GS page width in pixels for a texture format."
+  (case texture-format
+    (((gs-psm ct32) (gs-psm ct24) (gs-psm ct16) (gs-psm ct16s)) 64)
+    (((gs-psm mt8) (gs-psm mt4)) 128)
+    (else (format #t "Warning: Unknown block width for psm ~D~%" texture-format) 1)))
+
+(defun gs-page-height ((texture-format gs-psm))
+  "Return the GS page height in pixels for a texture format."
+  (case texture-format
+    (((gs-psm ct32) (gs-psm ct24)) 32)
+    (((gs-psm ct16) (gs-psm ct16s)) 64)
+    (((gs-psm mt8)) 64)
+    (((gs-psm mt4)) 128)
+    (else (format #t "Warning: Unknown block width for psm ~D~%" texture-format) 1)))
+
+(defun gs-block-width ((texture-format gs-psm))
+  "Return the GS block width in pixels for a texture format."
+  (case texture-format
+    (((gs-psm ct32) (gs-psm ct24)) 8)
+    (((gs-psm ct16) (gs-psm ct16s) (gs-psm mt8)) 16)
+    (((gs-psm mt4)) 32)
+    (else (format #t "Warning: Unknown block width for psm ~D~%" texture-format) 1)))
+
+(defun gs-block-height ((texture-format gs-psm))
+  "Return the GS block height in pixels for a texture format."
+  (case texture-format
+    (((gs-psm ct32) (gs-psm ct24) (gs-psm ct16) (gs-psm ct16s)) 8)
+    (((gs-psm mt8) (gs-psm mt4)) 16)
+    (else (format #t "Warning: Unknown block width for psm ~D~%" texture-format) 1)))
+
+(defun gs-largest-block ((texture-width int) (texture-height int) (texture-format gs-psm))
+  "Find the highest numbered block occupied by the texture."
+  (let* ((block-width (gs-block-width texture-format))
+         (block-height (gs-block-height texture-format))
+         ;; Round up to whole blocks.
+         (real-width (* (div-up texture-width block-width) block-width))
+         (real-height (* (div-up texture-height block-height) block-height))
+         (width-blocks (/ real-width block-width))
+         (height-blocks (/ real-height block-height))
+         (max-block 0))
+    (dotimes (x width-blocks)
+      (dotimes (y height-blocks)
+        (set! max-block (max max-block (gs-find-block x y texture-format)))))
+    max-block))
+
+(defun gs-blocks-used ((texture-width int) (texture-height int) (texture-format gs-psm))
+  "Count 32 blocks per complete page. Use the swizzle table for the last partial page."
+  (let* ((page-width (gs-page-width texture-format))
+         (page-height (gs-page-height texture-format))
+         (real-width (* (div-up texture-width page-width) page-width))
+         (real-height (* (div-up texture-height page-height) page-height))
+         (width-blocks (/ real-width page-width))
+         (height-blocks (/ real-height page-height))
+         (remaining-width (- texture-width (* (1- width-blocks) page-width)))
+         (remaining-height (- texture-height (* (1- height-blocks) page-height))))
+    (if (or (< remaining-width page-width) (< remaining-height page-height))
+        (let ((last (gs-largest-block remaining-width remaining-height texture-format)))
+          (+ (1+ last) (* (1- (* width-blocks height-blocks)) 32)))
+        (let ((pages (* height-blocks width-blocks)))
+          (* pages 32)))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Texture pool
+;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(define-extern *texture-pool* texture-pool)
+(defun-extern texture-page-default-allocate ((pool texture-pool) (page texture-page)
+                                             (heap kheap) (page-id int)) texture-page)
+
+(defmethod new texture-pool ((allocation symbol) (type-to-make type))
+  "Allocate and initialize the texture pool."
+  (initialize! (object-new)))
+
+(defmethod allocate-vram-words! ((this texture-pool) (word-count int))
+  "Reserve consecutive VRAM words and return the first word index."
+  (let ((start (-> this cur)))
+    (+! (-> this cur) word-count)
+    start))
+
+(defmethod lookup-boot-common-id ((this texture-pool) (id int))
+  "Return the common page slot, or -1 for a permanently resident page."
+  (case id
+    (((tpage-id hud)) 0)
+    (((tpage-id zoomer-hud)) 1)
+    (else -1)))
+
+(defmethod initialize! ((this texture-pool))
+  "Reset the VRAM allocator and the page cache."
+  (set! (-> this cur) 0)
+  ;; VRAM allocations grow upward from top.
+  (set! (-> this top) (-> this cur))
+  (set! (-> this allocate-func) texture-page-default-allocate)
+  (allocate-defaults! this)
+  (set! (-> this font-palette) (allocate-vram-words! this 64))
+  (dotimes (i MAX_COMMON_PAGES)
+    (set! (-> this common-page i) (the texture-page 0)))
+  (set! (-> this common-page-mask) 0)
+  ;; Each id records which page last uploaded a 16 KB chunk. Zero means empty.
+  ;; BUG: ids has 126 entries, so this clears 34 words past the end.
+  (dotimes (i 160)
+    (set! (-> this ids i) 0))
+  this)
+
+(defmethod get-leftover-block-count ((this texture-page) (segment-count int) (additional-size int))
+  "Count the blocks left after the last complete 64-block chunk."
+  (let ((total-size additional-size))
+    (dotimes (i segment-count)
+      (+! total-size (-> this segment i size)))
+    (logand (/ total-size 64) 63)))
+
+(defmethod print-usage ((this texture-pool))
+  "Print out VRAM usage."
+  (declare (segment debug))
+  (format #t "--------------------~%")
+  (format #t
+          "texture pool ~DK - ~DK (~DK used, ~DK free)~%"
+          (/ (-> this top) 256)
+          (/ (-> this cur) 256)
+          (/ (- (-> this cur) (-> this top)) 256)
+          (/ (the int (- #xfa000 (-> this cur))) 256))
+  (format #t "--------------------~%")
+  this)
+
+(defmethod allocate-segment! ((this texture-pool) (segment texture-pool-segment) (size int))
+  "Reserve VRAM and fill in the segment address and size."
+  (set! (-> segment size) size)
+  (set! (-> segment dest) (allocate-vram-words! this size))
+  segment)
+
+;; Common uses slots 0-27 in the pool. Near uses 28-125.
+(defconstant COMMON_SEGMENT_WORDS #x1c000)
+(defconstant NEAR_SEGMENT_WORDS #x62000)
+(defconstant SKY_WORDS #x1800)
+(defconstant DEPTH_CUE_WORDS #x4000)
+
+(defmethod allocate-defaults! ((this texture-pool))
+  "Reserve common and near VRAM, the sky and the depth cue buffer."
+  (allocate-segment! this (-> this segment-common) COMMON_SEGMENT_WORDS)
+  (allocate-segment! this (-> this segment-near) NEAR_SEGMENT_WORDS)
+  (set! *sky-base-vram-word* (allocate-vram-words! this SKY_WORDS))
+  (set! *sky-base-block* (/ *sky-base-vram-word* 64))
+  (set! *sky-base-page* (/ *sky-base-vram-word* 2048))
+  ;; Ocean and eyes share the depth cue buffer.
+  (set! *depth-cue-base-vram-word* (allocate-vram-words! this DEPTH_CUE_WORDS))
+  (set! *depth-cue-base-block* (/ *depth-cue-base-vram-word* 64))
+  (set! *depth-cue-base-page* (/ *depth-cue-base-vram-word* 2048))
+  (set! *ocean-base-vram-word* *depth-cue-base-vram-word*)
+  (set! *ocean-base-block* *depth-cue-base-block*)
+  (set! *ocean-base-page* *depth-cue-base-page*)
+  (set! *eyes-base-vram-word* *depth-cue-base-vram-word*)
+  (set! *eyes-base-block* *depth-cue-base-block*)
+  (set! *eyes-base-page* *depth-cue-base-page*)
+  (none))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; texture-page management
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(defmethod remove-from-heap ((this texture-page) (heap kheap))
+  "Remove the texture data from the heap. This can only safely be called immediately after
+   the texture-page is loaded. This is used for textures that always live in VRAM."
+  ;; this keeps around the texture objects themselves.
+  (set! (-> heap cur) (-> this segment 0 block-data))
+  this)
+
+(defun texture-page-default-allocate ((pool texture-pool) (page texture-page) (heap kheap) (page-id int))
+  "Upload all three segments permanently and release the image data from the heap."
+  (dotimes (seg-id 3)
+    (let ((vram (allocate-vram-words! pool (-> page segment seg-id size))))
+      (relocate-dests! page vram seg-id)))
+  (upload-now! page (texture-upload-mode all))
+  (remove-from-heap page heap)
+  page)
+
+(defun texture-page-common-allocate ((pool texture-pool) (page texture-page) (heap kheap) (page-id int))
+  "Place all three segments at the start of common VRAM. Keep the data in RAM for reloading."
+  (let ((next-dest (-> pool segment-common dest)))
+    (dotimes (seg-id 3)
+      (relocate-dests! page next-dest seg-id)
+      (+! next-dest (-> page segment seg-id size))))
+  page)
+
+(defun texture-page-common-boot-allocate ((pool texture-pool) (page texture-page) (heap kheap) (page-id int))
+  "Keep boot HUD pages in common. Switch to permanent allocation on the first ordinary page."
+  (let ((tex-id (lookup-boot-common-id pool page-id)))
+    (cond
+      ((>= tex-id 0)
+       (texture-page-common-allocate pool page heap page-id)
+       ;; These pages belong to the game, so no level will keep track of them.
+       (set! (-> pool common-page tex-id) page))
+      (else
+       (set! (-> *texture-pool* allocate-func) texture-page-default-allocate)
+       (texture-page-default-allocate pool page heap page-id))))
+  page)
+
+;;;;;;;;;;;;;;;;;;
+;; texture upload
+;;;;;;;;;;;;;;;;;;
+
+;; these functions generate DMA packets to configure the GS for upload
+;; the dma-buffer-add-ref-textures function can then be used to actually send texture data.
+;; all textures are pre-scrambled to be uploaded in 32-bit mode.
+
+(defmacro upload-texture-strip (buf dest data height)
+  "Set up a 128 pixel wide transfer. The source is already swizzled for CT32."
+  `(begin
+     (dma-buffer-add-cnt-vif2 ,buf 5 (new 'static 'vif-tag)
+                             (new 'static 'vif-tag :cmd (vif-tag-type direct) :imm 5))
+     (dma-buffer-add-gif-tag ,buf (new 'static 'gif-tag :nloop 4 :nreg 1) (gs-reg ad))
+     (dma-buffer-add-uint64 ,buf
+       (new 'static 'gs-bitbltbuf :dbw 2 :dbp ,dest) (gs-reg bitbltbuf)
+       (new 'static 'gs-trxpos) (gs-reg trxpos)
+       (new 'static 'gs-trxreg :rrh ,height :rrw 128) (gs-reg trxreg)
+       (new 'static 'gs-trxdir) (gs-reg trxdir))
+     (dma-buffer-add-ref-texture ,buf ,data 128 ,height (gs-psm ct32))))
+
+(defun upload-vram-data ((buf dma-buffer) (dest int) (tex-data pointer) (tex-h int))
+  "Add DMA packet to prepare to upload a texture."
+  (while (> tex-h 0)
+    ;; only 2048 height/transfer.
+    (let ((height-this-time (min 2048 tex-h)))
+      (upload-texture-strip buf dest tex-data height-this-time))
+    (+! dest 4096)
+    (&+! tex-data #x100000)
+    (+! tex-h -2048)))
+
+;; The pool tracks 16 KB chunks. Each chunk is 64 GS blocks or 32 rows
+;; of a 128 pixel wide transfer.
+(defmacro upload-texture-run (buf base data start count)
+  `(upload-vram-data ,buf (* (+ ,base ,start) 64)
+                     (&+ ,data (* ,start 16384)) (* ,count 32)))
+
+(defmacro select-texture-range! (page mode data base size skip)
+  "Start with segment 0. Select a longer run or switch to the near segment."
+  `(case ,mode
+     (((texture-upload-mode skip)) (return ,skip))
+     (((texture-upload-mode segment-0)))
+     (((texture-upload-mode common)) (+! ,size (-> ,page segment 1 size)))
+     (((texture-upload-mode all)) (set! ,size (-> ,page size)))
+     (((texture-upload-mode segment-2))
+      (set! ,data (-> ,page segment 2 block-data))
+      (set! ,base (/ (-> ,page segment 2 dest) 4096))
+      (set! ,size (-> ,page segment 2 size)))))
+
+(defmacro texture-chunk-count (segment size)
+  "Round up to whole chunks without running past the end of the segment."
+  `(/ (the uint (min (the int (-> ,segment size)) (+ ,size 4095))) 4096))
+
+(defun upload-vram-pages ((pool texture-pool) (segment texture-pool-segment)
+                          (page texture-page) (mode texture-upload-mode) (bucket bucket-id))
+  "Upload runs of missing chunks and return the number of bytes sent."
+  (let ((total 0))
+    (with-dma-buffer-add-bucket ((buf (-> (calc-frame *display*) global-buf)) bucket)
+      (let ((data (-> page segment 0 block-data))
+            (base (the uint32 (/ (-> page segment 0 dest) 4096)))
+            (size (the uint32 (-> page segment 0 size)))
+            (count 0)
+            (start 0)
+            (id (the uint32 (-> page id))))
+        (declare (stack-reg))
+        (select-texture-range! page mode data base size 0)
+        (set! size (texture-chunk-count segment size))
+        (dotimes (i size)
+          (let ((slot (+ base i)))
+            (if (zero? count)
+                (when (!= (-> pool ids slot) id)
+                  (set! start i)
+                  (set! (-> pool ids slot) id)
+                  (+! count 1))
+                (cond
+                  ((= (-> pool ids slot) id)
+                   (upload-texture-run buf base data start count)
+                   (+! total count)
+                   (set! count 0))
+                  (else
+                   (set! (-> pool ids slot) id)
+                   (+! count 1))))))
+        (when (nonzero? count)
+          (upload-texture-run buf base data start count)
+          (+! total count)))
+      (dma-buffer-add-gs-set buf :texflush 1))
+    (* total 16384)))
+
+(defun update-vram-pages ((pool texture-pool) (segment texture-pool-segment)
+                          (page texture-page) (mode texture-upload-mode))
+  "Track the same runs as upload-vram-pages after an immediate upload."
+  (let ((data (-> page segment 0 block-data))
+        (base (/ (-> page segment 0 dest) 4096))
+        (size (-> page segment 0 size))
+        (count 0)
+        (start 0)
+        (id (-> page id)))
+    (select-texture-range! page mode data base size (none))
+    (let ((chunks (texture-chunk-count segment size)))
+      (dotimes (i chunks)
+        (let ((slot (+ base i)))
+          (if (zero? count)
+              (when (!= (-> pool ids slot) id)
+                (set! start i)
+                (set! (-> pool ids slot) id)
+                (+! count 1))
+              (cond
+                ((= (-> pool ids slot) id) (set! count 0))
+                (else
+                 (set! (-> pool ids slot) id)
+                 (+! count 1))))))))
+  (none))
+
+(defun upload-vram-pages-pris ((pool texture-pool) (segment texture-pool-segment)
+                               (page texture-page) (bucket bucket-id) (mask int))
+  "Upload only the chunks selected by mask."
+  (let ((total 0))
+    (with-dma-buffer-add-bucket ((buf (-> (calc-frame *display*) global-buf)) bucket)
+      (let ((data (-> page segment 0 block-data))
+            (base (the uint32 (/ (-> page segment 0 dest) 4096)))
+            (size (the uint32 (-> page size)))
+            (count 0)
+            (start 0)
+            (id (the uint32 (-> page id))))
+        (declare (stack-reg))
+        (set! size (texture-chunk-count segment size))
+        (dotimes (i size)
+          (let ((slot (the uint32 (+ base i)))
+                (needed (logtest? mask (ash 1 i))))
+            (declare (stack-reg))
+            (if (zero? count)
+                (when (and (!= (-> pool ids slot) id) needed)
+                  (set! start i)
+                  (set! (-> pool ids slot) id)
+                  (+! count 1))
+                (cond
+                  ((or (= (-> pool ids slot) id) (not needed))
+                   (upload-texture-run buf base data start count)
+                   (+! total count)
+                   (set! count 0))
+                  (else
+                   (set! (-> pool ids slot) id)
+                   (+! count 1))))))
+        (when (nonzero? count)
+          (upload-texture-run buf base data start count)
+          (+! total count)))
+      (dma-buffer-add-gs-set buf :texflush 1))
+    (* total 16384)))
+
+;; Only segment 2 of the TFRAG page uses near VRAM.
+;;
+;; | level 0 private | shared | level 1 private |
+;;
+;; Upload all of segment 2 once. Then trim off the private part, which
+;; stays in VRAM. Subsequent segment 2 uploads only touch the shared area.
+(defconstant NEAR_PRIVATE_WORDS #x24000)
+(defconstant NEAR_SHARED_WORDS (- NEAR_SEGMENT_WORDS (* 2 NEAR_PRIVATE_WORDS)))
+(defconstant NEAR_PER_LEV_WORDS (+ NEAR_PRIVATE_WORDS NEAR_SHARED_WORDS))
+
+(defun texture-page-near-allocate-0 ((pool texture-pool) (page texture-page) (heap kheap) (page-id int))
+  "Place level 0 at the low end of near VRAM."
+  (relocate-dests! page (-> pool segment-near dest) 2)
+  ;; Put the smaller mips in common VRAM.
+  (let ((common-dest (-> pool segment-common dest)))
+    (dotimes (page-seg-idx 2)
+      (relocate-dests! page common-dest page-seg-idx)
+      (+! common-dest (-> page segment page-seg-idx size))))
+  (upload-now! page (texture-upload-mode segment-2))
+  (update-vram-pages pool (-> pool segment-near) page (texture-upload-mode segment-2))
+  ;; Free the private part in RAM. The shared part follows it, so slide
+  ;; that down over the hole. Leave the copy for the next loader frame.
+  (let ((seg2-size (align (-> page segment 2 size) 4096)))
+    (cond
+      ((< NEAR_PRIVATE_WORDS seg2-size)
+       (let ((after-seg-2-data (&+ (-> page segment 2 block-data) (* NEAR_PRIVATE_WORDS 4))))
+         (let ((seg-2-data (-> page segment 2 block-data)))
+           (set! (-> page segment 2 size) (- seg2-size NEAR_PRIVATE_WORDS))
+           ;; Start future uploads at the shared area.
+           (set! (-> page segment 2 dest) (+ NEAR_PRIVATE_WORDS (-> pool segment-near dest)))
+           (set! (-> heap cur) (&+ (-> page segment 2 block-data) (* (-> page segment 2 size) 4)))
+           (set! (-> *texture-relocate-later* memcpy) #t)
+           (set! (-> *texture-relocate-later* dest) (the uint seg-2-data)))
+         (set! (-> *texture-relocate-later* source) (the uint after-seg-2-data)))
+       (set! (-> *texture-relocate-later* move) (* (-> page segment 2 size) 4)))
+      (else
+       (set! (-> page segment 2 size) 0)
+       (set! (-> heap cur) (-> page segment 2 block-data)))))
+  ;; Only TFRAG uses near. The rest of the level goes in common.
+  (set! (-> *texture-pool* allocate-func) texture-page-common-allocate)
+  ;; TFRAG follows the level code in the heap.
+  (set! (-> *level* loading-level code-memory-end) (the pointer page))
+  page)
+
+(defun texture-page-near-allocate-1 ((pool texture-pool) (page texture-page) (heap kheap) (page-id int))
+  "Place level 1 at the high end of near VRAM."
+  (let ((seg2-size (align (-> page segment 2 size) 4096)))
+    (let ((seg2-dest (+ (- NEAR_SEGMENT_WORDS seg2-size) (-> pool segment-near dest))))
+      (relocate-dests! page seg2-dest 2))
+    ;; Put the smaller mips in common VRAM.
+    (let ((common-dest (-> pool segment-common dest)))
+      (dotimes (page-seg-idx 2)
+        (relocate-dests! page common-dest page-seg-idx)
+        (+! common-dest (-> page segment page-seg-idx size))))
+    (upload-now! page (texture-upload-mode segment-2))
+    (update-vram-pages pool (-> pool segment-near) page (texture-upload-mode segment-2))
+    (cond
+      ((< NEAR_PRIVATE_WORDS seg2-size)
+       ;; The private part is at the end this time. No copy needed.
+       (set! (-> page segment 2 size) (- seg2-size NEAR_PRIVATE_WORDS))
+       (set! (-> heap cur) (&+ (-> page segment 2 block-data) (* (-> page segment 2 size) 4))))
+      (else
+       (set! (-> page segment 2 size) 0)
+       (set! (-> heap cur) (-> page segment 2 block-data)))))
+  (set! (-> *texture-pool* allocate-func) texture-page-common-allocate)
+  (set! (-> *level* loading-level code-memory-end) (the pointer page))
+  page)
+
+(defun texture-page-level-allocate ((pool texture-pool) (page texture-page) (heap kheap) (page-id int))
+  "Allocator for level textures, will pick the appropriate allocator (usually near0/near1)."
+  (let ((common-id (lookup-boot-common-id pool page-id)))
+    (cond
+      ((>= common-id 0)
+       ;; this will handle the zoomer HUD, which comes in before TFRAG.
+       (texture-page-common-allocate pool page heap page-id)
+       (set! (-> pool common-page common-id) page))
+      (else
+       (let ((level-idx (-> *level* loading-level index)))
+         ;; these will handle TFRAG. These allocators will then switch the allocator
+         ;; to common for everything else.
+         (cond
+           ((zero? level-idx) (texture-page-near-allocate-0 pool page heap page-id))
+           ((= level-idx 1) (texture-page-near-allocate-1 pool page heap page-id)))))))
+  page)
+
+(defun texture-page-size-check ((pool texture-pool) (lev level) (hide-prints symbol))
+  "Return a mask of the pages that overflow their VRAM segments."
+  (let ((oversize 0))
+    (let* ((tfrag-page (-> lev tfrag-page))
+           (tfrag-mip0-size (-> tfrag-page mip0-size)))
+      (when tfrag-page
+        ;; TFRAG splits its mips between near and common VRAM.
+        (if (< NEAR_PER_LEV_WORDS tfrag-mip0-size) (set! oversize (logior oversize 1)))
+        (when (< COMMON_SEGMENT_WORDS (+ (-> tfrag-page segment 0 size) (-> tfrag-page segment 1 size)))
+          (set! oversize (logior oversize 1)))
+        (unless hide-prints
+          (format #t
+                  "~Tlevel ~10S TFRAG tpage ~A uses ~DK of near ~DK~%"
+                  (-> lev name)
+                  (-> tfrag-page name)
+                  (/ tfrag-mip0-size 256)
+                  (/ NEAR_PER_LEV_WORDS 256))
+          (format #t
+                  "~Tlevel ~10S TFRAG tpage ~A uses ~DK of common ~DK~%"
+                  (-> lev name)
+                  (-> tfrag-page name)
+                  (/ (+ (-> tfrag-page segment 0 size) (-> tfrag-page segment 1 size)) 256)
+                  (/ COMMON_SEGMENT_WORDS 256)))))
+    (let ((pris-page (-> lev pris-page)))
+      (when pris-page
+        (if (< COMMON_SEGMENT_WORDS (-> pris-page size)) (set! oversize (logior oversize 2)))
+        (unless hide-prints
+          (format #t
+                  "~Tlevel ~10S PRIS  tpage ~A uses ~DK of common ~DK~%"
+                  (-> lev name)
+                  (-> pris-page name)
+                  (/ (-> pris-page size) 256)
+                  (/ COMMON_SEGMENT_WORDS 256)))))
+    (let ((shrub-page (-> lev shrub-page)))
+      (when shrub-page
+        (if (< COMMON_SEGMENT_WORDS (-> shrub-page size)) (set! oversize (logior oversize 4)))
+        (unless hide-prints
+          (format #t
+                  "~Tlevel ~10S SHRUB tpage ~A uses ~DK of common ~DK~%"
+                  (-> lev name)
+                  (-> shrub-page name)
+                  (/ (-> shrub-page size) 256)
+                  (/ COMMON_SEGMENT_WORDS 256)))))
+    (let ((alpha-page (-> lev alpha-page)))
+      (when alpha-page
+        (if (< COMMON_SEGMENT_WORDS (-> alpha-page size)) (set! oversize (logior oversize 8)))
+        (unless hide-prints
+          (format #t
+                  "~Tlevel ~10S ALPHA tpage ~A uses ~DK of common ~DK~%"
+                  (-> lev name)
+                  (-> alpha-page name)
+                  (/ (-> alpha-page size) 256)
+                  (/ COMMON_SEGMENT_WORDS 256)))))
+    (let ((water-page (-> lev water-page)))
+      (when water-page
+        (if (< COMMON_SEGMENT_WORDS (-> water-page size)) (set! oversize (logior oversize 16)))
+        (unless hide-prints
+          (format #t
+                  "~Tlevel ~10S WATER tpage ~A uses ~DK of common ~DK~%"
+                  (-> lev name)
+                  (-> water-page name)
+                  (/ (-> water-page size) 256)
+                  (/ COMMON_SEGMENT_WORDS 256)))))
+    oversize))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Level textures
+;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(defenum tpage-kind
+  (tfrag
+   pris
+   shrub
+   alpha
+   water)
+  :type int32)
+
+(defun-extern texture-page-login ((id texture-id)
+                                 (alloc-func (function texture-pool texture-page kheap int texture-page))
+                                 (heap kheap)) texture-page-dir-entry)
+
+(defmacro login-level-page (lev ids last kind allocator)
+  (with-gensyms (entry)
+    `(when (>= ,last (tpage-kind ,kind))
+       (let ((,entry (texture-page-login (-> ,ids (tpage-kind ,kind)) ,allocator loading-level)))
+         (when ,entry
+           (set! (-> ,lev texture-page (tpage-kind ,kind)) (-> ,entry page)))))))
+
+(defmethod login-level-textures ((this texture-pool) (lev level)
+                                 (max-page-kind int) (id-array (pointer texture-id)))
+  "Log in the level pages through max-page-kind and check their VRAM requirements."
+  (dotimes (page-idx 9)
+    (set! (-> lev texture-page page-idx) #f))
+  (login-level-page lev id-array max-page-kind tfrag
+    (if (= (-> lev index) 1) texture-page-near-allocate-1 texture-page-near-allocate-0))
+  (login-level-page lev id-array max-page-kind pris texture-page-common-allocate)
+  (login-level-page lev id-array max-page-kind shrub texture-page-common-allocate)
+  (login-level-page lev id-array max-page-kind alpha texture-page-common-allocate)
+  (login-level-page lev id-array max-page-kind water texture-page-common-allocate)
+  (let ((overflow-bits (texture-page-size-check this lev #t)))
+    (when (nonzero? overflow-bits)
+      (format #t "--------------------  tpage overflow error #x~X~%" overflow-bits)
+      (texture-page-size-check this lev #f)
+      (format #t "--------------------~%")))
+  (none))
+
+(defmethod add-tex-to-dma! ((this texture-pool) (lev level) (tex-page-kind int))
+  "Queue uploads for one kind of level texture, based on the nearest visible object."
+  (when (= tex-page-kind (tpage-kind tfrag))
+    (let ((tfrag-page (-> lev tfrag-page))
+          (tfrag-bucket (if (zero? (-> lev index)) (bucket-id tfrag-tex0) (bucket-id tfrag-tex1)))
+          (distance (min (min (-> lev closest-tfrag)
+                              (if (and (< 0.0 (-> lev level-distance))
+                                       (< (+ (meters 100) (-> lev level-distance)) (-> lev closest-tie)))
+                                  (meters 999999)
+                                  (-> lev closest-tie)))
+                         (-> lev closest-fg-tfrag))))
+      (when tfrag-page
+        (set! (-> lev upload-size (tpage-kind tfrag)) 0)
+        (when (< distance (meters 20))
+          (+! (-> lev upload-size (tpage-kind tfrag))
+              (upload-vram-pages this (-> this segment-near) tfrag-page
+                                 (texture-upload-mode segment-2) tfrag-bucket)))
+        (cond
+          ((= (meters 999999) distance))
+          ((< (meters 25) distance)
+           (+! (-> lev upload-size (tpage-kind tfrag))
+               (upload-vram-pages this (-> this segment-common) tfrag-page
+                                  (texture-upload-mode segment-0) tfrag-bucket)))
+          (else
+           (+! (-> lev upload-size (tpage-kind tfrag))
+               (upload-vram-pages this (-> this segment-common) tfrag-page
+                                  (texture-upload-mode common) tfrag-bucket)))))
+      (none)))
+  (when (= tex-page-kind (tpage-kind pris))
+    (let ((pris-page (-> lev pris-page)))
+      (when (and pris-page (nonzero? pris-page))
+        (let ((pris-bucket (if (zero? (-> lev index)) (bucket-id merc-pris0) (bucket-id merc-pris1))))
+          (set! (-> lev upload-size (tpage-kind pris))
+                (upload-vram-pages-pris this (-> this segment-common) pris-page pris-bucket
+                                        (-> lev texture-mask 7)))))))
+  (when (= tex-page-kind (tpage-kind shrub))
+    (let ((shrub-page (-> lev shrub-page))
+          (shrub-closest (-> lev closest-shrub)))
+      (when (and shrub-page (nonzero? shrub-page))
+        (let ((shrub-bucket (if (zero? (-> lev index)) (bucket-id shrub-tex0) (bucket-id shrub-tex1)))
+              (shrub-mode (cond
+                            ((= (meters 999999) shrub-closest) (texture-upload-mode skip))
+                            ((< (meters 25) shrub-closest) (texture-upload-mode segment-0))
+                            ((< (meters 20) shrub-closest) (texture-upload-mode common))
+                            (else (texture-upload-mode all)))))
+          (set! (-> lev upload-size (tpage-kind shrub))
+                (upload-vram-pages this (-> this segment-common) shrub-page shrub-mode shrub-bucket))))))
+  (when (= tex-page-kind (tpage-kind alpha))
+    (let ((alpha-page (-> lev alpha-page))
+          (alpha-closest (-> lev closest-alpha)))
+      (when (and alpha-page (nonzero? alpha-page))
+        (let ((alpha-bucket (if (zero? (-> lev index)) (bucket-id alpha-tex0) (bucket-id alpha-tex1)))
+              (alpha-mode (cond
+                            ((< (meters 85) alpha-closest) (texture-upload-mode segment-0))
+                            ((< (meters 40) alpha-closest) (texture-upload-mode common))
+                            (else (texture-upload-mode all)))))
+          (set! (-> lev upload-size (tpage-kind alpha))
+                (upload-vram-pages this (-> this segment-common) alpha-page alpha-mode alpha-bucket))))))
+  (when (= tex-page-kind (tpage-kind water))
+    (let ((water-page (-> lev water-page)))
+      (when (and water-page (nonzero? water-page))
+        (let ((water-bucket (if (zero? (-> lev index)) (bucket-id merc-water0) (bucket-id merc-water1))))
+          (set! (-> lev upload-size (tpage-kind water))
+                (upload-vram-pages-pris this (-> this segment-common) water-page water-bucket
+                                        (-> lev texture-mask 8)))))))
+  (none))
+
+(defmethod upload-one-common! ((this texture-pool) (lev level))
+  "Upload the first common page selected by the mask."
+  (dotimes (i MAX_COMMON_PAGES)
+    (let ((page (-> this common-page i)))
+      (when (and (nonzero? page) (logtest? (-> this common-page-mask) (ash 1 i)))
+        (upload-vram-pages this (-> this segment-common) page
+                           (texture-upload-mode common) (bucket-id common-page-tex))
+        (return #f)))))
+
+(defmacro texture-bucket-irq (bucket)
+  `(with-dma-buffer-add-bucket ((buf (-> (calc-frame *display*) global-buf)) (bucket-id ,bucket))
+     (dma-buffer-add-cnt-vif2 buf 0 (new 'static 'vif-tag) (new 'static 'vif-tag :irq 1))))
+
+(defmethod add-irq-to-tex-buckets! ((this level))
+  "End each texture bucket with a VIF interrupt for the VU1 profiler."
+  (cond
+    ((zero? (-> this index))
+     (texture-bucket-irq tfrag-tex0)
+     (texture-bucket-irq merc-pris0)
+     (texture-bucket-irq shrub-tex0)
+     (texture-bucket-irq alpha-tex0))
+    (else
+     (texture-bucket-irq tfrag-tex1)
+     (texture-bucket-irq merc-pris1)
+     (texture-bucket-irq shrub-tex1)
+     (texture-bucket-irq alpha-tex1)))
+  (none))
+
+;; Immediate uploads only need room for the tags. The image stays in RAM.
+(define *txt-dma-list* (new 'global 'dma-buffer 4096))
+
+(defmethod upload-now! ((this texture-page) (mode texture-upload-mode))
+  "Upload the selected segments and wait for the transfer to finish."
+  (let ((buf *txt-dma-list*))
+    (dma-buffer-reset buf)
+    (let ((size (add-to-dma-buffer this buf mode)))
+      (dma-buffer-add-gs-set buf :texflush 1)
+      (dma-buffer-add-uint64 buf (new 'static 'dma-tag :id (dma-tag-id end)) 0)
+      (dma-buffer-send-chain GIF_DMA_BANK buf)
+      (dma-sync (the pointer GIF_DMA_BANK) 0 0)
+      size)))
+
+(defmethod add-to-dma-buffer ((this texture-page) (buf dma-buffer) (mode texture-upload-mode))
+  "Append the requested segments and return their size in VRAM words."
+  (let ((size (case mode
+                (((texture-upload-mode skip)) 0)
+                (((texture-upload-mode common))
+                 (+ (-> this segment 0 size) (-> this segment 1 size)))
+                (((texture-upload-mode all)) (-> this size))
+                (else (-> this segment mode size)))))
+    (declare (stack-reg))
+    (let* ((first (max 0 mode))
+           (height (* (div-up (/ size 64) 64) 32))
+           (dest (/ (-> this segment first dest) 64))
+           (data (-> this segment first block-data)))
+      (while (> height 0)
+        (let ((rows (min 2048 height)))
+          (upload-texture-strip buf dest data rows))
+        (+! dest 4096)
+        (&+! data #x100000)
+        (+! height -2048)))
+    size))
+
+;; A four bit CLUT is 8 x 2. An eight bit CLUT is 16 x 16.
+(defmacro relocate-clut (buf tex dest bw w h)
+  `(begin
+     (dma-buffer-add-gs-set ,buf
+       :bitbltbuf (new 'static 'gs-bitbltbuf :sbw ,bw :dbw ,bw
+                        :sbp (-> ,tex clutdest) :spsm (-> ,tex clutpsm)
+                        :dbp (/ ,dest 64) :dpsm (-> ,tex clutpsm))
+       :trxpos (new 'static 'gs-trxpos)
+       :trxreg (new 'static 'gs-trxreg :rrw ,w :rrh ,h)
+       :trxdir (new 'static 'gs-trxdir :xdir 2))
+     (set! (-> ,tex clutdest) (/ ,dest 64))))
+
+(defun texture-relocate ((buf dma-buffer) (tex texture) (dest int) (psm gs-psm) (clut int))
+  "Move a texture within VRAM. A negative CLUT address leaves the palette in place."
+  (dotimes (i (-> tex num-mips))
+    (let ((w (ash (-> tex w) (- i)))
+          (h (ash (-> tex h) (- i))))
+      (dma-buffer-add-gs-set buf
+        :bitbltbuf (new 'static 'gs-bitbltbuf
+                         :dpsm psm :dbw (-> tex width i) :dbp (/ dest 64)
+                         :spsm (-> tex psm) :sbw (-> tex width i) :sbp (-> tex dest i))
+        :trxpos (new 'static 'gs-trxpos)
+        :trxreg (new 'static 'gs-trxreg :rrh h :rrw w)
+        :trxdir (new 'static 'gs-trxdir :xdir 2)))
+    (set! (-> tex dest i) (/ dest 64)))
+  (cond
+    ((< clut 0))
+    ((= (-> tex psm) (gs-psm mt4)) (relocate-clut buf tex clut 1 8 2))
+    ((= (-> tex psm) (gs-psm mt8)) (relocate-clut buf tex clut 2 16 16)))
+  (set! (-> tex psm) psm)
+  buf)
+
+(define-perm *font-texture* texture #f)
+(defun-extern lookup-texture-by-id ((id texture-id)) texture)
+
+(defconstant SMALL_FONT_DEST (* Z_BUFFER 2048))
+(defconstant LARGE_FONT_DEST (* (+ Z_BUFFER 12) 2048))
+
+(defmacro font-texture-id (index)
+  `(new 'static 'texture-id :page (tpage-id gamefont) :index ,index))
+
+(defmacro move-font-texture (buf tex dest psm clut clut-block template)
+  (with-gensyms (font addr fmt)
+    `(let ((,font ,tex)
+           (,addr ,dest)
+           (,fmt (gs-psm ,psm)))
+       (texture-relocate ,buf ,font ,addr ,fmt ,clut)
+       (font-set-tex0 (the (pointer gs-tex0) (-> *font-work* ,template))
+                      ,font (the uint ,addr) (the uint ,fmt) (the uint ,clut-block)))))
+
+(defmethod setup-font-texture! ((this texture-pool))
+  "Pack the fonts into the unused high byte of the depth buffer."
+  (let ((clut (-> this font-palette)))
+    (let ((before (the int32 (-> this cur)))
+          (clut-block (the int32 (/ clut 64))))
+      (declare (stack-reg))
+      (set! *font-texture* (lookup-texture-by-id (font-texture-id 1)))
+      (let ((entry (texture-page-login (font-texture-id 1) texture-page-default-allocate global)))
+        (when (and entry (-> entry page))
+          (set! before (-> entry page segment 0 dest)))
+        (let ((buf *txt-dma-list*))
+          (dma-buffer-reset buf)
+          (move-font-texture buf *font-texture*
+                             SMALL_FONT_DEST mt4hl clut clut-block small-font-lo-tmpl)
+          (move-font-texture buf (lookup-texture-by-id (font-texture-id 0))
+                             SMALL_FONT_DEST mt4hh clut clut-block small-font-hi-tmpl)
+          (move-font-texture buf (lookup-texture-by-id (font-texture-id 3))
+                             LARGE_FONT_DEST mt4hl clut clut-block large-font-lo-tmpl)
+          (move-font-texture buf (lookup-texture-by-id (font-texture-id 2))
+                             LARGE_FONT_DEST mt4hh clut clut-block large-font-hi-tmpl)
+          (dma-buffer-add-gs-set buf :texflush 1)
+          (dma-buffer-add-uint64 buf (new 'static 'dma-tag :id (dma-tag-id end)) 0)
+          (dma-buffer-send-chain VIF1_DMA_BANK buf)
+          (dma-sync (the pointer VIF1_DMA_BANK) 0 0)
+          ;; Reclaim the original copy only if it was the last allocation.
+          (if (and entry (-> entry page) (= (-> this cur) (+ before (-> entry page size))))
+              (set! (-> this cur) before)
+              (format 0 "ERROR: could not resize heap to remove gamefont.~%"))))))
+  (none))
+
+(defmethod asize-of ((this texture-page-dir))
+  "Get the size in memory of a texture-page-dir"
+  (+ (-> texture-page-dir size) (* (size-of texture-page-dir-entry) (1- (-> this length)))))
+
+(defmethod length ((this texture-page-dir))
+  "Get the number of tpages in the texture-page-dir"
+  (-> this length))
+
+(defmethod relocate ((this texture-page-dir) (heap kheap) (name (pointer uint8)))
+  "Publish a newly linked texture-page directory as the active directory."
+  (set! *texture-page-dir* this)
+  this)
+
+(defmethod relocate-dests! ((this texture-page) (new-dest uint) (seg-id int))
+  "Move the CLUTs and mip levels belonging to this segment by the same number of blocks."
+  (let ((new-dest-block (/ new-dest 64))
+        (dst-block (/ (-> this segment seg-id dest) 64)))
+    (when (!= new-dest-block dst-block)
+      (dotimes (tex-id (-> this length))
+        (when (-> this data tex-id)
+          (let* ((tex (-> this data tex-id))
+                 (num-mips (-> tex num-mips)))
+            (if (zero? seg-id)
+              (set! (-> tex clutdest) (+ (- (-> tex clutdest) dst-block) new-dest-block)))
+            (dotimes (mip-id num-mips)
+              (when (= seg-id (texture-mip->segment mip-id num-mips))
+                (set! (-> tex dest mip-id)
+                      (+ (- (-> tex dest mip-id) dst-block) new-dest-block)))))))
+      (set! (-> this segment seg-id dest) new-dest))
+    this))
+
+(defmacro alloc-texture-links (count)
+  `(the (inline-array texture-link)
+        (malloc 'loading-level (* ,count (size-of texture-link)))))
+
+(defmacro install-texture-page (entry page)
+  "Publish the page and make room for shader links if needed."
+  `(begin
+     (set! (-> ,entry page) ,page)
+     (unless (-> ,entry link)
+       (set! (-> ,entry link)
+             (alloc-texture-links (max (-> ,entry length) (-> ,page length)))))))
+
+(defmethod relocate ((this texture-page) (heap kheap) (name (pointer uint8)))
+  "Allocate VRAM for a newly loaded page and enter it in the directory."
+  (cond
+    ((or (not this) (not (file-info-correct-version? (-> this info) (file-kind tpage))))
+     (the texture-page #f))
+    (else
+     (let ((lev (-> *level* loading-level)))
+       (when lev
+         (set! (-> lev loaded-texture-page (-> lev loaded-texture-page-count)) this)
+         (+! (-> lev loaded-texture-page-count) 1)))
+     (set! (-> this segment 1 dest) (-> this segment 0 size))
+     (set! (-> this segment 2 dest) (+ (-> this segment 0 size) (-> this segment 1 size)))
+     (let* ((id (-> this id))
+            (entry (-> *texture-page-dir* entries id)))
+       (set! (-> *texture-relocate-later* memcpy) #f)
+       ((-> *texture-pool* allocate-func) *texture-pool* this heap id)
+       (if (not (-> *texture-relocate-later* memcpy))
+           (install-texture-page entry this)
+           (let ((later *texture-relocate-later*))
+             (set! (-> later entry) entry)
+             (set! (-> later page) this))))
+     this)))
+
+(defun relocate-later ()
+  "Finish the deferred copy before publishing the page."
+  (let ((later *texture-relocate-later*))
+    (let ((entry (-> later entry))
+          (page (-> later page)))
+      (ultimate-memcpy (the pointer (-> later dest)) (the pointer (-> later source)) (-> later move))
+      (install-texture-page entry page))
+    (set! (-> later memcpy) #f)))
+
+(defun texture-page-login ((id texture-id)
+                           (alloc-func (function texture-pool texture-page kheap int texture-page))
+                           (heap kheap))
+  "Find the page in the directory. Try loading missing pages over the debug network."
+  (when (and (nonzero? (-> id page)) (< (-> id page) (-> *texture-page-dir* length)))
+    (let ((entry (-> *texture-page-dir* entries (-> id page))))
+      (unless (-> entry page)
+        (let ((old (-> *texture-pool* allocate-func)))
+          (set! (-> *texture-pool* allocate-func) alloc-func)
+          (let* ((name (make-file-name (file-kind tpage) (the binteger (-> id page))))
+                 (page (the texture-page (loado name heap))))
+            (let ((result (when page (relocate page heap (charp-basename (-> name data))))))
+              (set! (-> *texture-pool* allocate-func) old)
+              result))))
+      entry)))
+
+(defun lookup-texture-by-id ((id texture-id))
+  "Find a texture by page and index."
+  (let ((entry (texture-page-login id texture-page-default-allocate loading-level)))
+    (when (and entry (< (-> id index) (-> entry page length)))
+      (-> entry page data (-> id index)))))
+
+(defmethod unload! ((this texture-pool) (page texture-page))
+  "Remove a page and its shader links from the directory."
+  (let* ((dir *texture-page-dir*)
+         (index (block found
+                  (dotimes (i (-> dir length) -1)
+                    (when (= page (-> dir entries i page))
+                      (return-from found i))))))
+    (when (>= index 0)
+      (set! (-> dir entries index page) #f)
+      (set! (-> dir entries index link) #f))
+    (none)))
+
+(define *shader-list* '())
+(define *edit-shader* (new 'static 'texture-id))
+
+(defmacro shader-link-address (link)
+  `(the adgif-shader (* (-> ,link shader) 16)))
+
+(defmacro set-shader-link! (link shader)
+  `(set! (-> ,link shader) (/ (the uint ,shader) 16)))
+
+(defmacro link-shader! (entry id shader)
+  "Push a shader on the list for this texture. Links are in quadwords."
+  `(begin
+     (set! (-> ,shader next shader)
+           (-> ,entry link (-> ,id index) next shader))
+     (set-shader-link! (-> ,entry link (-> ,id index) next) ,shader)))
+
+(defun link-texture-by-id ((id texture-id) (shader adgif-shader))
+  "Link a shader to a texture, allocating the page's link table if needed."
+  (unless (or (zero? (-> id page)) (>= (-> id page) (-> *texture-page-dir* length)))
+    (let ((entry (-> *texture-page-dir* entries (-> id page))))
+      (unless (-> entry link)
+        (set! (-> entry link) (alloc-texture-links (-> entry length))))
+      (when (< (-> id index) (-> entry length))
+        (link-shader! entry id shader))
+      entry)))
+
+(defmethod unlink-textures-in-heap! ((this texture-page-dir) (heap kheap))
+  "Splice shaders in this heap out of the texture lists before unloading it."
+  (let ((base (-> heap base))
+        (end (-> heap top-base)))
+    (dotimes (i (-> this length))
+      (let* ((entry (-> this entries i))
+             (page (-> entry page))
+             (links (&-> entry link 0 next))
+             (count (min (-> page length) (-> entry length)))
+             (dist 0))
+        (when links
+          (dotimes (j count)
+            (let ((slot (&-> links 0))
+                  (shader (shader-link-address (-> links 0))))
+              (while (nonzero? shader)
+                (b.lt (- (the int shader) (the int base)) 0 keep)
+                (sub dist shader end)
+
+                (b.ge dist 0 keep)
+                (nop)
+
+                ;; Keep the same slot when removing a shader.
+                (let ((next (-> shader next)))
+                  (b advance)
+                  (set! (-> slot 0) next))
+
+                (label keep)
+                (set! slot (&-> shader next))
+                (label advance)
+                (set! shader (shader-link-address (-> shader next))))
+              #f)
+            (set! links (&-> links 1)))))))
+  (none))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Shader setup
+;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(defmacro texture-mip-register (tex a b c)
+  `(new 'static 'gs-miptbp
+        :tbw3 (-> ,tex width ,c) :tbp3 (-> ,tex dest ,c)
+        :tbw2 (-> ,tex width ,b) :tbp2 (-> ,tex dest ,b)
+        :tbw1 (-> ,tex width ,a) :tbp1 (-> ,tex dest ,a)))
+
+(defun adgif-shader<-texture! ((shader adgif-shader) (tex texture))
+  "Set up the texture registers, preserving the shader's texture function."
+  (set! (-> shader tex1 mxl) (1- (-> tex num-mips)))
+  ;; MATCH: compiler bug zero-extends the mask for L, clearing K too.
+  (set! (-> shader tex1 l) (-> tex mip-shift))
+  (set! (-> shader tex1 mmag) (logand (-> tex tex1-control) 1))
+  (set! (-> shader tex1 mmin) (ash (-> tex tex1-control) -1))
+  (set! (-> shader tex0)
+        (new 'static 'gs-tex0 :tcc 1 :cld 1
+             :psm (-> tex psm) :tbp0 (-> tex dest 0) :tbw (-> tex width 0)
+             :tw (log2 (-> tex w)) :th (log2 (-> tex h))
+             :tfx (-> shader tex0 tfx)
+             :cbp (-> tex clutdest) :cpsm (-> tex clutpsm)))
+  (set! (-> shader miptbp1) (texture-mip-register tex 1 2 3))
+  ;; Use the ALPHA slot for the extra mip levels.
+  (when (< (the uint 4) (-> tex num-mips))
+    (set! (-> shader miptbp2) (texture-mip-register tex 4 5 6))
+    (let ((reg (gs-reg miptbp2-1))
+          (addr (&-> shader alpha-reg)))
+      (set! (-> addr) reg)))
+  shader)
+
+(defun adgif-shader-update! ((shader adgif-shader) (tex texture))
+  "Recompute TEX1.K after changing the mip distance."
+  (let ((scale (the int (/ 256.0 (-> tex uv-dist))))
+        (shift (-> shader tex1 l)))
+    (if (= shift 1)
+        (set! (-> shader tex1 k)
+              (+ (+ (logand (ash scale (- 5 (log2 scale))) 31) -350) (* (log2 scale) 32)))
+        (set! (-> shader tex1 k)
+              (+ (+ (logand (ash scale (- 4 (log2 scale))) 15) -175) (* (log2 scale) 16))))))
+
+;; Combined version used when linking a shader.
+(defun adgif-shader<-texture-with-update! ((shader adgif-shader) (tex texture))
+  "Set the texture registers and compute the mip bias in the same pass."
+  (rlet ((temp)
+         (tex1-bits)
+         (work)
+         (shift)
+         (tex0-bits)
+         (lod-value :type float)
+         (uv-dist :type float))
+    ;; Preserve LCM and MTBA. Start the divide while we build TEX1.
+    (set! tex1-bits (-> shader tex1))
+    (add.w temp r0 256)
+    (set! tex1-bits (logand (new 'static 'gs-tex1 :lcm 1 :mtba 1) tex1-bits))
+    (m lod-value temp)
+    (cvt.s.w lod-value lod-value)
+    (set! temp (-> tex num-mips))
+    (set! uv-dist (-> tex uv-dist))
+    (add temp temp -1)
+    (div.s lod-value lod-value uv-dist)
+    (sl.l temp temp 2)
+    (or.l tex1-bits tex1-bits temp)
+    (set! temp (-> tex mip-shift))
+    (sl.l temp temp 19)
+    (set! work (-> tex tex1-control))
+    (or.l tex1-bits tex1-bits temp)
+    (sl.l work work 5)
+    (or.l tex1-bits tex1-bits work)
+
+    ;; Keep TFX and pack the dimensions as log2(width) and log2(height).
+    (set! tex0-bits (-> shader tex0))
+    (sl.l tex0-bits tex0-bits 27)
+    (set! temp (-> tex psm))
+    (sr.l tex0-bits tex0-bits 62)
+    (sl.l temp temp 20)
+    (sl.l tex0-bits tex0-bits 35)
+    (set! work (-> tex dest 0))
+    (or.l tex0-bits tex0-bits temp)
+    (set! temp (-> tex width 0))
+    (or.l tex0-bits tex0-bits work)
+    (sl.l temp temp 14)
+    (or.l tex0-bits tex0-bits temp)
+    (l.hu temp (&-> tex w))
+    (plzc.w temp temp)
+    (add.w shift r0 30)
+    (sub.w temp shift temp)
+    (l.hu work (&-> tex h))
+    (sl.l temp temp 26)
+    (plzc.w work work)
+    (or.l tex0-bits tex0-bits temp)
+    (sub.w work shift work)
+    (sl.l work work 30)
+    (add.w temp r0 1)
+    (or.l tex0-bits tex0-bits work)
+    (sl.l temp temp 34)
+    (or.l tex0-bits tex0-bits temp)
+    (set! temp (-> tex clutdest))
+    (sl.l temp temp 37)
+    (set! work (-> tex clutpsm))
+    (sl.l work work 51)
+    (or.l tex0-bits tex0-bits temp)
+    (or.l tex0-bits tex0-bits work)
+    (add.w temp r0 1)
+    (sl.l temp temp 61)
+    (cvt.w.s lod-value lod-value)
+    (or.l tex0-bits tex0-bits temp)
+    (m temp lod-value)
+    (set! (-> shader tex0) tex0-bits)
+
+    ;; Approximate log2(256 / uv-dist) using the leading bit and the
+    ;; next four or five bits. Scale the bias for the mip shift.
+    (plzc.w work temp)
+    (sub.w work shift work)
+    (set! shift (-> tex mip-shift))
+    (add shift shift -1)
+    (nop)
+    (b (zero? shift) lod-mode-one)
+    (nop)
+
+    (add shift work -4)
+    (sl.l work work 4)
+    (sr.l shift temp shift)
+    (add work work -175)
+    (and.l shift shift 15)
+    (nop)
+    (b write-lod)
+    (add work work shift)
+
+    (label lod-mode-one)
+    (add shift work -5)
+    (sl.l work work 5)
+    (sr.l shift temp shift)
+    (add work work -350)
+    (and.l shift shift 31)
+    (nop)
+    (add work work shift)
+    (nop)
+
+    (label write-lod)
+    ;; Finish TEX1 and pack three mip addresses per MIPTBP register.
+    (and.l work work 4095)
+    (set! tex0-bits (-> tex dest 1))
+    (sl.l work work 32)
+    (set! temp (-> tex width 1))
+    (or.l tex1-bits tex1-bits work)
+    (sl.l temp temp 14)
+    (set! (-> shader tex1) tex1-bits)
+
+    (or.l tex1-bits tex0-bits temp)
+    (set! temp (-> tex dest 2))
+    (nop)
+    (set! work (-> tex width 2))
+    (sl.l temp temp 20)
+    (or.l tex1-bits tex1-bits temp)
+    (sl.l work work 34)
+    (or.l tex1-bits tex1-bits work)
+    (set! temp (-> tex dest 3))
+    (set! work (-> tex width 3))
+    (sl.l temp temp 40)
+    (or.l tex1-bits tex1-bits temp)
+    (sl.l work work 54)
+    (or.l tex1-bits tex1-bits work)
+    (set! shift (-> tex num-mips))
+    (add shift shift -5)
+    (set! (-> shader miptbp1) tex1-bits)
+    (b.lt shift 0 shader-ready)
+    (set! work (-> tex width 4))
+
+    (set! tex1-bits (-> tex dest 4))
+    (sl.l work work 14)
+    (or.l tex1-bits tex1-bits work)
+    (set! temp (-> tex dest 5))
+    (sl.l temp temp 20)
+    (set! work (-> tex width 5))
+    (or.l tex1-bits tex1-bits temp)
+    (sl.l work work 34)
+    (or.l tex1-bits tex1-bits work)
+    (set! temp (-> tex dest 6))
+    (sl.l temp temp 40)
+    (set! work (-> tex width 6))
+    (or.l tex1-bits tex1-bits temp)
+    (sl.l work work 54)
+    (or.l tex1-bits tex1-bits work)
+    (add.w temp r0 (gs-reg miptbp2-1))
+    (set! (-> shader miptbp2) tex1-bits)
+    (nop)
+    (set! (-> shader alpha-reg) temp)
+    (nop)
+
+    (label shader-ready)
+    shader))
+
+;; The low byte holds the GS register. The next two bits are cleared on login.
+(defenum link-test-flags
+  ((needs-log-in 8)
+   bit-9) ;; TODO: name
+  :bit-list #t
+  :type uint32)
+
+(defmacro with-shader-login (shader remap &rest body)
+  `(when (logtest? (-> ,shader link-test) (link-test-flags needs-log-in))
+     (set! (-> ,shader link-test)
+           (logand (lognot (link-test-flags needs-log-in bit-9)) (-> ,shader link-test)))
+     ,@(if remap
+           `((set! (-> ,shader texture-id) (level-remap-texture (-> ,shader texture-id))))
+           '())
+     ,@body))
+
+(defmacro login-shader (shader remap)
+  `(with-shader-login ,shader ,remap
+     (link-texture-by-id (-> ,shader texture-id) ,shader)
+     (let ((tex (lookup-texture-by-id (-> ,shader texture-id))))
+       (if tex
+           (adgif-shader<-texture-with-update! ,shader tex)
+           (format 0 "login could not find texture ~X in shader ~X~%" (-> ,shader texture-id) ,shader))
+       tex)))
+
+;; The fast path requires both the page and its link table to be resident.
+(defmacro login-shader-fast (shader remap)
+  `(with-shader-login ,shader ,remap
+     (let ((id (-> ,shader texture-id)))
+       (when (and (nonzero? (-> id page)) (< (-> id page) (-> *texture-page-dir* length)))
+         (let ((entry (-> *texture-page-dir* entries (-> id page))))
+           (when (< (-> id index) (-> entry length))
+             (link-shader! entry id ,shader))
+           (when (< (-> id index) (-> entry page length))
+             (let ((tex (-> entry page data (-> id index))))
+               (when tex (adgif-shader<-texture-with-update! ,shader tex))
+               tex)))))))
+
+(defun adgif-shader-login ((shader adgif-shader))
+  "Remap the texture id and link the shader to the texture."
+  (login-shader shader #t))
+
+(defun adgif-shader-login-no-remap ((shader adgif-shader))
+  "Link using the original texture id."
+  (login-shader shader #f))
+
+(defun adgif-shader-login-fast ((shader adgif-shader))
+  "Remap and link a shader using only resident textures."
+  (login-shader-fast shader #t))
+
+(defun adgif-shader-login-no-remap-fast ((shader adgif-shader))
+  "Link a resident texture using its original id."
+  (login-shader-fast shader #f))
+
+(unless *debug-segment*
+  (set! adgif-shader-login adgif-shader-login-fast)
+  (set! adgif-shader-login-no-remap adgif-shader-login-no-remap-fast))
+
+(defun adgif-shader<-texture-simple! ((shader adgif-shader) (tex texture))
+  "Initialize a simple clamped texture shader, optionally filling its texture registers."
+  (set! (-> shader tex1) (new 'static 'gs-tex1 :mmag #x1 :mmin #x1))
+  (set! (-> shader tex0 tfx) 0)
+
+  (if tex (adgif-shader<-texture! shader tex))
+  (set! (-> shader clamp)
+        (new 'static 'gs-clamp :wms (gs-tex-wrap-mode clamp) :wmt (gs-tex-wrap-mode clamp)))
+  (set! (-> shader alpha) (new 'static 'gs-alpha :b #x1 :d #x1))
+  (set! (-> shader prims 1) (gs-reg tex0-1))
+  (set! (-> shader prims 3) (gs-reg tex1-1))
+  (set! (-> shader prims 5) (gs-reg miptbp1-1))
+  (set! (-> shader clamp-reg) (gs-reg clamp-1))
+  (set! (-> shader prims 9) (gs-reg alpha-1))
+  shader)
+
+(defun-debug texture-page-dir-inspect ((dir texture-page-dir) (mode symbol))
+  "Print loaded texture pages and, in verbose mode, the shader-link count for every texture."
+  (format #t "[~8x] ~A~%" dir (-> dir type))
+  (let ((pool *texture-pool*))
+    (format #t
+            "~Ttexture pool (~DK used, ~DK free)~%"
+            (/ (- (-> pool cur) (-> pool top)) 256)
+            (/ (the int (- #xa0000 (-> pool cur))) 256)))
+  (dotimes (level-idx (-> *level* length))
+    (let ((lev (-> *level* level level-idx)))
+      (if (= (-> lev status) 'active) (texture-page-size-check *texture-pool* lev #f))))
+  (format #t "~Tlength: ~D~%" (-> dir length))
+  (format #t "~Tdata[~D]: @ #x~X~%" (-> dir length) (-> dir entries))
+  (dotimes (entry-idx (-> dir length))
+    (let ((entry-page (-> dir entries entry-idx page))
+          (entry-link (-> dir entries entry-idx link)))
+      (cond
+        (entry-page
+         (format #t "~T  [~3D]   loaded ~S ~A~%" entry-idx
+                 (if entry-link "  linked" "unlinked") entry-page))
+        (else
+         (if (= mode 'full)
+           (format #t
+                   "~T  [~3D] unloaded ~S #<texture-page :length ~D>~%"
+                   entry-idx
+                   (if entry-link "  linked" "unlinked")
+                   (-> dir entries entry-idx length)))))
+      (when (and (or entry-page entry-link) mode)
+        (dotimes (tex-idx (-> dir entries entry-idx length))
+          (cond
+            ((not entry-link) (format #t "~T    [~3D]   unlinked" tex-idx))
+            ((zero? (-> entry-link tex-idx next shader)) (format #t "~T    [~3D]   UNUSED  " tex-idx))
+            (else
+             (format #t "~T    [~3D] ~3D links " tex-idx
+                     (let ((count 0)
+                           (shader (shader-link-address (-> entry-link tex-idx next))))
+                       (while (nonzero? shader)
+                         (nop)
+                         (+! count 1)
+                         (set! shader (shader-link-address (-> shader next))))
+                       count))))
+          (cond
+            ((not entry-page) (format #t " unloaded~%"))
+            ((not (-> entry-page data tex-idx)) (format #t "    empty~%"))
+            (else (format #t " ~A~%" (-> entry-page data tex-idx))))))))
+  dir)
+
+(defmethod inspect ((this texture-page-dir))
+  (declare (segment debug))
+  (texture-page-dir-inspect this #f)
+  this)
+
+(define *texture-pool* (new 'global 'texture-pool))

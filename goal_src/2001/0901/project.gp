@@ -68,4 +68,19 @@
   (library ui
     ("text-h" kernel))
   (library game
-    ("settings-h" "connect")))
+    ("settings-h" "connect"))
+  (library debug
+    ("capture" "gs" "file-io" "video-h")
+    ("memory-usage-h" "level-h"))
+  ("texture" "texture-h" "font-h" "display-h" "memory-usage-h")
+  ("main-h" "types-h" "math")
+  (library anim
+    ("mspace-h" "matrix-h"))
+  (library drawable
+    ("drawable-h" "display-h" "vector-h")
+    ("drawable-group-h" "drawable-h")
+    ("drawable-inline-array-h" "drawable-h")
+    ("draw-node-h" "drawable-inline-array-h")
+    ("drawable-tree-h" "drawable-group-h")
+    ("drawable-actor-h" "drawable-tree-h" "drawable-inline-array-h")
+    ("drawable-ambient-h" "drawable-tree-h" "drawable-inline-array-h" "text-h" "gsound-h")))

@@ -14,6 +14,22 @@
 (define *texture-enable-user-menu* (texture-enable-mask tfrag-tie pris shrub alpha water))
 (define *texture-enable-user* (texture-enable-mask))
 
+(defenum tpage-id
+  ((hud 1032)
+   (zoomer-hud 1119)
+   (gamefont 1278))
+  :type int32)
+
+;; Nonnegative modes select a single segment.
+(defenum texture-upload-mode
+  ((skip -3)
+   (common -2) ;; segments 0 and 1
+   (all -1)
+   (segment-0 0)
+   (segment-1 1)
+   (segment-2 2))
+  :type int32)
+
 (deftype texture-id (uint32)
   ((index uint16 :offset 8 :size 12)
    (page  uint16 :size 12))
@@ -28,6 +44,9 @@
 
 (deftype-extern texture-page)
 
+(defconstant MAX_COMMON_PAGES 16)
+(defconstant TEXTURE_POOL_CHUNKS 126)
+
 (deftype texture-pool (basic)
   ((top              int32 :print-as hex)
    (cur              int32 :print-as hex)
@@ -36,9 +55,9 @@
    (segment          texture-pool-segment 4 :inline #t)
    (segment-near     texture-pool-segment :inline #t :overlay-at (-> segment 0))
    (segment-common   texture-pool-segment :inline #t :overlay-at (-> segment 1))
-   (common-page      texture-page 16)
+   (common-page      texture-page MAX_COMMON_PAGES)
    (common-page-mask int32)
-   (ids              uint32 126))
+   (ids              uint32 TEXTURE_POOL_CHUNKS))
   (:documentation "Manage texture space in VRAM and keep track of the common pages.")
   (:methods
     (defmethod new ((allocation symbol) (type-to-make type)) _type_)
@@ -55,7 +74,7 @@
     (defmethod unused-17 () none)
     (defmethod unused-18 () none)
     (defmethod unused-19 () none)
-    (defmethod unload! ((this _type_) (page texture-page)) int)
+    (defmethod unload! ((this _type_) (page texture-page)) none)
     (defmethod upload-one-common! ((this _type_) (lev level)) symbol)
     (defmethod lookup-boot-common-id ((this _type_) (page-id int)) int)))
 
@@ -85,6 +104,7 @@
 
 (defun texture-mip->segment ((mip-level int) (mip-count int))
   "Keep the coarse mips in segment 0. Give the two finest their own segments if possible."
+  (declare (inline))
   (if (<= mip-count 2)
       (+ (- -1 mip-level) mip-count)
       (max 0 (- 2 mip-level))))
@@ -102,13 +122,13 @@
   (:dynamic-size #t)
   (:documentation "A page of textures split into three segments by mip level.")
   (:methods
-    (defmethod relocate ((this _type_) (heap kheap) (name (pointer uint8))) none :replace #t)
+    (defmethod relocate ((this _type_) (heap kheap) (name (pointer uint8))) _type_ :replace #t)
     (defmethod remove-from-heap ((this _type_) (heap kheap)) _type_)
     (defmethod get-leftover-block-count ((this _type_) (segments int) (extra-size int)) int)
     (defmethod unused-11 () none)
-    (defmethod relocate-dests! ((this _type_) (dest int) (segment int)) none)
-    (defmethod add-to-dma-buffer ((this _type_) (buf dma-buffer) (mode int)) int)
-    (defmethod upload-now! ((this _type_) (mode int)) none)))
+    (defmethod relocate-dests! ((this _type_) (dest uint) (segment int)) _type_)
+    (defmethod add-to-dma-buffer ((this _type_) (buf dma-buffer) (mode texture-upload-mode)) int)
+    (defmethod upload-now! ((this _type_) (mode texture-upload-mode)) int)))
 
 (deftype shader-ptr (uint32)
   ((shader uint32 :offset 8 :size 24))
@@ -116,13 +136,14 @@
 
 (deftype texture-link (structure)
   ((next shader-ptr :print-as hex))
+  (:pad-inline-arrays #f)
   (:documentation "Head of the list of shaders using one texture."))
 
 (deftype texture-page-dir-entry (structure)
   ((length int16)
    (status uint16)
    (page   texture-page)
-   (link   texture-link :print-as hex))
+   (link   (inline-array texture-link) :print-as hex))
   (:pad-inline-arrays #f)
   (:documentation "Loaded page and the shader lists for its textures."))
 
@@ -132,8 +153,8 @@
   (:inspector #f)
   (:documentation "One directory entry per texture page, indexed by page number.")
   (:methods
-    (defmethod relocate ((this _type_) (heap kheap) (name (pointer uint8))) none :replace #t)
-    (defmethod unlink-textures-in-heap! ((this _type_) (heap kheap)) int)))
+    (defmethod relocate ((this _type_) (heap kheap) (name (pointer uint8))) _type_ :replace #t)
+    (defmethod unlink-textures-in-heap! ((this _type_) (heap kheap)) none)))
 
 (deftype texture-relocate-later (basic)
   ((memcpy symbol)
@@ -157,6 +178,8 @@
    (clamp      gs-clamp :overlay-at (-> prims 6) :print-as hex)
    (clamp-reg  uint64 :overlay-at (-> prims 7))
    (alpha      gs-alpha :overlay-at (-> prims 8) :print-as hex)
+   (alpha-reg  uint32 :overlay-at (-> prims 9) :print-as nothing)
+   (miptbp2    gs-miptbp :overlay-at (-> prims 8) :print-as nothing)
    ;; Only the low byte of each address goes to the GS. Hide the links above it.
    (link-test  uint32 :overlay-at (-> prims 1))
    (texture-id texture-id :overlay-at (-> prims 3))

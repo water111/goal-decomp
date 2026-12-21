@@ -36,8 +36,10 @@
 ;; tracked in the generic-bucket-state.
 
 (defenum bucket-id
-  ((merc-tfrag-tex0      9)
+  ((tfrag-tex0           5)
+   (merc-tfrag-tex0      9)
    (generic-tfrag-tex0  10)
+   (tfrag-tex1          11)
    (merc-tfrag-tex1     15)
    (generic-tfrag-tex1  16)
    (merc-pris0          17)
@@ -46,12 +48,17 @@
    (generic-pris1       20)
    (merc-alpha-tex      21)
    (generic-alpha-tex   22)
+   (shrub-tex0          23)
+   (shrub-tex1          28)
+   (alpha-tex0          33)
+   (alpha-tex1          37)
    (merc-pris-common    42)
    (generic-pris-common 43)
    (merc-water0         44)
    (generic-water0      45)
    (merc-water1         46)
-   (generic-water1      47))
+   (generic-water1      47)
+   (common-page-tex     50))
   :type int32)
 
 (deftype dma-foreground-sink (basic)

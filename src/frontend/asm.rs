@@ -97,6 +97,8 @@ impl Asm {
             sym!("and.l") => Self::RegOrImm { immediate: Opcode::Andi, variable: Opcode::And },
             sym!("or.l") => Self::RegOrImm { immediate: Opcode::Ori, variable: Opcode::Or },
             sym!("sl.l") => Self::RegOrImm { immediate: Opcode::Dsll, variable: Opcode::Dsllv },
+            sym!("sr.l") => Self::RegOrImm { immediate: Opcode::Dsra, variable: Opcode::Dsrav },
+            sym!("plzc.w") => Self::Generic(Opcode::Plzcw),
             sym!("sl.w") => Self::RegOrImm { immediate: Opcode::Sll, variable: Opcode::Sllv },
             sym!("sr.uw") => Self::RegOrImm { immediate: Opcode::Srl, variable: Opcode::Srlv },
             sym!("sl.vw") => Self::Generic(Opcode::Psllw),
@@ -436,7 +438,18 @@ impl FileCompiler<'_> {
                 let [dst, src, rhs] = args.collect_exact(&self.goos.heap)?;
                 let (rhs, constant) = self.fold(rhs)?;
                 let op = if constant.is_some() { immediate } else { variable };
-                self.generic_asm(op, &[dst, src, rhs], form)?
+                if matches!(op, Opcode::Dsll | Opcode::Dsra | Opcode::Dsrl) {
+                    let amount = self.constant_i64(rhs)?;
+                    if !(0..64).contains(&amount) {
+                        return Err(rhs.err("shift amount out of range"));
+                    }
+                    let (op, shift) = Self::shift_immediate(op, amount as u8);
+                    let dst = self.asm_reg_dst(dst, RegKind::Gpr)?.operand();
+                    let src = self.asm_gpr_src(src)?.operand();
+                    Ir::Asm(op, [dst, src, imm(shift)].into())
+                } else {
+                    self.generic_asm(op, &[dst, src, rhs], form)?
+                }
             }
             Asm::Xor => {
                 let [dst, a, b] = args.collect_exact(&self.goos.heap)?;

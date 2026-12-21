@@ -186,12 +186,32 @@ impl<'a> FileCompiler<'a> {
     pub fn compile_file(&mut self, code: Object, name: &str) -> Result<Vec<u8>, Error> {
         self.current.function.segment = TOP_LEVEL_SEGMENT;
         let mut body = it(code);
-        let decl = self.declarations(&mut body, MAIN_SEGMENT)?;
-        if decl.inline.is_some() || decl.asm_func || decl.interrupt || decl.no_gp || decl.stack_reg {
-            return Err(code.err("only segment can be declared at file scope"));
+        let mut debug_load = true;
+        for option in self.declaration_options(&mut body)? {
+            let mut parts = it(option);
+            let key = parts.next_e(&self.goos.heap)?;
+            match key.symi_e()? {
+                sym!("segment") => self.default_segment = self.declared_segment(parts)?,
+                sym!("debug-load") => {
+                    let [value] = parts.collect_exact(&self.goos.heap)?;
+                    debug_load = value.bool_e()?;
+                }
+                _ => return Err(key.err("only segment and debug-load can be declared at file scope")),
+            }
         }
-        self.default_segment = decl.segment;
-        let result = self.compile_block(Symbol::Interned(sym!("#f")), body.p, code)?;
+
+        let mut forms = body.p;
+        if !debug_load {
+            // Guard initialization with (cond (*debug-segment* ...)).
+            let at = code.span_e()?;
+            let debug = Object::make_symbol(self.goos.st.intern("*debug-segment*"), at);
+            let cond = Object::make_symbol(sym!("cond"), at);
+            let heap = &mut self.goos.heap;
+            let clause = heap.alloc_pair_obj(debug, forms, Some(at));
+            let guard = heap.alloc_list(&[cond, clause], at);
+            forms = heap.alloc_list(&[guard], at);
+        }
+        let result = self.compile_block(Symbol::Interned(sym!("#f")), forms, code)?;
         self.move_to(IrReg::Hreg(gprr(Gpr::V0)), &result, MovePolicy::Coalesce, code)?;
         self.functions
             .push(std::mem::take(&mut self.current.function));
@@ -847,8 +867,8 @@ impl<'a> FileCompiler<'a> {
         let name = head.symi_e()?;
         if let Some(f) = self.inline_candidate(Some(base), name, self.inline_preference, form)? {
             let value = self.coerce_call_arg(f.ty, 0, value, receiver, form)?;
-            let reg = self.copy_parameter(value, receiver)?;
-            return self.inline_call(name, f, vec![reg], args, form);
+            let receiver = self.copy_parameter(value, receiver)?;
+            return self.inline_call(name, f, vec![receiver], args, form);
         }
         let (reg, ty) = self.copy_to_gpr(&value, receiver)?;
         let dispatch = Val::reg(ty, reg);
@@ -1128,6 +1148,9 @@ impl<'a> FileCompiler<'a> {
             && let Some(delta) = rhs.integer().and_then(i64::checked_neg)
             && let Ok(delta) = i16::try_from(delta)
         {
+            if delta == 0 {
+                return Ok(Test::Predicate(BranchCondition::zero(lhs, equal)));
+            }
             let diff = self.gpr_op(Opcode::Daddiu, [lhs.operand(), imm(Immediate::I16(delta))], b)?;
             return Ok(Test::Comparison(BranchCondition::zero(IrReg::VReg(diff), equal)));
         }
@@ -1428,48 +1451,78 @@ impl<'a> FileCompiler<'a> {
     fn compile_set(&mut self, mut args: ListIterator, form: Object) -> Result<Val, Error> {
         let [place, expr] = args.collect_exact(&self.goos.heap)?;
         let dest = self.compile_form(place, false)?;
-        let hreg = matches!(dest.kind, ValKind::Hreg(_));
         if !dest.is_settable() {
             return Err(place.err("expected a settable local, global, or field"));
         }
+        if let ValKind::Bits { base, field } = dest.kind {
+            return self.set_bits(*base, field, expr, form);
+        }
+        let value = if matches!(dest.kind, ValKind::Hreg(_)) {
+            self.compile_form(expr, false)?
+        } else {
+            self.assignment_value(dest.ty, expr)?
+        };
+        self.store_place(dest, value, form)
+    }
+
+    fn assignment_value(&mut self, ty: TypeSpecId, expr: Object) -> Result<Val, Error> {
         let value = self.compile_form(expr, false)?;
-        // #f is a null reference. Hardware registers take any value.
+        // #f is a null reference.
         let null = matches!(value.kind, ValKind::Symbol(sym!("#f")))
-            && (self.value_type(dest.ty)?.is_none() || self.is_address(dest.ty)?);
-        if !hreg && !null && !self.assignment_matches(dest.ty, value.ty)? {
+            && (self.value_type(ty)?.is_none() || self.is_address(ty)?);
+        if !null && !self.assignment_matches(ty, value.ty)? {
             return Err(expr.err(format!(
                 "cannot assign {} to {}",
                 self.specs.format(value.ty, &self.goos.st),
-                self.specs.format(dest.ty, &self.goos.st)
+                self.specs.format(ty, &self.goos.st)
             )));
         }
-        self.store_place(dest, value, form)
+        Ok(value)
+    }
+
+    fn set_bits(
+        &mut self,
+        mut base: Val,
+        mut field: BitField,
+        expr: Object,
+        form: Object,
+    ) -> Result<Val, Error> {
+        // A nested field is a slice of the same word.
+        while let ValKind::Bits { base: parent, field: outer } = base.kind {
+            if field.offset + field.size > outer.size {
+                return Err(form.err("field extends past the enclosing bit-field"));
+            }
+            field.offset += outer.offset;
+            base = *parent;
+        }
+        if self.memory_layout(base.ty)?.size() > 8 {
+            return Err(form.err("128-bit field assignment is not implemented"));
+        }
+        // Preserve the other bits before evaluating the right hand side.
+        let old = self.to_vreg(&base, RegKind::Gpr, form)?;
+        let mask = (u64::MAX >> (64 - field.size)) << field.offset;
+        let clear = self.new_integer(!mask as i64, form)?;
+        let kept = self.gpr_op(Opcode::And, [VReg(old), VReg(clear)], form)?;
+        let value = self.assignment_value(field.ty, expr)?;
+        let updated = match value.integer() {
+            Some(0) => self.gpr_op(Opcode::Or, [VReg(kept), gpr(Gpr::R0)], form)?,
+            Some(n) => {
+                let bits = ((n as u64) << field.offset) & mask;
+                self.merge_constant_bits(bits, Some(kept), form)?
+            }
+            None => {
+                let src = self.to_vreg(&value, RegKind::Gpr, form)?;
+                let bits = self.place_bits(src, &field, form)?;
+                self.gpr_op(Opcode::Or, [VReg(kept), VReg(bits)], form)?
+            }
+        };
+        // GOALENV: setting a field returns the entire bit-field object.
+        let ty = base.ty;
+        self.store_place(base, Val::reg(ty, updated), form)
     }
 
     fn store_place(&mut self, dest: Val, value: Val, form: Object) -> Result<Val, Error> {
         match dest.kind {
-            ValKind::Bits { base, field } => {
-                if self.memory_layout(base.ty)?.size() > 8 {
-                    return Err(form.err("128-bit field assignment is not implemented"));
-                }
-                let old = self.to_vreg(&base, RegKind::Gpr, form)?;
-                let mask = (u64::MAX >> (64 - field.size)) << field.offset;
-                let clear = self.new_integer(!mask as i64, form)?;
-                let kept = self.gpr_op(Opcode::And, [VReg(old), VReg(clear)], form)?;
-                let (updated, result) = if let Some(n) = value.integer() {
-                    let bits = ((n as u64) << field.offset) & mask;
-                    let updated = self.merge_constant_bits(bits, Some(kept), form)?;
-                    (updated, Val::new(dest.ty, value.kind))
-                } else {
-                    let src = self.to_vreg(&value, RegKind::Gpr, form)?;
-                    let bits = self.place_bits(src, &field, form)?;
-                    let updated = self.gpr_op(Opcode::Or, [VReg(kept), VReg(bits)], form)?;
-                    (updated, Val::reg(dest.ty, src))
-                };
-                let ty = base.ty;
-                self.store_place(*base, Val::reg(ty, updated), form)?;
-                Ok(result)
-            }
             ValKind::Hreg(ref reg) => {
                 self.move_to(IrReg::Hreg(reg.clone()), &value, MovePolicy::Coalesce, form)?;
                 Ok(dest)
@@ -2297,6 +2350,28 @@ impl<'a> FileCompiler<'a> {
         self.call_values(target, vec![owner, slot, implementation], form, statement_position)
     }
 
+    fn declaration_options(&self, args: &mut ListIterator) -> Result<Vec<Object>, Error> {
+        let mut result = Vec::new();
+        let heap = &self.goos.heap;
+        while let Value::Pair(body) = args.p.value
+            && let Value::Pair(first) = heap.pairs.get(body).car.value
+            && heap.pairs.get(first).car.symi_e().ok() == Some(sym!("declare"))
+        {
+            args.next_e(heap)?;
+            let mut options = it(heap.pairs.get(first).cdr);
+            while let Some(option) = options.next(heap) {
+                result.push(option?);
+            }
+        }
+        Ok(result)
+    }
+
+    fn declared_segment(&self, mut parts: ListIterator) -> Result<usize, Error> {
+        let [name] = parts.collect_exact(&self.goos.heap)?;
+        let segment = self.goos.st.lookup(name.symi_e()?);
+        segment_idx_from_nickname(segment).ok_or_else(|| name.err("unknown segment"))
+    }
+
     fn declarations(
         &self,
         args: &mut ListIterator,
@@ -2306,48 +2381,37 @@ impl<'a> FileCompiler<'a> {
             segment,
             ..Default::default()
         };
-        let heap = &self.goos.heap;
-        while let Value::Pair(body) = args.p.value
-            && let Value::Pair(first) = heap.pairs.get(body).car.value
-            && heap.pairs.get(first).car.symi_e().ok() == Some(sym!("declare"))
-        {
-            args.next_e(heap)?;
-            let mut options = it(heap.pairs.get(first).cdr);
-            while let Some(option) = options.next(heap) {
-                let mut parts = it(option?);
-                let key = parts.next_e(heap)?;
-                let flag = match key.symi_e()? {
-                    sym!("segment") => {
-                        let [name] = parts.collect_exact(heap)?;
-                        let segment = self.goos.st.lookup(name.symi_e()?);
-                        declarations.segment = segment_idx_from_nickname(segment)
-                            .ok_or_else(|| name.err("unknown segment"))?;
-                        continue;
-                    }
-                    sym!("inline") | sym!("allow-inline") => {
-                        parts.ended_e()?;
-                        if declarations.inline.is_some() {
-                            return Err(key.err("duplicate inline declaration"));
-                        }
-                        declarations.inline = Some(if key.symi_e()? == sym!("inline") {
-                            InlineMode::Preferred
-                        } else {
-                            InlineMode::Allowed
-                        });
-                        continue;
-                    }
-                    sym!("asm-func") => &mut declarations.asm_func,
-                    sym!("interrupt-func") => &mut declarations.interrupt,
-                    sym!("no-gp") => &mut declarations.no_gp,
-                    sym!("stack-reg") => &mut declarations.stack_reg,
-                    _ => return Err(key.err("unsupported declaration")),
-                };
-                parts.ended_e()?;
-                if *flag {
-                    return Err(key.err("duplicate lambda declaration"));
+        for option in self.declaration_options(args)? {
+            let mut parts = it(option);
+            let key = parts.next_e(&self.goos.heap)?;
+            let flag = match key.symi_e()? {
+                sym!("segment") => {
+                    declarations.segment = self.declared_segment(parts)?;
+                    continue;
                 }
-                *flag = true;
+                sym!("inline") | sym!("allow-inline") => {
+                    parts.ended_e()?;
+                    if declarations.inline.is_some() {
+                        return Err(key.err("duplicate inline declaration"));
+                    }
+                    declarations.inline = Some(if key.symi_e()? == sym!("inline") {
+                        InlineMode::Preferred
+                    } else {
+                        InlineMode::Allowed
+                    });
+                    continue;
+                }
+                sym!("asm-func") => &mut declarations.asm_func,
+                sym!("interrupt-func") => &mut declarations.interrupt,
+                sym!("no-gp") => &mut declarations.no_gp,
+                sym!("stack-reg") => &mut declarations.stack_reg,
+                _ => return Err(key.err("unsupported declaration")),
+            };
+            parts.ended_e()?;
+            if *flag {
+                return Err(key.err("duplicate lambda declaration"));
             }
+            *flag = true;
         }
         Ok(declarations)
     }
@@ -2442,13 +2506,13 @@ impl<'a> FileCompiler<'a> {
         Ok(Binding::Stack(slot))
     }
 
-    fn copy_parameter(&mut self, value: Val, arg: Object) -> Result<VRegId, Error> {
+    fn copy_parameter(&mut self, value: Val, arg: Object) -> Result<(VRegId, TypeSpecId), Error> {
         if self.value_type(value.ty)?.is_some_and(|v| v.fpr) {
             let dst = self.new_reg(RegKind::Fpr);
             self.move_to(IrReg::VReg(dst), &value, MovePolicy::Coalesce, arg)?;
-            Ok(dst)
+            Ok((dst, value.ty))
         } else {
-            Ok(self.copy_to_gpr(&value, arg)?.0)
+            self.copy_to_gpr(&value, arg)
         }
     }
 
@@ -2474,16 +2538,11 @@ impl<'a> FileCompiler<'a> {
                 Some(expected) => self.coerce_argument(i, expected, value, arg, form)?,
                 None => value,
             };
-            let arg_ty = value.ty;
-            let dst = if stack {
-                self.to_reg(&value, arg)?
-            } else {
-                self.copy_parameter(value, arg)?
-            };
-            let ty = ty.unwrap_or(arg_ty);
+            let ty = ty.unwrap_or(value.ty);
             let binding = if stack {
-                self.bind_stack(ty, Val::reg(arg_ty, dst), arg)?
+                self.bind_stack(ty, value, arg)?
             } else {
+                let (dst, _) = self.copy_parameter(value, arg)?;
                 Binding::Register(IrReg::VReg(dst))
             };
             scope.insert(name, (binding, ty));

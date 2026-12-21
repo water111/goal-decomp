@@ -1,0 +1,5 @@
+(deftype drawable-inline-array (drawable)
+  ((length int16 :offset 6))
+  (:documentation
+   "Drawables with inline storage of children.
+    All derived classes should define an inline data array."))

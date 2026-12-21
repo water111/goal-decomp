@@ -161,16 +161,20 @@ impl FileCompiler<'_> {
             self.asm(Opcode::Addiu, [VReg(dst), zero(), imm(I16(x))], form)
         } else if let Ok(x) = u16::try_from(n) {
             self.asm(Opcode::Ori, [VReg(dst), zero(), imm(U16(x))], form)
-        } else if let Ok(x) = i32::try_from(n) {
-            self.asm(Opcode::Lui, [VReg(dst), imm(I16((x >> 16) as i16))], form)?;
-            if x as u16 == 0 {
+        } else if i32::try_from(n).is_ok() || (u32::try_from(n).is_ok() && n as u16 == 0) {
+            let hi = (n >> 16) as u16;
+            let lo = n as u16;
+            if hi <= i16::MAX as u16 {
+                self.asm(Opcode::Lui, [VReg(dst), imm(I16(hi as i16))], form)?;
+            } else {
+                // BUG: Original GOAL zero-extends even negative constants that don't fit in i16.
+                self.asm(Opcode::Ori, [VReg(dst), zero(), imm(U16(hi))], form)?;
+                self.asm(Opcode::Dsll, [VReg(dst), VReg(dst), imm(ShiftAmount(16))], form)?;
+            }
+            if lo == 0 {
                 return Ok(());
             }
-            self.asm(Opcode::Ori, [VReg(dst), VReg(dst), imm(U16(x as u16))], form)
-        } else if u32::try_from(n).is_ok() && n as u16 == 0 {
-            // LUI would sign-extend bit 31.
-            self.asm(Opcode::Ori, [VReg(dst), zero(), imm(U16((n >> 16) as u16))], form)?;
-            self.asm(Opcode::Dsll, [VReg(dst), VReg(dst), imm(ShiftAmount(16))], form)
+            self.asm(Opcode::Ori, [VReg(dst), VReg(dst), imm(U16(lo))], form)
         } else if n as u32 == 0 {
             self.load_integer(dst, n >> 32, form)?;
             self.asm(Opcode::Dsll32, [VReg(dst), VReg(dst), imm(ShiftAmount(0))], form)
@@ -186,22 +190,6 @@ impl FileCompiler<'_> {
         form: Object,
     ) -> Result<VRegId, Error> {
         self.gpr_op(Opcode::Daddu, [a, b], form)
-    }
-
-    fn add_displacement(
-        &mut self,
-        base: AsmOperand,
-        offset: i64,
-        form: Object,
-    ) -> Result<VRegId, Error> {
-        if offset == 0 {
-            return self.add_gpr(gpr(Gpr::R0), base, form);
-        }
-        if let Ok(n) = i16::try_from(offset) {
-            return self.gpr_op(Opcode::Daddiu, [base, imm(Immediate::I16(n))], form);
-        }
-        let reg = self.new_integer(offset, form)?;
-        self.add_gpr(VReg(reg), base, form)
     }
 
     pub(super) fn scaled_index(&mut self, index: &Val, scale: i32, form: Object) -> Result<VRegId, Error> {
@@ -243,10 +231,24 @@ impl FileCompiler<'_> {
         constant: Option<i64>,
         form: Object,
     ) -> Result<IrReg, Error> {
-        let mut result = self.to_gpr(terms.next().unwrap(), form)?;
-        if let Some(n) = constant {
-            result = IrReg::VReg(self.add_displacement(result.operand(), n, form)?);
-        }
+        let first = terms.next().unwrap();
+        let mut result = match constant {
+            None => self.to_gpr(first, form)?,
+            Some(0) => {
+                let base = self.to_gpr(first, form)?;
+                IrReg::VReg(self.add_gpr(gpr(Gpr::R0), base.operand(), form)?)
+            }
+            Some(n) if let Ok(offset) = i16::try_from(n) => {
+                let base = self.to_gpr(first, form)?;
+                let args = [base.operand(), imm(Immediate::I16(offset))];
+                IrReg::VReg(self.gpr_op(Opcode::Daddiu, args, form)?)
+            }
+            Some(n) => {
+                let reg = self.new_integer(n, form)?;
+                let base = self.to_gpr(first, form)?;
+                IrReg::VReg(self.add_gpr(VReg(reg), base.operand(), form)?)
+            }
+        };
         for term in terms {
             let rhs = self.to_gpr(term, form)?;
             result = IrReg::VReg(self.add_gpr(result.operand(), rhs.operand(), form)?);

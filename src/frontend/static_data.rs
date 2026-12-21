@@ -717,8 +717,8 @@ impl FileCompiler<'_> {
                 self.merge_constant_bits(bits, reg, form).map(VReg)
             }
         };
-        let lo = half(bits as u64, regs[0])?;
         let hi = half((bits >> 64) as u64, regs[1])?;
+        let lo = half(bits as u64, regs[0])?;
         let dst = self.current.function.new_reg(VRegDef {
             layout: MemoryLayout::QUADWORD,
             ..VRegDef::new(RegKind::Gpr)
