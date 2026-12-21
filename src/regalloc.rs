@@ -65,6 +65,7 @@ pub struct BasicBlock {
 pub struct RegisterAllocationInput<'a> {
     pub instructions: &'a [RaInstruction],
     pub vregs: &'a [VRegDef],
+    pub reservations: &'a [(IrReg, Range<usize>)],
     pub blocks: &'a [BasicBlock],
 }
 
@@ -529,6 +530,13 @@ fn find_values(
         list.len() - 1
     };
 
+    // Even a reservation with no reads or writes needs a color.
+    for (reg, _) in input.reservations {
+        if let IrReg::VReg(id) = reg {
+            new_value(RegIndex::from(*id), None);
+        }
+    }
+
     // Number definitions in layout order, independent of the walk.
     for (j, op) in input.instructions.iter().enumerate() {
         if let Some(reg) = op.dst.as_ref().and_then(RegIndex::from_ir).filter(track) {
@@ -626,6 +634,7 @@ struct NodeInfo<'a> {
     instructions: Vec<InstrNodes>,
     /// the virtual register each web belongs to
     web_regs: Vec<VRegId>,
+    reservations: Vec<(Node, Range<usize>)>,
     vregs: &'a [VRegDef],
     exits: Vec<Vec<Node>>,
 }
@@ -704,8 +713,18 @@ fn build_nodes<'a>(
         .iter()
         .map(|live| live.iter().map(|&(reg, value)| nodes[reg.index()][value]).collect())
         .collect();
+    let mut reservations = Vec::new();
+    for (reg, scope) in input.reservations {
+        let node = match reg {
+            IrReg::VReg(id) => nodes[RegIndex::from(*id).index()][0],
+            IrReg::Hreg(reg) if let Some(id) = hw(reg) => Node::from_reg(id),
+            _ => continue,
+        };
+        reservations.push((node, scope.clone()));
+    }
     NodeInfo {
         instructions,
+        reservations,
         web_regs,
         vregs: input.vregs,
         exits,
@@ -776,6 +795,7 @@ fn build_graph(
 ) -> InterferenceGraph {
     let mut graph = InterferenceGraph::new(nodes.web_regs.len());
     let mut live = BitSet::<Node>::new(graph.len());
+    let mut occupied = BitSet::<Node>::new(graph.len());
 
     for (i, block) in input.blocks.iter().enumerate() {
         let block_flow = &block_flows[i];
@@ -813,6 +833,24 @@ fn build_graph(
             }
             if let RaInstructionKind::Call { args } = input.instructions[instr_idx].kind {
                 live.data[0] |= alloc.call_inputs[args as usize];
+            }
+
+            // Lexical reservations conflict with each other and with all
+            // live inputs, outputs and clobbers, even across jumps.
+            if !nodes.reservations.is_empty() {
+                occupied.copy_from(&live);
+                if let Some(dst) = instr.dst {
+                    occupied.set(dst);
+                }
+                if let RaInstructionKind::Call { .. } = input.instructions[instr_idx].kind {
+                    occupied.data[0] |= alloc.call_clobbers;
+                }
+                for (node, scope) in &nodes.reservations {
+                    if scope.contains(&instr_idx) {
+                        graph.add_def(*node, &occupied, 0);
+                        occupied.set(*node);
+                    }
+                }
             }
         }
     }

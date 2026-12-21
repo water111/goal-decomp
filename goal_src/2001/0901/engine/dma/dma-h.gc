@@ -188,7 +188,7 @@
    (flg  uint8 :size 1))
   (:documentation "control VIF unpacking format."))
 
-(defenum vif-cmd
+(defenum vif-tag-type
   ((nop          #x00)
    (stcycl       #x01)
    (offset       #x02)
@@ -228,11 +228,15 @@
 (deftype vif-tag (uint32)
   ((imm uint16 :print-as hex)
    (num uint8)
-   (cmd vif-cmd :size 7 :print-as hex)
+   (cmd vif-tag-type :size 7 :print-as hex)
    (msk uint8 :overlay-at 28 :size 1)
    (irq uint8 :size 1))
   (:inspector #t)
   (:documentation "VIF command."))
+
+(defconstant VIF1_DMA_BANK (the dma-bank-vif #x10009000))
+(defconstant SPR_FROM_BANK (the dma-bank-spr #x1000d000))
+(defconstant SPR_TO_BANK (the dma-bank-spr #x1000d400))
 
 ;; DMA synchronization
 

@@ -83,6 +83,7 @@ fn check(text: &str) {
     let input = RegisterAllocationInput {
         instructions: &instructions,
         vregs: &vregs,
+        reservations: &[],
         blocks: &blocks,
     };
     let result = allocate_registers(&input, &RegisterAllocator::new(&default_regmap())).unwrap();

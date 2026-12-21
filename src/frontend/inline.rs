@@ -164,7 +164,7 @@ impl FileCompiler<'_> {
         }
         // The inline return register takes the place of v0, even for (none).
         let reg = self.new_gpr_for_type(ret)?;
-        self.move_to(IrReg::VReg(reg), value, MovePolicy::Coalesce, form)?;
+        self.move_to(IrReg::VReg(reg), &value, MovePolicy::Coalesce, form)?;
         if self.specs.get(ret).base == sym!("none") {
             return Ok(self.none());
         }

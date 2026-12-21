@@ -2,6 +2,7 @@
 //! storage, before adding the tag used by a GOAL reference.
 use super::*;
 use crate::ir::DataLink;
+use crate::scheme_object::StringId;
 use crate::type_system::{
     BASIC_TAG_OFFSET, BitFieldType, OBJECT_METHOD_COUNT, PAIR_TAG_OFFSET, POINTER_SIZE, Type,
 };
@@ -81,7 +82,7 @@ impl FileCompiler<'_> {
 
     fn data_segment(&self) -> usize {
         match self.current.function.segment {
-            TOP_LEVEL_SEGMENT => MAIN_SEGMENT,
+            TOP_LEVEL_SEGMENT => self.default_segment,
             segment => segment,
         }
     }
@@ -135,7 +136,7 @@ impl FileCompiler<'_> {
                 data
             }
         };
-        Ok(Val::new(ty, ValKind::Static(Box::new(data))))
+        Ok(self.add_static(ty, data))
     }
 
     fn static_structure(
@@ -328,9 +329,8 @@ impl FileCompiler<'_> {
                 let ty = self.defs.lookup_type(&self.goos.st, id, at)?;
                 type_link(ty, form)?
             }
-            ValKind::Static(_) | ValKind::String(_) => {
-                DataLink::Pointer(Address::Data(self.static_id(value, form)?))
-            }
+            ValKind::Static(id) => DataLink::Pointer(Address::Data(id)),
+            ValKind::String(id) => DataLink::Pointer(Address::Data(self.string_id(id, form)?)),
             _ => return Err(form.err("expected a static reference")),
         };
         if !matches!(link, DataLink::Symbol(sym!("#f")))
@@ -346,11 +346,7 @@ impl FileCompiler<'_> {
     }
 
     // Literal strings are shared by segment. An explicit new gets its own storage.
-    fn string_data(
-        &mut self,
-        id: crate::scheme_object::StringId,
-        form: Object,
-    ) -> Result<StaticData, Error> {
+    fn string_data(&mut self, id: StringId, form: Object) -> Result<StaticData, Error> {
         let text = self.goos.heap.strings.get(id);
         let mut data =
             StaticData::new(self.data_segment(), BASIC_TAG_OFFSET, 9 + text.len() as u32, form)?;
@@ -360,23 +356,22 @@ impl FileCompiler<'_> {
         Ok(data)
     }
 
-    pub(super) fn static_id(&mut self, value: Val, form: Object) -> Result<usize, Error> {
-        let segment = self.data_segment();
-        let data = match value.kind {
-            ValKind::Static(obj) => *obj,
-            ValKind::String(id) => {
-                let text = self.goos.heap.strings.get(id);
-                let key = (segment, text.clone());
-                if let Some(&id) = self.strings.get(&key) {
-                    return Ok(id);
-                }
-                self.strings.insert(key, self.objects.len());
-                self.string_data(id, form)?
-            }
-            _ => unreachable!(),
-        };
+    fn add_static(&mut self, ty: TypeSpecId, data: StaticData) -> Val {
         let id = self.objects.len();
         self.objects.push(data);
+        Val::new(ty, ValKind::Static(id))
+    }
+
+    pub(super) fn string_id(&mut self, string: StringId, form: Object) -> Result<usize, Error> {
+        let text = self.goos.heap.strings.get(string);
+        let key = (self.data_segment(), text.clone());
+        if let Some(&id) = self.strings.get(&key) {
+            return Ok(id);
+        }
+        let data = self.string_data(string, form)?;
+        let id = self.objects.len();
+        self.objects.push(data);
+        self.strings.insert(key, id);
         Ok(id)
     }
 
@@ -459,7 +454,7 @@ impl FileCompiler<'_> {
             (data, start)
         };
         self.write_elements(&mut data, start, array, inline, layout.stride, form)?;
-        Ok(Val::new(ty, ValKind::Static(Box::new(data))))
+        Ok(self.add_static(ty, data))
     }
 
     fn write_elements(
@@ -491,7 +486,8 @@ impl FileCompiler<'_> {
         let object = self.ty("object");
         self.write_reference(&mut data, 0, object, first, form)?;
         self.write_reference(&mut data, 4, object, rest, form)?;
-        Ok(self.simple_val("pair", ValKind::Static(Box::new(data))))
+        let ty = self.ty("pair");
+        Ok(self.add_static(ty, data))
     }
 
     pub(super) fn quoted_value(&mut self, mut form: Object, depth: usize) -> Result<Val, Error> {
@@ -602,19 +598,17 @@ impl FileCompiler<'_> {
             if !numeric && !null && !self.typespec_matches(f.ty, value.ty)? {
                 return Err(arg.err("incompatible bit-field initializer"));
             }
-            let shift = f.offset % 64;
-            if shift + f.size > 64 {
-                return Err(arg.err("runtime bit-field crosses a 64-bit boundary"));
+            // Combine preceding constants before adding this runtime field.
+            let index = (f.offset / 64) as usize;
+            let half = &mut regs[index];
+            let start = index * 64;
+            let pending = (constant >> start) as u64;
+            if pending != 0 {
+                *half = Some(self.merge_constant_bits(pending, *half, arg)?);
+                constant &= !((u64::MAX as u128) << start);
             }
-            let mut src = self.to_vreg(value, RegKind::Gpr, arg)?;
-            // Shift out unwanted high bits, then place the field in its half.
-            if f.size < 64 {
-                src = self.shift_gpr(src, Opcode::Dsll, (64 - f.size) as u8, arg)?;
-            }
-            if shift + f.size < 64 {
-                src = self.shift_gpr(src, Opcode::Dsrl, (64 - shift - f.size) as u8, arg)?;
-            }
-            let half = &mut regs[(f.offset / 64) as usize];
+            let src = self.to_vreg(&value, RegKind::Gpr, arg)?;
+            let src = self.place_bits(src, f, arg)?;
             *half = Some(self.merge_bits(*half, src, arg)?);
         }
         if bits.base.size == 16 {
@@ -625,7 +619,7 @@ impl FileCompiler<'_> {
             return Ok(Val::reg(ty, reg));
         }
         if regs[0].is_some() {
-            let mut reg = self.bit_half(constant as u64, regs[0], form)?;
+            let mut reg = self.merge_constant_bits(constant as u64, regs[0], form)?;
             if bits.base.sign_extend && bits.base.size < 8 {
                 let shift = 64 - bits.base.size * 8;
                 reg = self.shift_gpr(reg, Opcode::Dsll, shift, form)?;
@@ -642,6 +636,26 @@ impl FileCompiler<'_> {
         Ok(Val::new(ty, ValKind::Constant(Constant::Int(value))))
     }
 
+    pub(super) fn place_bits(
+        &mut self,
+        mut src: VRegId,
+        field: &BitField,
+        form: Object,
+    ) -> Result<VRegId, Error> {
+        let end = field.offset % 64 + field.size;
+        if end > 64 {
+            return Err(form.err("runtime bit-field crosses a 64-bit boundary"));
+        }
+        // Shift out unwanted high bits, then place the field in its half.
+        if field.size < 64 {
+            src = self.shift_gpr(src, Opcode::Dsll, (64 - field.size) as u8, form)?;
+        }
+        if end < 64 {
+            src = self.shift_gpr(src, Opcode::Dsrl, (64 - end) as u8, form)?;
+        }
+        Ok(src)
+    }
+
     fn merge_bits(
         &mut self,
         prev: Option<VRegId>,
@@ -652,11 +666,19 @@ impl FileCompiler<'_> {
         self.gpr_op(Opcode::Or, [VReg(prev), VReg(src)], form)
     }
 
-    fn bit_half(&mut self, bits: u64, reg: Option<VRegId>, form: Object) -> Result<VRegId, Error> {
-        if bits == 0
-            && let Some(reg) = reg
-        {
-            return Ok(reg);
+    pub(super) fn merge_constant_bits(
+        &mut self,
+        bits: u64,
+        reg: Option<VRegId>,
+        form: Object,
+    ) -> Result<VRegId, Error> {
+        if let Some(reg) = reg {
+            if bits == 0 {
+                return Ok(reg);
+            }
+            if let Ok(n) = u16::try_from(bits) {
+                return self.gpr_op(Opcode::Ori, [VReg(reg), imm(Immediate::U16(n))], form);
+            }
         }
         let constant = self.new_integer(bits as i64, form)?;
         self.merge_bits(reg, constant, form)
@@ -668,13 +690,20 @@ impl FileCompiler<'_> {
         regs: [Option<VRegId>; 2],
         form: Object,
     ) -> Result<VRegId, Error> {
-        let lo = self.bit_half(bits as u64, regs[0], form)?;
-        let hi = self.bit_half((bits >> 64) as u64, regs[1], form)?;
+        let mut half = |bits, reg: Option<VRegId>| {
+            if bits == 0 && reg.is_none() {
+                Ok(gpr(Gpr::R0))
+            } else {
+                self.merge_constant_bits(bits, reg, form).map(VReg)
+            }
+        };
+        let lo = half(bits as u64, regs[0])?;
+        let hi = half((bits >> 64) as u64, regs[1])?;
         let dst = self.current.function.new_reg(VRegDef {
             layout: MemoryLayout::QUADWORD,
             ..VRegDef::new(RegKind::Gpr)
         });
-        self.asm(Opcode::Pcpyld, [VReg(dst), VReg(hi), VReg(lo)], form)?;
+        self.asm(Opcode::Pcpyld, [VReg(dst), hi, lo], form)?;
         Ok(dst)
     }
 }

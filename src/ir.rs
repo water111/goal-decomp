@@ -195,6 +195,8 @@ pub struct Function {
     pub name: Option<SymId>,
     pub regs: Vec<VRegDef>,
     pub code: Vec<Ir>,
+    /// Registers reserved by rlet over a range of IR instructions.
+    pub reservations: Vec<(IrReg, std::ops::Range<usize>)>,
     labels: Vec<Option<usize>>,
 }
 
@@ -233,7 +235,10 @@ impl Function {
         Ok(StackSlot { offset, layout })
     }
 
-    pub fn remap_labels(&mut self, positions: &[usize]) {
+    pub fn remap_positions(&mut self, positions: &[usize]) {
+        for (_, scope) in &mut self.reservations {
+            *scope = positions[scope.start]..positions[scope.end];
+        }
         for pos in self.labels.iter_mut().flatten() {
             *pos = positions[*pos];
         }

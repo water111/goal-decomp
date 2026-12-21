@@ -612,6 +612,7 @@ impl Codegen {
             let input = RegisterAllocationInput {
                 instructions: &instructions,
                 vregs: &function.regs,
+                reservations: &function.reservations,
                 blocks: &blocks,
             };
             let result = allocate_registers(&input, &self.alloc)?;
@@ -741,7 +742,7 @@ impl Codegen {
             }
         }
         positions.push(function.code.len());
-        function.remap_labels(&positions);
+        function.remap_positions(&positions);
         Ok(instructions)
     }
 
@@ -947,6 +948,16 @@ impl Codegen {
             .iter_mut()
             .map(|s| SegmentBuilder::new(s, st))
             .collect();
+        // Integer literals enter the pool in source order. Floats enter as we
+        // emit code, in reverse function order. This matters on hash collisions.
+        for function in functions.iter() {
+            let pool = &mut segments[function.segment].integers;
+            for ir in &function.code {
+                if let Ir::Integer(_, value) = ir {
+                    pool.insert(value, Vec::new());
+                }
+            }
+        }
         for (i, function) in functions.iter_mut().enumerate().rev() {
             let segment = function.segment;
             entries[i] = (segment, self.function(&mut segments[segment], function)?);

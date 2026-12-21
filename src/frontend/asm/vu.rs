@@ -111,7 +111,7 @@ impl FileCompiler<'_> {
                 ) {
                     return Err(src.err("a CPU to VU move writes all four components"));
                 }
-                let src = self.to_gpr(value, src)?;
+                let src = self.to_gpr(&value, src)?;
                 self.emit(Ir::copy(IrReg::Hreg(Register::Vf(dst)), src), form)
             }
         }

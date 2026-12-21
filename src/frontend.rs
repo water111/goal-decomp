@@ -26,7 +26,7 @@ use crate::type_system::{
     Array, BitField, POINTER_SIZE, STRUCTURE_ALIGNMENT, Type, TypeKind, TypeSpecId, TypeSpecTable, ValueType,
 };
 use crate::val::{
-    Constant, Index, InlineFunction, InlineMode, Lambda, LambdaDeclarations, LambdaParameters, Val, ValKind,
+    Constant, InlineFunction, InlineMode, Lambda, LambdaDeclarations, LambdaParameters, Val, ValKind,
 };
 use constant::Arithmetic;
 use registers::Access;
@@ -143,6 +143,7 @@ pub(crate) struct FileCompiler<'a> {
     pub specs: &'a mut TypeSpecTable,
     pub defs: DefinitionContext<'a>,
     codegen: &'a Codegen,
+    default_segment: usize,
     current: FunctionEnv,
     functions: Vec<Function>,
     objects: Vec<StaticData>,
@@ -168,6 +169,7 @@ impl<'a> FileCompiler<'a> {
             specs,
             defs,
             codegen,
+            default_segment: MAIN_SEGMENT,
             current: FunctionEnv::default(),
             functions: Vec::new(),
             objects: Vec::new(),
@@ -183,8 +185,14 @@ impl<'a> FileCompiler<'a> {
 
     pub fn compile_file(&mut self, code: Object, name: &str) -> Result<Vec<u8>, Error> {
         self.current.function.segment = TOP_LEVEL_SEGMENT;
-        let result = self.compile_block(Symbol::Interned(sym!("#f")), code, code)?;
-        self.move_to(IrReg::Hreg(gprr(Gpr::V0)), result, MovePolicy::Coalesce, code)?;
+        let mut body = it(code);
+        let decl = self.declarations(&mut body, MAIN_SEGMENT)?;
+        if decl.inline.is_some() || decl.asm_func || decl.no_gp || decl.stack_reg {
+            return Err(code.err("only segment can be declared at file scope"));
+        }
+        self.default_segment = decl.segment;
+        let result = self.compile_block(Symbol::Interned(sym!("#f")), body.p, code)?;
+        self.move_to(IrReg::Hreg(gprr(Gpr::V0)), &result, MovePolicy::Coalesce, code)?;
         self.functions
             .push(std::mem::take(&mut self.current.function));
         self.codegen.generate(name, &self.goos.st, &mut self.functions, &self.objects)
@@ -214,11 +222,18 @@ impl<'a> FileCompiler<'a> {
 
     fn compile_body(&mut self, body: Object, statement_position: bool) -> Result<Val, Error> {
         let mut forms = it(body);
-        let mut result = self.none();
         while let Some(form) = forms.next(&self.goos.heap) {
-            result = self.compile_form(form?, statement_position || !forms.ended())?;
+            let form = form?;
+            let discard = statement_position || !forms.ended();
+            let result = self.compile_form(form, discard)?;
+            if !discard {
+                return Ok(result);
+            }
+            if !matches!(result.kind, ValKind::None | ValKind::Hreg(_)) {
+                self.to_reg(&result, form)?;
+            }
         }
-        Ok(result)
+        Ok(self.none())
     }
 
     /// Compile a form: constants are folded, and anything else is compiled from its expansion.
@@ -278,11 +293,11 @@ impl<'a> FileCompiler<'a> {
                 return Ok(base);
             }
 
-            let base = self.to_reg(base, form)?;
+            let base = self.to_reg(&base, form)?;
             let init = self.inline_constructor(name, form)?;
             for i in 0..length {
                 let element = Val::reg(ty, base);
-                let addr = if i == 0 { element.kind } else { element.displaced((i * stride) as i32) };
+                let addr = if i == 0 { element.kind } else { element.displaced((i * stride) as i64) };
                 if let Some(f) = &init {
                     let args = it(Object::empty_list());
                     self.call_inline_constructor(f.clone(), Val::new(ty, addr), args, form)?;
@@ -311,7 +326,7 @@ impl<'a> FileCompiler<'a> {
             }
             None => {
                 let scale = i32::try_from(stride).map_err(|_| count.err("array stride out of range"))?;
-                Val::reg(int, self.scaled_index(size, scale, form)?)
+                Val::reg(int, self.scaled_index(&size, scale, form)?)
             }
         };
         let mut result = self.call_values(malloc, vec![heap, size], form, false)?;
@@ -505,7 +520,7 @@ impl<'a> FileCompiler<'a> {
             sym!("deftype") => self.deftype(args).map(|()| self.none()),
             sym!("deftype-extern") => self.deftype_extern(args).map(|()| self.none()),
             sym!("defun-extern") => self.defun_extern(args).map(|()| self.none()),
-            sym!("defmethod") => self.defmethod(args, form, MAIN_SEGMENT, statement_position),
+            sym!("defmethod") => self.defmethod(args, form, self.default_segment, statement_position),
             sym!("defenum") => self.defenum(args).map(|()| self.none()),
             sym!("define-extern") | sym!("defconstant") | sym!("defmacro") => {
                 self.define_name(op, args, at).map(|()| self.none())
@@ -537,7 +552,10 @@ impl<'a> FileCompiler<'a> {
             sym!("lognot") => self.compile_lognot(form, args),
             sym!("abs") | sym!("sqrtf") => self.compile_abs_or_sqrt(op, form, args),
             sym!("ash") => self.compile_ash(form, args),
-            sym!("set!") => self.compile_set(args, form),
+            sym!("set!") => {
+                let result = self.compile_set(args, form)?;
+                Ok(if statement_position { self.none() } else { result })
+            }
             sym!("begin") => self.compile_begin(args.p, statement_position),
             sym!("block") => {
                 let name = args.next_e(&self.goos.heap)?.sym_e()?;
@@ -700,7 +718,7 @@ impl<'a> FileCompiler<'a> {
         }
         let new = self.get_method_of_type(name, sym!("new"), form)?;
         let args = self.bind_keywords(&new, args, 2, form)?;
-        let func = self.copy_to_gpr(new, form)?;
+        let func = self.copy_to_gpr(&new, form)?;
         let heap_val = if on_stack {
             let size = self.defs.lookup_type(&self.goos.st, name, at)?.flag_size();
             let symbol = self.ty("symbol");
@@ -730,7 +748,7 @@ impl<'a> FileCompiler<'a> {
             let to_float = self.math_mode(ty, form)? == MathMode::Float;
             self.math_mode(value.ty, expr)?;
             let op = if to_float { Opcode::Cvtsw } else { Opcode::Cvtws };
-            let src = self.to_vreg(value, RegKind::Fpr, expr)?;
+            let src = self.to_vreg(&value, RegKind::Fpr, expr)?;
             let dst = self.new_reg(RegKind::Fpr);
             self.asm(op, [VReg(dst), VReg(src)], form)?;
             return Ok(Val::reg(ty, dst));
@@ -766,7 +784,7 @@ impl<'a> FileCompiler<'a> {
         if value.ty != self.ty("object") && !self.typespec_matches(pair, value.ty)? {
             return Err(arg.err("expected a pair or object"));
         }
-        let base = self.to_vreg(value, RegKind::Gpr, arg)?;
+        let base = self.to_vreg(&value, RegKind::Gpr, arg)?;
         self.field_value(Val::reg(pair, base), op, None, form)
     }
 
@@ -832,17 +850,17 @@ impl<'a> FileCompiler<'a> {
             let reg = self.copy_parameter(value, receiver)?;
             return self.inline_call(name, f, vec![reg], args, form);
         }
-        let (reg, ty) = self.copy_to_gpr(value, receiver)?;
+        let (reg, ty) = self.copy_to_gpr(&value, receiver)?;
         let dispatch = Val::reg(ty, reg);
         let owner = self.runtime_type(dispatch, form)?;
         let method = self.method_from_type(owner, base, name, form)?;
         let value = self.coerce_call_arg(method.ty, 0, Val::reg(ty, reg), receiver, form)?;
-        let receiver = self.to_vreg(value, RegKind::Gpr, receiver)?;
+        let receiver = self.to_vreg(&value, RegKind::Gpr, receiver)?;
         let result = self.compile_call(method, head, vec![receiver], args, form, false)?;
         if self.current.function.asm {
             return Ok(result);
         }
-        let (reg, ty) = self.copy_to_gpr(result, form)?;
+        let (reg, ty) = self.copy_to_gpr(&result, form)?;
         Ok(Val::reg(ty, reg))
     }
 
@@ -938,7 +956,7 @@ impl<'a> FileCompiler<'a> {
         form: Object,
     ) -> Result<VRegId, Error> {
         let value = self.coerce_call_arg(func_ty, index, value, arg, form)?;
-        Ok(self.copy_to_gpr(value, arg)?.0)
+        Ok(self.copy_to_gpr(&value, arg)?.0)
     }
 
     fn compile_call(
@@ -951,7 +969,7 @@ impl<'a> FileCompiler<'a> {
         statement_position: bool,
     ) -> Result<Val, Error> {
         let args = self.bind_keywords(&target, args, implicit.len(), form)?;
-        let func = self.copy_to_gpr(target, head)?;
+        let func = self.copy_to_gpr(&target, head)?;
         self.call_with_args(func, implicit, args, form, statement_position)
     }
 
@@ -982,14 +1000,14 @@ impl<'a> FileCompiler<'a> {
 
         let result = if let Some((reg, ty)) = block.result {
             let ty = self.common_type(ty, value.ty)?;
-            self.move_to(IrReg::VReg(reg), value, MovePolicy::Coalesce, form)?;
+            self.move_to(IrReg::VReg(reg), &value, MovePolicy::Coalesce, form)?;
             let ty = self.register_type(ty);
             self.current.function.regs[reg.index()].layout = self.memory_layout(ty)?;
             Val::reg(ty, reg)
         } else if matches!(value.kind, ValKind::None) || self.current.function.asm {
             value
         } else {
-            let (reg, ty) = self.copy_to_gpr(value, form)?;
+            let (reg, ty) = self.copy_to_gpr(&value, form)?;
             Val::reg(ty, reg)
         };
 
@@ -1017,7 +1035,7 @@ impl<'a> FileCompiler<'a> {
             })
         };
         let mut ty = value.ty;
-        self.move_to(IrReg::VReg(dst), value, MovePolicy::Keep, form)?;
+        self.move_to(IrReg::VReg(dst), &value, MovePolicy::Keep, form)?;
         if let Some((_, prev)) = previous {
             ty = self.common_type(prev, ty)?;
         }
@@ -1073,13 +1091,13 @@ impl<'a> FileCompiler<'a> {
         let [arg] = args.collect_exact(&self.goos.heap)?;
         let value = self.compile_form(arg, false)?;
         if self.numeric_mode(value.ty)? == Some(MathMode::Float) {
-            let src = self.to_vreg(value, RegKind::Fpr, arg)?;
+            let src = self.to_vreg(&value, RegKind::Fpr, arg)?;
             let zero = self.simple_val("float", ValKind::Constant(Constant::Float(0.0)));
-            let zero = self.to_vreg(zero, RegKind::Fpr, arg)?;
+            let zero = self.to_vreg(&zero, RegKind::Fpr, arg)?;
             self.asm(Opcode::Ceqs, [VReg(src), VReg(zero)], arg)?;
             return Ok(BranchCondition::Cop1(op == sym!("zero?")));
         }
-        let reg = self.to_gpr(value, arg)?;
+        let reg = self.to_gpr(&value, arg)?;
         Ok(BranchCondition::zero(reg, op == sym!("zero?")))
     }
 
@@ -1095,13 +1113,13 @@ impl<'a> FileCompiler<'a> {
         let lhs = self.compile_form(a, false)?;
         let equal = op != sym!("!=");
         if self.numeric_mode(lhs.ty)? == Some(MathMode::Float) {
-            let lhs = self.to_vreg(lhs, RegKind::Fpr, a)?;
+            let lhs = self.to_vreg(&lhs, RegKind::Fpr, a)?;
             let rhs = self.math_arg(b, MathMode::Float)?;
-            let rhs = self.to_vreg(rhs, RegKind::Fpr, b)?;
+            let rhs = self.to_vreg(&rhs, RegKind::Fpr, b)?;
             self.asm(Opcode::Ceqs, [VReg(lhs), VReg(rhs)], a)?;
             return Ok(Test::Comparison(BranchCondition::Cop1(equal)));
         }
-        let lhs = self.to_gpr(lhs, a)?;
+        let lhs = self.to_gpr(&lhs, a)?;
         let rhs = self.compile_form(b, false)?;
         if self.numeric_mode(rhs.ty)? == Some(MathMode::Float) {
             return Err(b.err("cannot compare a non-float with a float"));
@@ -1113,7 +1131,7 @@ impl<'a> FileCompiler<'a> {
             let diff = self.gpr_op(Opcode::Daddiu, [lhs.operand(), imm(Immediate::I16(delta))], b)?;
             return Ok(Test::Comparison(BranchCondition::zero(IrReg::VReg(diff), equal)));
         }
-        let rhs = self.to_gpr(rhs, b)?;
+        let rhs = self.to_gpr(&rhs, b)?;
         let (lhs, rhs) = if branch { (rhs, lhs) } else { (lhs, rhs) };
         Ok(Test::Comparison(BranchCondition::Eq(lhs, rhs).inverted_if(!equal)))
     }
@@ -1231,11 +1249,11 @@ impl<'a> FileCompiler<'a> {
                     }
                     if last {
                         ty = self.common_type(ty, value.ty)?;
-                        self.move_to(IrReg::VReg(dst), value, MovePolicy::Coalesce, form)?;
+                        self.move_to(IrReg::VReg(dst), &value, MovePolicy::Coalesce, form)?;
                         break;
                     }
                     ty = self.common_type(ty, value.ty)?;
-                    let src = self.to_gpr(value, arg)?;
+                    let src = self.to_gpr(&value, arg)?;
                     (BranchCondition::Truthy(src.clone()), Ir::copy(IrReg::VReg(dst), src))
                 }
             };
@@ -1252,7 +1270,7 @@ impl<'a> FileCompiler<'a> {
         invert: bool,
     ) -> Result<BranchCondition, Error> {
         let condition = match self.compile_condition(test, true)? {
-            Test::Value(value) => BranchCondition::Truthy(self.to_gpr(value, test)?),
+            Test::Value(value) => BranchCondition::Truthy(self.to_gpr(&value, test)?),
             Test::Predicate(c) | Test::Comparison(c) => c,
         };
         Ok(condition.inverted_if(invert))
@@ -1276,7 +1294,7 @@ impl<'a> FileCompiler<'a> {
                     let [inner] = args.collect_exact(&self.goos.heap)?;
                     return Ok(match self.compile_condition(inner, branch)? {
                         Test::Value(value) => {
-                            Test::Predicate(BranchCondition::Falsy(self.to_gpr(value, inner)?))
+                            Test::Predicate(BranchCondition::Falsy(self.to_gpr(&value, inner)?))
                         }
                         Test::Predicate(c) => Test::Predicate(c.inverted_if(true)),
                         Test::Comparison(c) => Test::Comparison(c.inverted_if(true)),
@@ -1311,21 +1329,21 @@ impl<'a> FileCompiler<'a> {
         let address = self.is_address(lhs.ty)?;
         let mode = if address { MathMode::Uint } else { self.math_mode(lhs.ty, a)? };
         if mode == MathMode::Float {
-            let lhs = self.to_reg_of(lhs, RegKind::Fpr, a)?;
+            let lhs = self.to_reg_of(&lhs, RegKind::Fpr, a)?;
             let rhs = self.math_arg(b, mode)?;
-            let rhs = self.to_reg_of(rhs, RegKind::Fpr, b)?;
+            let rhs = self.to_reg_of(&rhs, RegKind::Fpr, b)?;
             let cmp = if op == sym!("<=") { Opcode::Cles } else { Opcode::Clts };
             self.asm(cmp, [lhs.operand(), rhs.operand()], test)?;
             return Ok(Test::Comparison(BranchCondition::Cop1(op != sym!(">="))));
         }
-        let lhs = self.to_gpr(lhs, a)?.operand();
+        let lhs = self.to_gpr(&lhs, a)?.operand();
         let rhs = if address { self.address_arg(b)? } else { self.math_arg(b, mode)? };
         let unsigned = mode == MathMode::Uint;
         // A zero rhs needs no immediate: it compares against r0.
         let (opcode, x, y) = match rhs.integer().and_then(|n| i16::try_from(n).ok()) {
             _ if op == sym!("<=") => {
                 let slt = if unsigned { Opcode::Sltu } else { Opcode::Slt };
-                (slt, self.to_gpr(rhs, b)?.operand(), lhs)
+                (slt, self.to_gpr(&rhs, b)?.operand(), lhs)
             }
             Some(n) if n != 0 => {
                 let slti = if unsigned { Opcode::Sltiu } else { Opcode::Slti };
@@ -1333,7 +1351,7 @@ impl<'a> FileCompiler<'a> {
             }
             _ => {
                 let slt = if unsigned { Opcode::Sltu } else { Opcode::Slt };
-                (slt, lhs, self.to_gpr(rhs, b)?.operand())
+                (slt, lhs, self.to_gpr(&rhs, b)?.operand())
             }
         };
         let dst = self.gpr_op(opcode, [x, y], test)?;
@@ -1372,7 +1390,7 @@ impl<'a> FileCompiler<'a> {
                 self.compile_body(body.p, false)?
             };
             let actual = value.ty;
-            self.move_to(IrReg::None, value, MovePolicy::Coalesce, form)?;
+            self.move_to(IrReg::None, &value, MovePolicy::Coalesce, form)?;
             ty = Some(match ty {
                 None => actual,
                 Some(prev) => self.common_type(prev, actual)?,
@@ -1425,13 +1443,39 @@ impl<'a> FileCompiler<'a> {
                 self.specs.format(dest.ty, &self.goos.st)
             )));
         }
+        self.store_place(dest, value, form)
+    }
+
+    fn store_place(&mut self, dest: Val, value: Val, form: Object) -> Result<Val, Error> {
         match dest.kind {
+            ValKind::Bits { base, field } => {
+                if self.memory_layout(base.ty)?.size() > 8 {
+                    return Err(form.err("128-bit field assignment is not implemented"));
+                }
+                let old = self.to_vreg(&base, RegKind::Gpr, form)?;
+                let mask = (u64::MAX >> (64 - field.size)) << field.offset;
+                let clear = self.new_integer(!mask as i64, form)?;
+                let kept = self.gpr_op(Opcode::And, [VReg(old), VReg(clear)], form)?;
+                let (updated, result) = if let Some(n) = value.integer() {
+                    let bits = ((n as u64) << field.offset) & mask;
+                    let updated = self.merge_constant_bits(bits, Some(kept), form)?;
+                    (updated, Val::new(dest.ty, value.kind))
+                } else {
+                    let src = self.to_vreg(&value, RegKind::Gpr, form)?;
+                    let bits = self.place_bits(src, &field, form)?;
+                    let updated = self.gpr_op(Opcode::Or, [VReg(kept), VReg(bits)], form)?;
+                    (updated, Val::reg(dest.ty, src))
+                };
+                let ty = base.ty;
+                self.store_place(*base, Val::reg(ty, updated), form)?;
+                Ok(result)
+            }
             ValKind::Hreg(ref reg) => {
-                self.move_to(IrReg::Hreg(reg.clone()), value, MovePolicy::Coalesce, expr)?;
+                self.move_to(IrReg::Hreg(reg.clone()), &value, MovePolicy::Coalesce, form)?;
                 Ok(dest)
             }
             ValKind::Local(reg) => {
-                self.move_to(IrReg::VReg(reg), value, MovePolicy::Coalesce, form)?;
+                self.move_to(IrReg::VReg(reg), &value, MovePolicy::Coalesce, form)?;
                 Ok(Val::reg(dest.ty, reg))
             }
             ValKind::Global(name) => {
@@ -1451,7 +1495,7 @@ impl<'a> FileCompiler<'a> {
     fn quad_store_source(&mut self, value: Val, form: Object) -> Result<(Opcode, IrReg), Error> {
         match value.kind {
             ValKind::Hreg(reg @ Register::Vf(_)) => Ok((Opcode::Sqc2, IrReg::Hreg(reg))),
-            _ => Ok((Opcode::Sq, self.to_gpr(value, form)?)),
+            _ => Ok((Opcode::Sq, self.to_gpr(&value, form)?)),
         }
     }
 
@@ -1467,9 +1511,9 @@ impl<'a> FileCompiler<'a> {
             self.quad_store_source(value, form)?
         } else {
             let op = layout.store_op().map_err(|e| form.err(e))?;
-            (op, self.to_reg_of(value, layout.reg_kind(), form)?)
+            (op, self.to_reg_of(&value, layout.reg_kind(), form)?)
         };
-        let (base, offset) = self.memory_address(addr, Access::Store, form)?;
+        let (base, offset) = self.memory_address(&addr, Access::Store, form)?;
         let offset = imm(Immediate::AddrOffsetI16(offset));
         self.asm(op, [src.clone().operand(), offset, base.operand()], form)?;
         Ok(Val::in_reg(self.register_type(ty), src))
@@ -1477,7 +1521,7 @@ impl<'a> FileCompiler<'a> {
 
     fn store_global(&mut self, name: SymId, value: Val, form: Object) -> Result<Val, Error> {
         let ty = value.ty;
-        let src = self.to_gpr(value, form)?;
+        let src = self.to_gpr(&value, form)?;
         self.emit(Ir::StoreGlobal(name, src.clone()), form)?;
         Ok(Val::in_reg(ty, src))
     }
@@ -1499,8 +1543,15 @@ impl<'a> FileCompiler<'a> {
         let value = self.compile_form(place, false)?;
         match value.kind {
             ValKind::Stack { slot, element } => Ok(self.slot_address(slot, element)),
-            ValKind::Deref { addr, .. } => Ok(*addr),
-            ValKind::Offset { .. }
+            ValKind::Deref { addr, .. } => {
+                // Taking the address brings the load's implicit zero displacement
+                // into the sum, e.g. (&-> ptr i) becomes (+ 0 (* i stride) ptr).
+                if matches!(addr.kind, ValKind::Sum { constant: None, .. }) {
+                    return Ok(Val::new(addr.ty, addr.displaced(0)));
+                }
+                Ok(*addr)
+            }
+            ValKind::Sum { .. }
                 if matches!(self.specs.get(value.ty).base, sym!("pointer") | sym!("inline-array")) =>
             {
                 Ok(value)
@@ -1604,19 +1655,11 @@ impl<'a> FileCompiler<'a> {
                 .checked_mul(i64::from(stride))
                 .and_then(|n| offset.checked_add(n))
                 .ok_or_else(|| arg.err("array offset out of range"))?;
-            let offset = i32::try_from(offset).map_err(|_| arg.err("array offset out of range"))?;
             base.displaced(offset)
         } else {
             let scale = i32::try_from(stride).map_err(|_| arg.err("array stride out of range"))?;
-            // Indexing an inline-array gives the element address directly.
-            // Array fields and memory operands also have a byte displacement.
-            let index = Index { value: index, stride: scale, inline: slot.inline };
-            let addr = Val::new(slot.ty, base.indexed(index));
-            if slot.inline && slot.array.is_none() {
-                return Ok(addr);
-            }
-            let offset = i32::try_from(offset).map_err(|_| arg.err("array offset out of range"))?;
-            addr.displaced(offset)
+            let index = Val::new(index.ty, ValKind::Scale(Box::new(index), scale));
+            base.plus(index, slot.array.is_some().then_some(offset))
         };
         if slot.inline {
             Ok(Val::new(slot.ty, addr))
@@ -1668,9 +1711,8 @@ impl<'a> FileCompiler<'a> {
         form: Object,
     ) -> Result<Val, Error> {
         let slot = match self.member(base.ty, name, form)? {
-            Member::Bits(bits) => {
-                let src = self.to_vreg(base, RegKind::Gpr, form)?;
-                return self.extract_bits(src, &bits, form);
+            Member::Bits(field) => {
+                return Ok(Val::new(field.ty, ValKind::Bits { base: Box::new(base), field }));
             }
             Member::Slot(slot) => slot,
         };
@@ -1683,8 +1725,7 @@ impl<'a> FileCompiler<'a> {
             let index = self.compile_form(arg, false)?;
             return self.index_value(base, slot, index, arg);
         }
-        let offset = i32::try_from(slot.offset).map_err(|_| form.err("field offset out of range"))?;
-        let kind = base.displaced(offset);
+        let kind = base.displaced(slot.offset);
         if slot.array.is_some() {
             let pointer = if slot.inline { "inline-array" } else { "pointer" };
             let ty = self.specs.intern(self.goos.st.intern(pointer), &[slot.ty], None);
@@ -1701,7 +1742,7 @@ impl<'a> FileCompiler<'a> {
         mut src: VRegId,
         field: &BitField,
         form: Object,
-    ) -> Result<Val, Error> {
+    ) -> Result<VRegId, Error> {
         let offset = field.offset % 64;
         if offset + field.size > 64 {
             return Err(form.err("bit-field crosses a 64-bit boundary"));
@@ -1729,7 +1770,7 @@ impl<'a> FileCompiler<'a> {
             }
             src
         };
-        Ok(Val::reg(field.ty, reg))
+        Ok(reg)
     }
 
     fn method_signature(
@@ -1768,7 +1809,7 @@ impl<'a> FileCompiler<'a> {
 
         // The low three bits are zero for bintegers, positive for pairs
         // and negative for basics when shifted into the sign position.
-        let src = self.to_vreg(value, RegKind::Gpr, form)?;
+        let src = self.to_vreg(&value, RegKind::Gpr, form)?;
         let tag = self.shift_gpr(src, Opcode::Dsll, 61, form)?;
         let dst = self.new_gpr();
         let end = self.current.function.new_label();
@@ -1991,7 +2032,7 @@ impl<'a> FileCompiler<'a> {
         form: Object,
         statement_position: bool,
     ) -> Result<Val, Error> {
-        let target = self.copy_to_gpr(target, form)?;
+        let target = self.copy_to_gpr(&target, form)?;
         let args: Vec<_> = args
             .into_iter()
             .enumerate()
@@ -2342,7 +2383,7 @@ impl<'a> FileCompiler<'a> {
             return Err(list.err("unsupported lambda class or type"));
         }
         let params = self.parse_parameters(list)?;
-        let declarations = self.declarations(&mut args, MAIN_SEGMENT)?;
+        let declarations = self.declarations(&mut args, self.default_segment)?;
         Ok(Lambda {
             declarations,
             behavior,
@@ -2369,7 +2410,7 @@ impl<'a> FileCompiler<'a> {
     fn stack_address(&mut self, ty: TypeSpecId, bytes: u32, form: Object) -> Result<Val, Error> {
         let offset = self.reserve_stack(bytes, STRUCTURE_ALIGNMENT.into(), form)?;
         let sp = self.simple_val("pointer", ValKind::Hreg(gprr(Gpr::SP)));
-        Ok(Val::new(ty, sp.displaced(offset)))
+        Ok(Val::new(ty, sp.displaced(offset.into())))
     }
 
     fn reserve_stack(&mut self, bytes: u32, align: u32, form: Object) -> Result<i32, Error> {
@@ -2396,10 +2437,10 @@ impl<'a> FileCompiler<'a> {
     fn copy_parameter(&mut self, value: Val, arg: Object) -> Result<VRegId, Error> {
         if self.value_type(value.ty)?.is_some_and(|v| v.fpr) {
             let dst = self.new_reg(RegKind::Fpr);
-            self.move_to(IrReg::VReg(dst), value, MovePolicy::Coalesce, arg)?;
+            self.move_to(IrReg::VReg(dst), &value, MovePolicy::Coalesce, arg)?;
             Ok(dst)
         } else {
-            Ok(self.copy_to_gpr(value, arg)?.0)
+            Ok(self.copy_to_gpr(&value, arg)?.0)
         }
     }
 
@@ -2426,7 +2467,7 @@ impl<'a> FileCompiler<'a> {
             };
             let arg_ty = value.ty;
             let dst = if stack {
-                self.to_reg(value, arg)?
+                self.to_reg(&value, arg)?
             } else {
                 self.copy_parameter(value, arg)?
             };
@@ -2446,7 +2487,7 @@ impl<'a> FileCompiler<'a> {
         if matches!(value.kind, ValKind::None) {
             return Ok(value);
         }
-        let (reg, ty) = self.copy_to_gpr(value, form)?;
+        let (reg, ty) = self.copy_to_gpr(&value, form)?;
         Ok(Val::reg(ty, reg))
     }
 
@@ -2522,7 +2563,7 @@ impl<'a> FileCompiler<'a> {
             self.specs.simple(sym!("object"))
         } else {
             let ty = value.ty;
-            self.move_to(IrReg::Hreg(gprr(Gpr::V0)), value, MovePolicy::Coalesce, form)?;
+            self.move_to(IrReg::Hreg(gprr(Gpr::V0)), &value, MovePolicy::Coalesce, form)?;
             ty
         });
         Ok(self

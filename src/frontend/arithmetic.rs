@@ -57,7 +57,7 @@ impl FileCompiler<'_> {
             return Err(arg.err(message));
         }
         let ty = input.ty;
-        Ok((self.to_vreg(input, RegKind::Gpr, arg)?, ty, mode))
+        Ok((self.to_vreg(&input, RegKind::Gpr, arg)?, ty, mode))
     }
 
     /// Compile an argument that should be an address.
@@ -75,7 +75,7 @@ impl FileCompiler<'_> {
             ValKind::Constant(c) => Some((y.ty, c)),
             _ => None,
         };
-        let divisor = self.to_reg_of(y, RegKind::Fpr, form)?;
+        let divisor = self.to_reg_of(&y, RegKind::Fpr, form)?;
         let quotient = self.new_reg(RegKind::Fpr);
         self.asm(Opcode::Divs, [VReg(quotient), VReg(x), divisor.clone().operand()], form)?;
         self.asm(Opcode::Cvtws, [VReg(quotient), VReg(quotient)], form)?;
@@ -83,7 +83,7 @@ impl FileCompiler<'_> {
 
         // Reload literal operands, but only evaluate a divisor expression once.
         let factor = match literal {
-            Some((ty, c)) => self.to_reg_of(Val::new(ty, ValKind::Constant(c)), RegKind::Fpr, form)?,
+            Some((ty, c)) => self.to_reg_of(&Val::new(ty, ValKind::Constant(c)), RegKind::Fpr, form)?,
             None => divisor,
         };
         self.asm(Opcode::Muls, [VReg(quotient), VReg(quotient), factor.operand()], form)?;
@@ -119,7 +119,7 @@ impl FileCompiler<'_> {
             (MathOp::Div | MathOp::Rem, MathMode::Int | MathMode::Bint) => Opcode::Div,
             (MathOp::Div | MathOp::Rem, MathMode::Uint) => Opcode::Divu,
         };
-        let rhs = self.to_reg_of(rhs, mode.reg_kind(), form)?;
+        let rhs = self.to_reg_of(&rhs, mode.reg_kind(), form)?;
         let dst = self.new_reg(mode.reg_kind());
         if matches!(opcode, Opcode::Div | Opcode::Divu) {
             self.asm(opcode, [VReg(lhs), rhs.operand()], form)?;
@@ -134,7 +134,7 @@ impl FileCompiler<'_> {
     /// Negate a float or integer value.
     fn compile_negate(&mut self, val: Val, mode: MathMode, form: Object) -> Result<Val, Error> {
         let ty = val.ty;
-        let src = self.to_vreg(val, mode.reg_kind(), form)?;
+        let src = self.to_vreg(&val, mode.reg_kind(), form)?;
         let dst = self.new_reg(mode.reg_kind());
         let ir = match mode {
             MathMode::Float => Ir::Asm(Opcode::Negs, [VReg(dst), VReg(src)].into()),
@@ -175,7 +175,7 @@ impl FileCompiler<'_> {
             (true, _) => Opcode::Dsrl,
         };
         let ty = input.ty;
-        let src = self.to_vreg(input, RegKind::Gpr, form)?;
+        let src = self.to_vreg(&input, RegKind::Gpr, form)?;
         let dst = self.shift_gpr(src, op, (count.unsigned_abs() & 63) as u8, form)?;
         Ok(Val::reg(ty, dst))
     }
@@ -201,13 +201,13 @@ impl FileCompiler<'_> {
             && let Ok(n) = u16::try_from(n)
         {
             let value = self.math_arg(arg, mode)?;
-            let lhs = self.to_vreg(value, RegKind::Gpr, arg)?;
+            let lhs = self.to_vreg(&value, RegKind::Gpr, arg)?;
             let imm = imm(Immediate::U16(n));
             (op, lhs, imm)
         } else {
-            let lhs = self.to_vreg(result, RegKind::Gpr, first)?;
+            let lhs = self.to_vreg(&result, RegKind::Gpr, first)?;
             let rhs = self.math_arg(arg, mode)?;
-            (op, lhs, VReg(self.to_vreg(rhs, RegKind::Gpr, arg)?))
+            (op, lhs, VReg(self.to_vreg(&rhs, RegKind::Gpr, arg)?))
         };
         let dst = self.gpr_op(opcode, [VReg(lhs), operand], form)?;
         Ok(Val::reg(ty, dst))
@@ -234,12 +234,12 @@ impl FileCompiler<'_> {
 
         if matches!(op, MathOp::Min | MathOp::Max) && mode != MathMode::Float {
             // Preserve the accumulator before evaluating a possibly effectful RHS.
-            let lhs = self.to_vreg(result, RegKind::Gpr, first)?;
+            let lhs = self.to_vreg(&result, RegKind::Gpr, first)?;
             let dst = self.new_gpr();
             let (width, policy) = (MoveWidth::Infer, MovePolicy::NoCoalesce);
             self.emit(Ir::Move { dst: IrReg::VReg(dst), src: IrReg::VReg(lhs), width, policy }, form)?;
             let rhs = self.math_arg(arg, mode)?;
-            let (other, _) = self.copy_to_gpr(rhs, arg)?;
+            let (other, _) = self.copy_to_gpr(&rhs, arg)?;
             let cmp = if mode.is_signed() { Opcode::Slt } else { Opcode::Sltu };
             let test = self.gpr_op(cmp, [VReg(dst), VReg(other)], form)?;
             let mov = if op == MathOp::Min { Opcode::Movz } else { Opcode::Movn };
@@ -254,14 +254,14 @@ impl FileCompiler<'_> {
         // Keep a constant displacement or scale as part of the address.
         if let Some(n) = result.integer() {
             match (op, i32::try_from(n)) {
-                (MathOp::Add, Ok(delta)) => {
+                (MathOp::Add, Ok(_)) => {
                     let rhs = right(self)?;
                     let ty = if address { rhs.ty } else { ty };
-                    return Ok(Val::new(ty, rhs.displaced(delta)));
+                    return Ok(Val::new(ty, rhs.displaced(n)));
                 }
                 (MathOp::Mul, Ok(scale)) => {
                     let rhs = right(self)?;
-                    return Ok(Val::reg(ty, self.scaled_index(rhs, scale, form)?));
+                    return Ok(Val::reg(ty, self.scaled_index(&rhs, scale, form)?));
                 }
                 (MathOp::Mul, _) if (n as u64).is_power_of_two() => {
                     let rhs = right(self)?;
@@ -272,12 +272,17 @@ impl FileCompiler<'_> {
                 _ => (),
             }
         }
-        if matches!(result.kind, ValKind::Offset { .. }) && self.is_address(ty)? {
-            let index = Index { value: right(self)?, stride: 1, inline: false };
-            return Ok(Val::new(ty, result.indexed(index)));
+        // Finish an address that reads a hardware register before compiling
+        // another operand, which may overwrite that register.
+        if op == MathOp::Add
+            && let ValKind::Sum { terms, .. } = &result.kind
+            && self.is_address(ty)?
+            && !terms.iter().any(|term| matches!(term.kind, ValKind::Hreg(_)))
+        {
+            return Ok(Val::new(ty, result.plus(right(self)?, None)));
         }
 
-        let lhs = self.to_vreg(result, kind, first)?;
+        let lhs = self.to_vreg(&result, kind, first)?;
         let rhs = right(self)?;
         let ty = if address { rhs.ty } else { ty };
         // DSRA rounds negative dividends down, unlike DIV which truncates toward zero.
@@ -336,7 +341,7 @@ impl FileCompiler<'_> {
                     return self.compile_negate(result, mode, form);
                 }
                 let ty = result.ty;
-                let reg = self.to_vreg(result, mode.reg_kind(), first)?;
+                let reg = self.to_vreg(&result, mode.reg_kind(), first)?;
                 return Ok(Val::reg(ty, reg));
             }
             for &arg in rest {
@@ -417,7 +422,7 @@ impl FileCompiler<'_> {
         let ty = value.ty;
         let mode = self.math_mode(ty, arg)?;
         if mode == MathMode::Float {
-            let src = self.to_vreg(value, RegKind::Fpr, arg)?;
+            let src = self.to_vreg(&value, RegKind::Fpr, arg)?;
             let dst = self.new_reg(RegKind::Fpr);
             let opcode = if op == sym!("abs") { Opcode::Abss } else { Opcode::Sqrts };
             self.asm(opcode, [VReg(dst), VReg(src)], form)?;
@@ -429,7 +434,7 @@ impl FileCompiler<'_> {
         if !mode.is_signed() {
             return Err(arg.err("abs requires a signed integer or float"));
         }
-        let src = self.to_vreg(value, RegKind::Gpr, arg)?;
+        let src = self.to_vreg(&value, RegKind::Gpr, arg)?;
         let dst = self.gpr_copy(IrReg::VReg(src), form)?;
         let done = self.current.function.new_label();
         self.emit(Ir::branch(BranchCondition::LtZero(IrReg::VReg(dst)), done, true), form)?;
@@ -453,7 +458,7 @@ impl FileCompiler<'_> {
             return self.fixed_ash(Val::reg(ty, src), mode, n, form);
         }
         // Shift left for a nonnegative count, otherwise right by its negation.
-        let amount = self.to_vreg(count, RegKind::Gpr, shift)?;
+        let amount = self.to_vreg(&count, RegKind::Gpr, shift)?;
         let dst = self.gpr_copy(IrReg::VReg(src), form)?;
         let done = self.current.function.new_label();
         self.emit(Ir::branch(BranchCondition::GeZero(IrReg::VReg(amount)), done, true), form)?;

@@ -1,19 +1,13 @@
 //! Values produced by the GOAL frontend.
 use crate::ee::Register;
 use crate::intern::SymId;
-use crate::ir::{IrReg, StackSlot, StaticData, VRegId};
+use crate::ir::{IrReg, StackSlot, VRegId};
 use crate::scheme_object::{KeywordParam, Object, StringId, Symbol};
-use crate::type_system::TypeSpecId;
+use crate::type_system::{BitField, TypeSpecId};
 
 pub struct Val {
     pub ty: TypeSpecId,
     pub kind: ValKind,
-}
-
-pub struct Index {
-    pub value: Val,
-    pub stride: i32,
-    pub inline: bool,
 }
 
 pub enum ValKind {
@@ -37,16 +31,14 @@ pub enum ValKind {
         inline: Option<Box<InlineFunction>>,
     },
     Method(Box<Val>, Vec<KeywordParam>),
-    // base + sum(index * stride) + offset, in source order.
-    Offset {
-        base: Box<Val>,
-        indices: Vec<Index>,
-        // A field at offset zero still has a displacement. A bare index has none.
-        offset: Option<i32>,
-    },
+    // An integer sum in evaluation order. A load or store can use the
+    // constant as its displacement instead of emitting an add.
+    Sum { terms: Vec<Val>, constant: Option<i64> },
+    Scale(Box<Val>, i32),
     // The element type determines memory width. Val.ty is the type after loading.
     Deref { addr: Box<Val>, element: TypeSpecId },
-    Static(Box<StaticData>),
+    Bits { base: Box<Val>, field: BitField },
+    Static(usize),
     Quadword(u128),
 }
 
@@ -107,14 +99,15 @@ impl Val {
     }
 
     pub fn is_settable(&self) -> bool {
-        matches!(
-            self.kind,
+        match &self.kind {
             ValKind::Local(_)
-                | ValKind::Stack { .. }
-                | ValKind::Hreg(_)
-                | ValKind::Global(_)
-                | ValKind::Deref { .. }
-        )
+            | ValKind::Stack { .. }
+            | ValKind::Hreg(_)
+            | ValKind::Global(_)
+            | ValKind::Deref { .. } => true,
+            ValKind::Bits { base, .. } => base.is_settable(),
+            _ => false,
+        }
     }
 
     pub fn in_reg(ty: TypeSpecId, reg: IrReg) -> Self {
@@ -125,30 +118,36 @@ impl Val {
         }
     }
 
-    pub fn indexed(mut self, index: Index) -> ValKind {
-        if let ValKind::Offset { indices, .. } = &mut self.kind {
-            indices.push(index);
-            return self.kind;
-        }
-        ValKind::Offset {
-            base: Box::new(self),
-            indices: vec![index],
-            offset: None,
+    fn sum_parts(self, offset: Option<i64>) -> (Vec<Val>, Option<i64>) {
+        match self.kind {
+            ValKind::Sum { terms, constant } => {
+                let total = match (constant, offset) {
+                    (Some(a), Some(b)) => Some(a.wrapping_add(b)),
+                    _ => constant.or(offset),
+                };
+                (terms, total)
+            }
+            _ => (vec![self], offset),
         }
     }
 
-    pub fn displaced(mut self, delta: i32) -> ValKind {
-        if let ValKind::Offset { offset, .. } = &mut self.kind
-            && let Some(sum) = offset.unwrap_or(0).checked_add(delta)
-        {
-            *offset = Some(sum);
-            return self.kind;
+    /// Like n-ary addition, fold constants first and take the remaining
+    /// operands in reverse order. An embedded array contributes its field
+    /// offset even when that offset is zero.
+    pub fn plus(self, rhs: Val, offset: Option<i64>) -> ValKind {
+        let (mut terms, constant) = self.sum_parts(offset);
+        if constant.is_some() {
+            terms.insert(0, rhs);
+        } else {
+            terms.push(rhs);
         }
-        ValKind::Offset {
-            base: Box::new(self),
-            indices: Vec::new(),
-            offset: Some(delta),
-        }
+        ValKind::Sum { terms, constant }
+    }
+
+    pub fn displaced(self, delta: i64) -> ValKind {
+        let (mut terms, constant) = self.sum_parts(Some(delta));
+        terms.reverse();
+        ValKind::Sum { terms, constant }
     }
 
     pub fn integer(&self) -> Option<i64> {

@@ -21,6 +21,8 @@
   (:documentation
    "Game time in 60ths of a second."))
 
+(defun-extern get-current-time () time-frame)
+
 (deftype part-id (uint32)
   ()
   (:documentation

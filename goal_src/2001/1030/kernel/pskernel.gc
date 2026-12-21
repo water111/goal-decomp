@@ -104,7 +104,7 @@
     ,@messages
     (format 0 "======================================================================~%")
     (format 0 "~%Alternatively, try removing pskernel.gc and debug-handlers.gc from project.cl, do an (lg) and then (:r) again~%")
-    (s.l r0 r0 2)))
+    (assertion-failed)))
 
 (defun kernel-check-hardwired-addresses ()
   "Check the addresses used by the debug handlers before installing them."

@@ -21,7 +21,7 @@ pub(super) enum Asm {
     Math(AsmMath),
     Convert { scalar: Opcode, vector: Opcode },
     Merge { lo: Opcode, hi: Opcode },
-    Shift { immediate: Opcode, variable: Opcode },
+    RegOrImm { immediate: Opcode, variable: Opcode },
     Xor,
     WriteQ(Opcode),
     OpMul,
@@ -92,8 +92,11 @@ impl Asm {
             sym!("mflo1") => Self::Generic(Opcode::Mflo1),
             sym!("j") => Self::Generic(Opcode::Jr),
             sym!("sub.w") => Self::Generic(Opcode::Subu),
-            sym!("sl.w") => Self::Shift { immediate: Opcode::Sll, variable: Opcode::Sllv },
-            sym!("sr.uw") => Self::Shift { immediate: Opcode::Srl, variable: Opcode::Srlv },
+            sym!("and.l") => Self::RegOrImm { immediate: Opcode::Andi, variable: Opcode::And },
+            sym!("or.l") => Self::RegOrImm { immediate: Opcode::Ori, variable: Opcode::Or },
+            sym!("sl.l") => Self::RegOrImm { immediate: Opcode::Dsll, variable: Opcode::Dsllv },
+            sym!("sl.w") => Self::RegOrImm { immediate: Opcode::Sll, variable: Opcode::Sllv },
+            sym!("sr.uw") => Self::RegOrImm { immediate: Opcode::Srl, variable: Opcode::Srlv },
             sym!("sl.vw") => Self::Generic(Opcode::Psllw),
             sym!("sr.vw") => Self::Generic(Opcode::Psraw),
             sym!("add.s") => Self::Generic(Opcode::Adds),
@@ -166,12 +169,14 @@ impl FileCompiler<'_> {
         statement: bool,
     ) -> Result<Val, Error> {
         let mut bindings = it(args.next_e(&self.goos.heap)?);
+        let mut reserved = Vec::new();
         let mut scope = Scope::new();
         while let Some(binding) = bindings.next(&self.goos.heap) {
             let mut opts = it(binding?);
             let name = opts.next_e(&self.goos.heap)?;
             let mut ty = None;
             let mut alias = None;
+            let mut lexical = None;
             while let Some(key) = opts.next(&self.goos.heap) {
                 let key = key?;
                 let val = opts.next_e(&self.goos.heap)?;
@@ -187,6 +192,15 @@ impl FileCompiler<'_> {
                         };
                         ty = Some(self.parse_typespec(spec)?);
                     }
+                    sym!(":bind") if lexical.is_none() => {
+                        lexical = Some(if val.symi_e().ok() == Some(sym!("#f")) {
+                            false
+                        } else if self.quoted_symbol(val) == Some(sym!("lexical")) {
+                            true
+                        } else {
+                            return Err(val.err("expected #f or 'lexical for :bind"));
+                        });
+                    }
                     sym!(":reg") if alias.is_none() => {
                         let value = self.compile_form(val, false)?;
                         let reg = match value.kind {
@@ -199,6 +213,7 @@ impl FileCompiler<'_> {
                     _ => return Err(key.err("unknown or duplicate rlet option")),
                 }
             }
+            let fresh = alias.is_none();
             let (reg, ty) = if let Some((reg, old_ty)) = alias {
                 (reg, ty.unwrap_or(old_ty))
             } else {
@@ -206,11 +221,16 @@ impl FileCompiler<'_> {
                 if self.value_type(ty)?.is_some_and(|v| v.fpr) {
                     return Err(name.err("rlet needs an explicit register for float bindings"));
                 }
-                let reg = self.new_gpr_for_type(ty)?;
-                self.current.function.regs[reg.index()].single_web = true;
-                (IrReg::VReg(reg), ty)
+                (IrReg::VReg(self.new_gpr_for_type(ty)?), ty)
             };
 
+            let lexical = lexical.unwrap_or(false);
+            if (fresh || lexical) && let IrReg::VReg(id) = reg {
+                self.current.function.regs[id.index()].single_web = true;
+            }
+            if lexical {
+                reserved.push(reg.clone());
+            }
             if scope
                 .insert(name.sym_e()?, (Binding::Register(reg), ty))
                 .is_some()
@@ -219,14 +239,20 @@ impl FileCompiler<'_> {
             }
         }
         self.current.scopes.push(scope);
+        let start = self.current.function.code.len();
         let result = self.compile_body(args.p, statement);
         self.current.scopes.pop();
+        let function = &mut self.current.function;
+        let end = function.code.len();
+        for reg in reserved {
+            function.reservations.push((reg, start..end));
+        }
         result
     }
 
     fn asm_gpr_src(&mut self, arg: Object) -> Result<IrReg, Error> {
         let value = self.compile_form(arg, false)?;
-        Ok(self.to_gpr(value, arg)?)
+        self.to_gpr(&value, arg)
     }
 
     fn asm_dst(&mut self, arg: Object) -> Result<(IrReg, Val), Error> {
@@ -274,7 +300,7 @@ impl FileCompiler<'_> {
                 let kind = if *kind == Kind::Fpr { RegKind::Fpr } else { RegKind::Gpr };
                 if matches!(access, RegAccess::Read) {
                     let value = self.compile_form(arg, false)?;
-                    self.to_reg_of(value, kind, arg)?.operand()
+                    self.to_reg_of(&value, kind, arg)?.operand()
                 } else {
                     self.asm_reg_dst(arg, kind)?.operand()
                 }
@@ -381,11 +407,11 @@ impl FileCompiler<'_> {
                 };
                 Ir::Asm(opcode, operands.into())
             }
-            Asm::Shift { immediate, variable } => {
-                let [dst, src, count] = args.collect_exact(&self.goos.heap)?;
-                let (count, constant) = self.fold(count)?;
+            Asm::RegOrImm { immediate, variable } => {
+                let [dst, src, rhs] = args.collect_exact(&self.goos.heap)?;
+                let (rhs, constant) = self.fold(rhs)?;
                 let op = if constant.is_some() { immediate } else { variable };
-                self.generic_asm(op, &[dst, src, count], form)?
+                self.generic_asm(op, &[dst, src, rhs], form)?
             }
             Asm::Xor => {
                 let [dst, a, b] = args.collect_exact(&self.goos.heap)?;
@@ -449,7 +475,7 @@ impl FileCompiler<'_> {
                         .map_err(|_| offset.err("immediate out of range"))?;
                     addr = Val::new(addr.ty, addr.displaced(delta.into()));
                 }
-                let (base, offset) = self.memory_address(addr, access, b)?;
+                let (base, offset) = self.memory_address(&addr, access, b)?;
                 Ir::Asm(opcode, [r, imm(Immediate::AddrOffsetI16(offset)), base.operand()].into())
             }
             Asm::MoveCop0 => {
@@ -487,7 +513,7 @@ impl FileCompiler<'_> {
                 } else {
                     MovePolicy::Keep
                 };
-                self.move_to(dst, value, policy, form)?;
+                self.move_to(dst, &value, policy, form)?;
                 return Ok(result);
             }
             Asm::Branch { likely } => {
