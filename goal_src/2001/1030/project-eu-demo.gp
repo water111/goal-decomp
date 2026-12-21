@@ -1,5 +1,8 @@
 ;; goal-reference/jak1/20011030c
 
+(compiler-settings
+  (bugfix-negative-constant #t))
+
 (package kernel
   "gcommon"
   ("gstring-h" "gcommon")
@@ -58,5 +61,28 @@
   (library gfx
     ("display-h" "gs" "timer-h" "dma-bucket")
     ("texture-h" "file-io" "types-h" "gs")
-    (library rendering
-      ("math-camera-h" "matrix-h" "quaternion-h"))))
+    ("math-camera-h" "matrix-h" "quaternion-h")
+    ("math-camera" "math-camera-h" "vector" "quaternion" "transform-h" "pad")
+    ("font-h" "math-camera-h" "texture-h" "dma-buffer" "math")
+    ("decomp-h" kernel)
+    ("display" "display-h" "timer" "font-h" "vu1-user-h"))
+  ("connect" "display-h" "types-h")
+  (library ui
+    ("text-h" "font-h"))
+  (library game
+    ("settings-h" "connect"))
+  (library debug
+    ("capture" "gs" "file-io" "video-h")
+    ("memory-usage-h" "level-h"))
+  ("texture" "texture-h" "font-h" "display-h" "memory-usage-h")
+  ("main-h" "types-h" "math")
+  (library anim
+    ("mspace-h" "matrix-h"))
+  (library drawable
+    ("drawable-h" "display-h" "vector-h")
+    ("drawable-group-h" "drawable-h")
+    ("drawable-inline-array-h" "drawable-h")
+    ("draw-node-h" "drawable-inline-array-h")
+    ("drawable-tree-h" "drawable-group-h")
+    ("drawable-actor-h" "drawable-tree-h" "drawable-inline-array-h")
+    ("drawable-ambient-h" "drawable-tree-h" "drawable-inline-array-h" "text-h" "gsound-h")))

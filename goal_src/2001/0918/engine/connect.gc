@@ -1,0 +1,383 @@
+;; The connection system lets a process register one or more entries with any
+;; number of engines. An engine can iterate or execute its registered entries,
+;; and destroying a process removes all of its entries from every engine.
+
+;; Some example uses:
+;; - a "foreground-engine" has connections to all foreground objects that need to be drawn on each frame.
+;; - when a process wants to change a game setting, it opens a connection to the settings engine to request a change.
+;;   when the process is killed (or it stops requesting the change), the setting change is reverted.
+
+;; A connection is either a callback that an engine executes or a set of
+;; parameters that an engine examines. For callback connections, param0 is the
+;; function and param1 through param3 plus the execute argument are its inputs.
+;; Some engines treat a callback result of 'dead as a request to disconnect.
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; connectable
+;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; A connectable is the intrusive-list portion of a connection. Each node belongs
+;; to two independent lists:
+;;
+;; - next0/prev0 link the slot into one of its engine's lists. Active slots lie
+;;   between alive-list and alive-list-end; unused slots lie between dead-list
+;;   and dead-list-end.
+;; - next1/prev1 link an active slot into its owner's process list. The inline
+;;   process connection-list is the head sentinel, and #f terminates the tail.
+;;
+;; Engines own a fixed-capacity inline array of connection slots. The alive and
+;; dead lists use that array, so adding and removing entries never allocates.
+
+;; gkernel-h needs this layout for process.connection-list. Create the type here.
+(deftype connectable (structure)
+  ((next0 connectable :print-as connectable)
+   (prev0 connectable :print-as connectable)
+   (next1 connectable :print-as connectable)
+   (prev1 connectable :print-as connectable))
+  (:documentation "Links for the engine and process lists."))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; connection
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; This is the payload stored after the links.
+
+(deftype-extern engine)
+
+(deftype connection (connectable)
+  ((param0 basic)
+   (param1 object)
+   (param2 object)
+   (param3 object)
+   (quad   uint128 2 :overlay-at next0))
+  (:documentation "A callback or data belonging to a process and an engine.")
+  (:methods
+    (defmethod get-engine ((this _type_)) engine)
+    (defmethod get-process ((this _type_)) process)
+    (defmethod in-engine? ((this _type_) (target-engine engine)) symbol)
+    (defmethod in-process? ((this _type_) (proc process)) symbol)
+    (defmethod disconnect ((this _type_)) _type_)))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; engine
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; An engine is a fixed-capacity collection of connections.
+
+(deftype engine (basic)
+  ((name             basic)
+   (length           int16)
+   (allocated-length int16)
+   (engine-time      time-frame) ;; frame that we last executed
+   ;; terminating nodes for the next0/prev0 linked lists
+   (alive-list       connectable :inline #t)
+   (alive-list-end   connectable :inline #t)
+   (dead-list        connectable :inline #t)
+   (dead-list-end    connectable :inline #t)
+   ;; storage for nodes. this is dynamically sized.
+   (data             connection 1 :inline #t))
+  (:dynamic-size #t)
+  (:inspector #f)
+  (:documentation "Fixed pool of connections with separate live and free lists.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (name basic) (capacity int)) _type_)
+    (defmethod inspect-all ((this _type_)) _type_)
+    (defmethod function-apply ((this _type_) (f (function connection object))) none)
+    (defmethod function-apply-reverse ((this _type_) (f (function connection object))) none)
+    (defmethod execute ((this _type_) (execute-arg object)) none)
+    (defmethod execute-and-clean ((this _type_) (execute-arg object)) none)
+    (defmethod execute-once ((this _type_) (execute-arg object)) none)
+    (defmethod connect ((this _type_) (proc process) (func basic)
+                        (p1 object) (p2 object) (p3 object)) connection)
+    (defmethod disconnect-process ((this _type_) (proc process)) none)
+    (defmethod disconnect-if ((this _type_) (predicate (function connection engine symbol))) none)
+    (defmethod disconnect-all ((this _type_)) none)
+    (defmethod disconnect-param1 ((this _type_) (p1-value object)) none)
+    (defmethod disconnect-param2 ((this _type_) (p2-value object)) none)
+    (defmethod get-first ((this _type_)) connectable)
+    (defmethod get-last ((this _type_)) connectable)
+    (defmethod get-next ((this _type_) (node connectable)) connectable)))
+
+(defmethod in-process? ((this connection) (proc process))
+  "Check whether this live connection belongs to proc."
+  (= proc (get-process this)))
+
+(defmethod print ((this connection))
+  "Print a connection and its parameters"
+  (format #t
+          "#<connection (~A ~A ~A ~A) @ #x~X>"
+          (-> this param0)
+          (-> this param1)
+          (-> this param2)
+          (-> this param3)
+          this)
+  this)
+
+(defmethod get-engine ((this connection))
+  "Walk the live-list predecessors to recover the engine that owns this live connection."
+  ;; The first node with no predecessor is the engine's inline alive-list.
+  (while (-> this prev0)
+    (nop)
+    (nop)
+    (set! this (the connection (-> this prev0))))
+  ;; Recover the containing engine from the alive-list field address.
+  (the engine (&+ this (- (offset-of engine alive-list)))))
+
+(defmethod get-process ((this connection))
+  "Walk the process-list predecessors to recover the process that owns this live connection."
+  ;; The first node with no predecessor is the process's inline connection-list.
+  (while (-> this prev1)
+    (nop)
+    (nop)
+    (set! this (the connection (-> this prev1))))
+  ;; Recover the containing process from the connection-list field address.
+  (the process (&+ this (- (offset-of process connection-list)))))
+
+(defmethod in-engine? ((this connection) (target-engine engine))
+  "Check whether this connection's address lies in engine's fixed-capacity data array."
+  ;; Address ownership is independent of whether the slot is alive or dead.
+  (and (< (the int target-engine) (the int this))
+       (< (the int this) (the int (-> target-engine data (-> target-engine allocated-length))))))
+
+(defmethod get-first ((this engine))
+  "Return the first live node, or the exclusive end sentinel when the list is empty."
+  (declare (inline))
+  (-> this alive-list next0))
+
+(defmethod get-last ((this engine))
+  "Return the live list's exclusive end sentinel."
+  (declare (inline))
+  (-> this alive-list-end))
+
+(defmethod get-next ((this engine) (node connectable))
+  "Return node's next link in an engine list."
+  (declare (inline))
+  (-> node next0))
+
+;; Walk an engine's live connections in forward order. Cache next before running body so body may
+;; unlink the current connection without breaking the traversal.
+(defmacro doengine (bindings &rest body)
+  (let ((var (car bindings))
+        (engine (cadr bindings)))
+    (with-gensyms (current next)
+      `(do* ((,current (get-first ,engine) ,next)
+             (,next (get-next ,engine ,current)
+                    (get-next ,engine ,next)))
+            ((= ,current (get-last ,engine)))
+         (let ((,var (the connection ,current)))
+           ,@body)))))
+
+(defmethod new engine ((allocation symbol) (type-to-make type) (name basic) (capacity int))
+  "Allocate a fixed-capacity engine and link every connection slot into its dead list."
+  (let ((this (object-new (+ (-> type-to-make size) (* (1- capacity) (size-of connection))))))
+    (set! (-> this allocated-length) capacity)
+    (set! (-> this length) 0)
+    (set! (-> this name) name)
+
+    ;; Start with an empty alive list.
+    (set! (-> this alive-list next0) (-> this alive-list-end))
+    (set! (-> this alive-list prev0) #f)
+    (set! (-> this alive-list next1) #f)
+    (set! (-> this alive-list prev1) #f)
+    (set! (-> this alive-list-end next0) #f)
+    (set! (-> this alive-list-end prev0) (-> this alive-list))
+    (set! (-> this alive-list-end next1) #f)
+    (set! (-> this alive-list-end prev1) #f)
+
+    ;; Link every data slot between the dead-list sentinels.
+    (set! (-> this dead-list next0) (-> this data 0))
+    (set! (-> this dead-list prev0) #f)
+    (set! (-> this dead-list next1) #f)
+    (set! (-> this dead-list prev1) #f)
+    (set! (-> this dead-list-end next0) #f)
+    (set! (-> this dead-list-end prev0) (-> this data (1- capacity)))
+    (set! (-> this dead-list-end next1) #f)
+    (set! (-> this dead-list-end prev1) #f)
+    (set! (-> this data 0 prev0) (-> this dead-list))
+    (set! (-> this data 0 next0) (-> (-> this data) 1))
+    (do* ((i 1 (1+ i))
+          (last-interior-index (- capacity 2)))
+         ((> i last-interior-index))
+      (set! (-> this data i prev0) (-> this data (1- i)))
+      (set! (-> this data i next0) (-> this data (1+ i))))
+    (set! (-> this data (1- capacity) prev0) (-> this data (- capacity 2)))
+    (set! (-> this data (1- capacity) next0) (-> this dead-list-end))
+    this))
+
+(defmethod print ((this engine))
+  "Print an engine and its name"
+  (format #t "#<~A ~A @ #x~X>" (-> this type) (-> this name) this)
+  this)
+
+(defmacro inspect-engine-list (engine field)
+  `(begin
+     (format #t ,(string-append "~T" (symbol->string field) ":~%"))
+     (protect (*print-column*)
+       (+! *print-column* (the binteger 8))
+       (inspect (-> ,engine ,field)))))
+
+(defmethod inspect ((this engine))
+  (declare (segment debug))
+  (format #t "[~8x] ~A~%" this (-> this type))
+  (format #t "~Tname: ~A~%" (-> this name))
+  (format #t "~Tengine-time: ~D~%" (-> this engine-time))
+  (format #t "~Tallocated-length: ~D~%" (-> this allocated-length))
+  (format #t "~Tlength: ~D~%" (-> this length))
+  (inspect-engine-list this alive-list)
+  (inspect-engine-list this alive-list-end)
+  (inspect-engine-list this dead-list)
+  (inspect-engine-list this dead-list-end)
+  (format #t "~Tdata[~D]: @ #x~X~%" (-> this allocated-length) (-> this data))
+  this)
+
+(defmethod length ((this engine))
+  "Return the number of live connections."
+  (-> this length))
+
+(defmethod asize-of ((this engine))
+  "Return this engine's allocation size, including its inline connection slots."
+  (+ (-> engine size) (* (1- (-> this allocated-length)) (size-of connection))))
+
+(defmethod function-apply ((this engine) (f (function connection object)))
+  "Apply f to every live connection in forward order, caching the next node so f may remove the current one."
+  (doengine (current this)
+    (f current))
+  (none))
+
+(defmethod function-apply-reverse ((this engine) (f (function connection object)))
+  "Apply f to every live connection in reverse order. f must not remove the current node."
+  (do* ((iter (-> this alive-list-end prev0) (-> iter prev0)))
+       ((= iter (-> this alive-list)))
+    (f (the connection iter)))
+  (none))
+
+(defmacro connection-call (current arg)
+  `((the (function object object object object object) (-> ,current param0))
+    (-> ,current param1) (-> ,current param2) (-> ,current param3) ,arg))
+
+(defmethod execute ((this engine) (execute-arg object))
+  "Stamp this engine with the current real frame and invoke every live connection in reverse order."
+  (set! (-> this engine-time) (-> *display* real-frame-counter))
+  (do* ((current (the connection (-> this alive-list-end prev0))
+                 (the connection (-> current prev0))))
+       ((= current (-> this alive-list)))
+    (connection-call current execute-arg))
+  (none))
+
+(defmethod execute-and-clean ((this engine) (execute-arg object))
+  "Invoke every live connection in reverse order and move connections returning dead to the dead list."
+  (set! (-> this engine-time) (-> *display* real-frame-counter))
+  (do* ((current (the connection (-> this alive-list-end prev0))))
+       ((= current (-> this alive-list)))
+    (let ((result (connection-call current execute-arg)))
+      ;; Advance first so the just-executed node can safely unlink itself.
+      (set! current (the connection (-> current prev0)))
+      (when (= result 'dead)
+        (disconnect (the connection (-> current next0))))))
+  (none))
+
+(defmethod execute-once ((this engine) (execute-arg object))
+  "Execute this engine only if it has not run during the current real frame."
+  (when (!= (-> *display* real-frame-counter) (-> this engine-time))
+    (execute this execute-arg))
+  (none))
+
+(defun connection-process-apply ((proc process) (func (function object none)))
+  "Apply func to every connection in proc's process-owned list."
+  (when proc
+    (do* ((current (-> proc connection-list next1) (-> current next1)))
+         ((not current))
+      (func current))))
+
+(defmethod inspect-all ((this engine))
+  "Inspect every live connection."
+  (declare (segment debug))
+  (function-apply this (method connection inspect))
+  this)
+
+(defmethod connect ((this engine) (proc process) (func basic) (p1 object) (p2 object) (p3 object))
+  "Take one dead slot, initialize its parameters, and link it into both this engine and proc."
+  (let ((slot (the connection (-> this dead-list next0))))
+    (unless (or (not proc) (= slot (-> this dead-list-end)))
+      (set! (-> slot param0) func)
+      (set! (-> slot param1) p1)
+      (set! (-> slot param2) p2)
+      (set! (-> slot param3) p3)
+
+      ;; Move the slot from the dead list to the front of the alive list.
+      (set! (-> this dead-list next0) (-> slot next0))
+      (set! (-> slot next0 prev0) (-> this dead-list))
+      (set! (-> slot next0) (-> this alive-list next0))
+      (set! (-> slot next0 prev0) slot)
+      (set! (-> slot prev0) (-> this alive-list))
+      (set! (-> this alive-list next0) slot)
+
+      ;; Also prepend it to this process's connection list.
+      (set! (-> slot next1) (-> proc connection-list next1))
+      (when (-> slot next1)
+        (set! (-> slot next1 prev1) slot))
+      (set! (-> slot prev1) (-> proc connection-list))
+      (set! (-> proc connection-list next1) slot)
+      (+! (-> this length) 1)
+      slot)))
+
+(defmethod disconnect ((this connection))
+  "Unlink this live connection from its engine and process lists and return it to the engine's dead list."
+  (let ((owner-engine (get-engine this)))
+    (set! (-> this prev0 next0) (-> this next0))
+    (set! (-> this next0 prev0) (-> this prev0))
+    (set! (-> this prev1 next1) (-> this next1))
+    ;; The process list's tail is #f rather than an end sentinel.
+    (when (-> this next1)
+      (set! (-> this next1 prev1) (-> this prev1)))
+    (set! (-> this next0) (-> owner-engine dead-list next0))
+    (set! (-> this next0 prev0) this)
+    (set! (-> this prev0) (-> owner-engine dead-list))
+    (set! (-> owner-engine dead-list next0) this)
+    (+! (-> owner-engine length) -1)
+    this))
+
+(defun process-disconnect ((proc process))
+  "Move every connection owned by proc back to its engine's dead list."
+  (when proc
+    (do* ((current (-> proc connection-list next1) (-> current next1)))
+         ((not current))
+      (disconnect (the connection current))))
+  (none))
+
+(defmethod disconnect-process ((this engine) (proc process))
+  "Remove this engine's connections owned by proc."
+  (when proc
+    (do* ((current (the connection (-> proc connection-list next1))
+                   (the connection (-> current next1))))
+         ((not current))
+      (when (in-engine? current this)
+        (disconnect current))))
+  (none))
+
+(defmethod disconnect-if ((this engine) (predicate (function connection engine symbol)))
+  "Move every live connection for which predicate returns true to the dead list."
+  (doengine (current this)
+    (when (predicate current this)
+      (disconnect current)))
+  (none))
+
+(defmethod disconnect-all ((this engine))
+  "Move every live connection to the dead list."
+  (doengine (current this)
+    (disconnect current))
+  (none))
+
+(defmethod disconnect-param1 ((this engine) (p1-value object))
+  "Move every live connection whose param1 equals value to the dead list."
+  (doengine (current this)
+    (when (= (-> current param1) p1-value)
+      (disconnect current)))
+  (none))
+
+(defmethod disconnect-param2 ((this engine) (p2-value object))
+  "Move every live connection whose param2 equals value to the dead list."
+  (doengine (current this)
+    (when (= (-> current param2) p2-value)
+      (disconnect current)))
+  (none))

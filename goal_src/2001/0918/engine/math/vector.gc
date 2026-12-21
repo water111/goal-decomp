@@ -10,7 +10,6 @@
 
 (defun vector+! ((dst vector) (a vector) (b vector))
   "Add xyz and set w to 1."
-  (declare (inline))
   (m vf6 :w vf0)
   (l.q vf4 a)
   (l.q vf5 b)

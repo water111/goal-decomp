@@ -1,0 +1,25 @@
+
+(defenum draw-node-flags
+  (children-are-draw-nodes)
+  :bit-list #t
+  :type uint8)
+
+(deftype draw-node (drawable)
+  ((child-count uint8 :offset 6)
+   (flags       draw-node-flags :offset 7)
+   (child       drawable :offset 8 :print-as hex)
+   (distance    float :offset 12 :print-as hex))
+  (:documentation
+   "bounding-volume-hierarchy node, pointing to an inline array of children."))
+
+(deftype drawable-inline-array-node (drawable-inline-array)
+  ((data draw-node 1 :inline #t)
+   (pad  uint32))
+  (:inspector #f)
+  (:documentation "Nodes at one depth in the tree."))
+
+(deftype draw-node-dma (structure)
+  ((banka draw-node 32 :inline #t)
+   (bankb draw-node 32 :inline #t))
+  (:documentation
+   "scratch storage for draw-node. DMA copies to one bank while the other is processed."))

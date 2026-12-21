@@ -68,9 +68,9 @@
   (with-gensyms (buf dest)
     (let ((i 0))
       `(let* ((,buf ,buffer)
-              (,dest (the-as (pointer uint64) (-> ,buf base))))
+              (,dest (the (pointer uint64) (-> ,buf base))))
          ,@(map (lambda (value)
-                  (let ((store `(set! (-> ,dest ,i) (the-as uint64 ,value))))
+                  (let ((store `(set! (-> ,dest ,i) ,value)))
                     (set! i (+ i 1))
                     store))
                 values)
@@ -83,16 +83,33 @@
   "Add a dma-packet to the buffer."
   (with-gensyms (buf packet)
     `(let* ((,buf ,buffer)
-            (,packet (the-as dma-packet (-> ,buf base))))
+            (,packet (the dma-packet (-> ,buf base))))
        (set! (-> ,packet dma) ,dma)
        (set! (-> ,packet vif0) ,vif0)
        (set! (-> ,packet vif1) ,vif1)
-       (set! (-> ,buf base) (&+ (the-as pointer ,packet) (size-of dma-packet))))))
+       (set! (-> ,buf base) (&+ (the pointer ,packet) (size-of dma-packet))))))
 
 (defmacro dma-buffer-add-cnt-vif2 (buffer qwc vif0 vif1)
   `(dma-buffer-add-packet ,buffer
      (new 'static 'dma-tag :id (dma-tag-id cnt) :qwc ,qwc)
      ,vif0 ,vif1))
+
+(defmacro with-cnt-vif-block (binding &rest body)
+  "Fill in both quadword counts after drawing. Drop the tag if we drew nothing."
+  (let ((buf (car binding)))
+    (with-gensyms (tag result qwc)
+      `(let ((,tag (-> ,buf base)))
+         (dma-buffer-add-cnt-vif2 ,buf 0
+           (new 'static 'vif-tag :cmd (vif-tag-type nop))
+           (new 'static 'vif-tag :cmd (vif-tag-type direct)))
+         (let ((,result (begin ,@body)))
+           (let ((,qwc (/ (- (the int (-> ,buf base)) (the int ,tag) (size-of dma-packet)) 16)))
+             (if (nonzero? ,qwc)
+                 (begin
+                   (logior! (-> (the (pointer uint64) ,tag) 0) (new 'static 'dma-tag :qwc ,qwc))
+                   (logior! (-> (the (pointer uint64) ,tag) 1) (ash (new 'static 'vif-tag :imm ,qwc) 32)))
+                 (set! (-> ,buf base) ,tag)))
+           ,result)))))
 
 (defmacro dma-buffer-add-ret (buffer)
   `(dma-buffer-add-packet ,buffer (new 'static 'dma-tag :id (dma-tag-id ret))

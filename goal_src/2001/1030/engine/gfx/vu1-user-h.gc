@@ -1,3 +1,5 @@
+(defconstant *num-vu1-user* 69) ;; TODO?
+
 (defenum vu1-renderer-mask
   ((sky              3)
    (ocean            4)
@@ -34,22 +36,33 @@
 ;; tracked in the generic-bucket-state.
 
 (defenum bucket-id
-  ((merc-tfrag-tex0      10)
+  ((tfrag-tex0           5)
+   (merc-tfrag-tex0     10)
    (generic-tfrag-tex0  11)
+   (tfrag-tex1          12)
    (merc-tfrag-tex1     17)
    (generic-tfrag-tex1  18)
+   (pris-tex0           48)
    (merc-pris0          49)
    (generic-pris0       50)
+   (pris-tex1           51)
    (merc-pris1          52)
    (generic-pris1       53)
    (merc-alpha-tex      45)
    (generic-alpha-tex   46)
+   (shrub-tex0          19)
+   (shrub-tex1          25)
+   (alpha-tex0          31)
+   (alpha-tex1          38)
    (merc-pris-common    55)
    (generic-pris-common 56)
+   (water-tex0          57)
    (merc-water0         58)
    (generic-water0      59)
+   (water-tex1          60)
    (merc-water1         61)
-   (generic-water1      62))
+   (generic-water1      62)
+   (common-page-tex     65))
   :type int32)
 
 (deftype dma-foreground-sink (basic)

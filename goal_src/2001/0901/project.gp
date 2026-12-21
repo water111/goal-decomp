@@ -1,6 +1,9 @@
 ;; goal-reference/jak1/20010901
 ;; September Preview 20010901
 
+(compiler-settings
+  (bugfix-negative-constant #f))
+
 (package kernel
   "gcommon"
   ("gstring-h" "gcommon")
@@ -83,4 +86,29 @@
     ("draw-node-h" "drawable-inline-array-h")
     ("drawable-tree-h" "drawable-group-h")
     ("drawable-actor-h" "drawable-tree-h" "drawable-inline-array-h")
-    ("drawable-ambient-h" "drawable-tree-h" "drawable-inline-array-h" "text-h" "gsound-h")))
+    ("drawable-ambient-h" "drawable-tree-h" "drawable-inline-array-h" "text-h" "gsound-h"))
+  ("hint-control-h" "text-h" "types-h")
+  ("ambient-h" "drawable-ambient-h")
+  ("generic-h" "texture-h" "matrix-h")
+  ("lights-h" "matrix-h" "geometry-h")
+  (library ocean
+    ("ocean-h" "vector-h" "math")
+    ("ocean-texture-h" "ocean-h" "lights-h" "gs")
+    ("ocean-vu1-h" "ocean-h" "matrix-h")
+    ("ocean-near-h" "ocean-vu1-h" "ocean-texture-h" "texture-h"))
+  ("sky-h" "lights-h" "gs" "matrix-h" "texture-h")
+  ("mood-h" "lights-h" "sky-h" "vector")
+  ("time-of-day-h" "mood-h")
+  ("art-h" "mspace-h" "transformq-h" "drawable-h" "file-io" "gsound-h")
+  ("generic-vu1-h" "generic-h")
+  ("merc-h" "art-h" "generic-h")
+  ("generic-merc-h" "merc-h" "generic-vu1-h" "lights-h")
+  ("generic-tie-h" "generic-h")
+  ("generic-work-h" "generic-merc-h" "generic-tie-h")
+  (library shadow
+    ("shadow-cpu-h" "art-h" "generic-h" "geometry-h")
+    ("shadow-vu1-h" "shadow-cpu-h"))
+  ("memcard-h" "display-h" "font-h")
+  ("game-info-h" "memcard-h" "hint-control-h" "ambient-h" "level-h" "settings-h" "art-h")
+  ("wind-h" "types-h")
+  ("prototype-h" "drawable-inline-array-h" "art-h" "wind-h"))

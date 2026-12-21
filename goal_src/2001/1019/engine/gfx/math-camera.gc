@@ -1,0 +1,356 @@
+;;;;;;;;;;;;;;;;;;;;;;
+;; math camera basics
+;;;;;;;;;;;;;;;;;;;;;;
+
+;; the math camera computes the perspective matrix, offsets, and clipping parameters used by
+;; renderers. This is
+;; a 4x4 matrix "camera-temp" combining camera transform and perspective
+;; a 4x1 vector "hmge-scale" containing homogenous coordinate scale factors
+;; a 4x1 vector "hvdf-offset" offset
+
+;; To render a point, renderers will:
+;; - multiply by `camera-temp` matrix to produce p0
+;; - elementwise-multiply p0 by `hmge-scale` to produce `homogenous-pt`
+;; - check for clipping with frustum and near/far planes by comparing `abs(homogenous-pt.xyz)` with `.w`
+;; - perspective divide `p0.xyz / homogenous-pt.w`
+;; - convert to GS format by adding `hvdf-offset` and converting to 4-bit fractional values.
+
+;; the resulting integers are HVDF:
+;; H - horizontal pixel (in fixed-point 28.4)
+;; V - vertical pixel (in fixed-point 28.4)
+;; D - depth (for 24-bit depth buffer)
+;; F - fog value
+
+;; For renderers which know they won't clip, `homogenous-pt.w` is typically substituted with
+;; computed with p0.w / pfog0.
+
+;;;;;;;;;;;;;;;;;;;
+;; fog correction
+;;;;;;;;;;;;;;;;;;;
+
+;; The math-camera matrices are used to compute fogging values, which are a per-vertex uint8 that
+;; tells the GS how "foggy" the color should be. This should be proportional to how far away the vertex
+;; is. There is a scaling factor applied so the fog intensity isn't affected by the field of view angle.
+
+(deftype fog-corrector (structure)
+  ((fog-end   float)
+   (fog-start float))
+  (:documentation "Fog distances corrected for the field of view."))
+
+(defun fog-corrector-setup ((fog fog-corrector) (cam math-camera))
+  "Keep the fog from moving when we zoom."
+  (set! (-> fog fog-end) (* (-> cam fog-end) (-> cam fov-correction-factor)))
+  (set! (-> fog fog-start) (* (-> cam fog-start) (-> cam fov-correction-factor))))
+
+(define *math-camera-fog-correction* (new 'global 'fog-corrector))
+
+(defun-extern sprite-distorter-generate-tables () none)
+
+(defconstant Z_MARGIN 100.0)
+(defconstant CAMERA_GUARD_BAND 4.0)
+
+(defmacro vis-textured-tag (type prim &key (abe 0))
+  `(new 'static ',type :pre 1 :nreg 3
+        :prim (new 'static 'gs-prim :prim (gs-prim-type ,prim)
+                   :iip 1 :tme 1 :fge 1 :abe ,abe)))
+
+(defmacro set-vis-gif! (tag fog strip regs fan)
+  (with-gensyms (dest)
+    `(let ((,dest ,tag))
+       (set! (-> ,dest fog0) ,fog)
+       (set! (-> ,dest strip) (the-as uint ,strip))
+       (set! (-> ,dest regs) (the-as uint ,regs))
+       (set! (-> ,dest fan) (the-as uint ,fan)))))
+
+;; In each plane, A goes through the edge of the screen and B goes through
+;; the edge of the guard band. Save both unit directions and the determinant
+;; of the original pair for the sphere tests.
+(defmacro set-cull-plane! (info camera ratio ax az bx bz cross)
+  (with-gensyms (a za b zb inv-a inv-b)
+    `(let* ((,a (* (-> ,camera d) (-> ,camera ,ratio)))
+            (,za (-> ,camera d))
+            (,b (* CAMERA_GUARD_BAND ,a))
+            (,zb (-> ,camera d)))
+       (let ((,inv-a (/ 1.0 (sqrtf (+ (* ,a ,a) (* ,za ,za)))))
+             (,inv-b (/ 1.0 (sqrtf (+ (* ,b ,b) (* ,zb ,zb))))))
+         (set! (-> ,info ,ax) (* ,a ,inv-a))
+         (set! (-> ,info ,az) (* ,za ,inv-a))
+         (set! (-> ,info ,bx) (* ,b ,inv-b))
+         (set! (-> ,info ,bz) (* ,zb ,inv-b))
+         (set! (-> ,info ,cross) (- (* ,a ,zb) (* ,za ,b)))))))
+
+(defun update-math-camera ((cam math-camera) (video-mode symbol) (aspect symbol))
+  "Set up projection, clipping and fog for this view."
+
+  ;; Compute view frustum slopes
+  (set! (-> cam x-ratio) (tan (* 0.5 (-> cam fov))))
+  (if (= aspect 'aspect4x3)
+      (set! (-> cam y-ratio) (* (/ 3.0 4.0) (-> cam x-ratio)))
+      (set! (-> cam y-ratio) (* (/ 9.0 16.0) (-> cam x-ratio))))
+
+  (let ((x (-> cam x-ratio))
+        (y (-> cam y-ratio))
+        (info (-> cam cull-info)))
+    ;; Project B onto A. Only the vertical projection is used below.
+    (let ((proj-x (/ (+ 1.0 (* 4.0 x x)) (+ 1.0 (* x x))))
+          (proj-y (/ (+ 1.0 (* 4.0 y y)) (+ 1.0 (* y y)))))
+      (set! (-> info x-fact) (/ (+ 1.0 (* 4.0 x x)) (* x (sqrtf (+ 1.0 (* 16.0 x x))))))
+      (set! (-> info y-fact) (/ (+ 1.0 (* 4.0 y y)) (* y (sqrtf (+ 1.0 (* 16.0 y y))))))
+      (set! (-> info z-fact)
+            (sqrtf (+ (* (- proj-y 4.0) (- proj-y 4.0) y y)
+                      (* (- proj-y 1.0) (- proj-y 1.0))))))
+    ;; Distance from the eye to a corner of the near plane.
+    (let ((dx (* x (-> cam d)))
+          (dy (* y (-> cam d))))
+      (set! (-> info cam-radius) (sqrtf (+ (square dx) (square dy) (square (-> cam d))))))
+    (set-cull-plane! info cam x-ratio xz-dir-ax xz-dir-az xz-dir-bx xz-dir-bz xz-cross-ab)
+    (set-cull-plane! info cam y-ratio yz-dir-ay yz-dir-az yz-dir-by yz-dir-bz yz-cross-ab))
+
+  (fog-corrector-setup *math-camera-fog-correction* cam)
+  (matrix-identity! (-> cam camera-rot))
+
+  ;; Set up the matrix
+  (let* ((min-z Z_MARGIN)
+         (max-z (- Z_MAX (the float #x4000) (* 2.0 Z_MARGIN)))
+         (full-range (- Z_MAX Z_MARGIN))
+         ;; fog-slope is d(8-bit fog value)/d(camera-space depth)
+         (fog-slope (/ (* (-> cam d) (- (-> cam fog-min) (-> cam fog-max)))
+                       (- (-> *math-camera-fog-correction* fog-end)
+                          (-> *math-camera-fog-correction* fog-start))))
+         ;; nearer is larger
+         (half-range (* -0.5 (- max-z min-z)))
+         (scale (/ half-range (* (-> cam d) (- (-> cam f) (-> cam d)))))
+         (zoom (-> cam fov-correction-factor)))
+    ;; set up standard perspective matrix
+    (set! (-> cam perspective vector 0 x)
+          (* zoom (- (/ (-> cam x-pix) (* (-> cam x-ratio) (-> cam d))))))
+    (set! (-> cam perspective vector 1 y)
+          (* zoom (- (/ (-> cam y-pix) (* (-> cam y-ratio) (-> cam d))))))
+    (set! (-> cam perspective vector 2 z) (* zoom (+ (-> cam f) (-> cam d)) scale))
+    (set! (-> cam perspective vector 2 w) (* (/ zoom (-> cam d)) fog-slope))
+    (set! (-> cam perspective vector 3 z) (* -2.0 zoom (-> cam d) (-> cam f) scale))
+
+    (let ((h (the float SCREEN_CX))
+          (v (the float SCREEN_CY))
+          (fog-offset (/ (- (* (-> *math-camera-fog-correction* fog-end) (-> cam fog-max))
+                            (* (-> *math-camera-fog-correction* fog-start) (-> cam fog-min)))
+                         (- (-> *math-camera-fog-correction* fog-end)
+                            (-> *math-camera-fog-correction* fog-start))))
+          (depth (* 0.5 (+ max-z min-z))))
+      ;; Get all three clip tests down to +/- w for the VU.
+      (set! (-> cam hmge-scale x) (/ 1.0 (-> cam x-clip)))
+      (set! (-> cam hmge-scale y) (/ 1.0 (-> cam y-clip)))
+      (set! (-> cam hmge-scale z) (/ 1.0 half-range))
+      (set! (-> cam hmge-scale w) (/ 1.0 fog-slope))
+      (set! (-> cam inv-hmge-scale x) (-> cam x-clip))
+      (set! (-> cam inv-hmge-scale y) (-> cam y-clip))
+      (set! (-> cam inv-hmge-scale z) half-range)
+      (set! (-> cam inv-hmge-scale w) fog-slope)
+      (set! (-> cam hvdf-off x) h)
+      (set! (-> cam hvdf-off y) v)
+      (set! (-> cam hvdf-off z) depth)
+      (set! (-> cam hvdf-off w) fog-offset)
+      (set! (-> cam guard x) (/ (-> cam x-clip) (-> cam x-pix)))
+      (set! (-> cam guard y) (/ (-> cam y-clip) (-> cam y-pix)))
+      (set! (-> cam guard z) 1.0)
+      (set! (-> cam guard w) 1.0)
+      (set! (-> cam isometric vector 3 z) (- Z_MAX depth))
+      (set! (-> cam isometric vector 3 w) fog-slope)
+
+      ;; Keep sprites square even though the pixels aren't.
+      (let ((sx (-> cam perspective vector 0 x))
+            (sy (-> cam perspective vector 1 y))
+            (scale (* -1.9996 (-> cam perspective vector 0 x))))
+        (vector-set! (-> cam sprite-2d vector 0) scale 0.0 0.0 0.0)
+        (vector-set! (-> cam sprite-2d vector 1) 0.0 (- (* (/ sy sx) scale)) 0.0 0.0)
+        (vector-set! (-> cam sprite-2d vector 2) 0.0 0.0 (- scale) 0.0)
+        (vector-set! (-> cam sprite-2d vector 3) 0.0 0.0 (* 500000000.0 scale)
+                     (* (* 60.0 scale) (-> cam pfog0)))
+        (vector-copy! (-> cam sprite-2d-hvdf) (-> cam hvdf-off))
+        (set! (-> cam sprite-2d-hvdf x) (the float SCREEN_CX))
+        (set! (-> cam sprite-2d-hvdf y) (the float SCREEN_CY))
+        (set! (-> cam sprite-2d-hvdf z) (-> cam hvdf-off z)))
+      (set! (-> cam pfog0) fog-slope)
+      (set! (-> cam pfog1) fog-offset)
+
+      ;; These are unused and not constructed correctly - probably a leftover from very earlier renderer.
+      (let ((fog 0)
+            (fan (vis-textured-tag gif-tag tri-fan))
+            (fan-trans (vis-textured-tag gif-tag tri-fan :abe 1)))
+        (set! fog (the-as uint (-> cam pfog0)))
+        (set-vis-gif! (-> cam vis-gifs 0) fog
+                      (vis-textured-tag gif-tag-prim tri-strip)
+                      (gs-reg-list st rgbaq xyzf2)
+                      (vis-textured-tag gif-tag-prim tri-fan))
+        ;; BUG: the strip word ends up zero. The primitive is in the high word.
+        (set-vis-gif! (-> cam vis-gifs 1) fog
+                      (new 'static 'gif-tag :pre 1 :nreg 2
+                           :prim (new 'static 'gs-prim :prim (gs-prim-type tri-strip) :iip 1 :fge 1))
+                      (gs-reg-list rgbaq xyzf2)
+                      (vis-textured-tag gif-tag-prim tri-fan))
+        ;; BUG: both translucent tags overwrite the first opaque tag.
+        (set-vis-gif! (-> cam vis-gifs 0) fog
+                      (vis-textured-tag gif-tag-prim tri-strip :abe 1)
+                      (gs-reg-list st rgbaq xyzf2)
+                      (vis-textured-tag gif-tag-prim tri-fan :abe 1))
+        (set-vis-gif! (-> cam vis-gifs 0) fog
+                      (vis-textured-tag gif-tag-prim tri-strip :abe 1)
+                      (gs-reg-list st rgbaq xyzf2)
+                      (vis-textured-tag gif-tag-prim tri-fan :abe 1)))))
+  (if (nonzero? sprite-distorter-generate-tables)
+      (sprite-distorter-generate-tables))
+  cam)
+
+(defmethod new math-camera ((allocation symbol) (type-to-make type))
+  "Start with the NTSC 4 by 3 view."
+  (let ((camera (object-new)))
+    (set! (-> camera d) (meters 0.25))
+    (set! (-> camera f) (meters 10000))
+    (set! (-> camera fov) (deg 64))
+    (set! (-> camera x-pix) (the float SCREEN_HX))
+    (set! (-> camera x-clip) (* CAMERA_GUARD_BAND (the float SCREEN_HX)))
+    (set! (-> camera y-pix) (the float NTSC_SCREEN_HY))
+    (set! (-> camera y-clip) (* CAMERA_GUARD_BAND (the float NTSC_SCREEN_HY)))
+    (set! (-> camera fog-start) (meters 10))
+    (set! (-> camera fog-end) (meters 200))
+    (set! (-> camera fog-max) 255.0)
+    (set! (-> camera fog-min) 150.0)
+    (matrix-identity! (-> camera inv-camera-rot))
+    (matrix-identity! (-> camera camera-rot))
+    (vector-reset! (-> camera trans))
+    (set! (-> camera isometric vector 0 x) 1.0)
+    (set! (-> camera isometric vector 1 y) 0.5)
+    (set! (-> camera isometric vector 2 z) -1.0)
+    (set! (-> camera reset) 1)
+    (set! (-> camera smooth-step) 0.0)
+    (set! (-> camera smooth-t) 0.0)
+    (update-math-camera camera 'ntsc 'aspect4x3)))
+
+(define *math-camera* (new 'global 'math-camera))
+
+(defun math-cam-start-smoothing ((duration float) (start-t float))
+  "Save the old view so we can ease into the new one."
+  (set! (-> *math-camera* smooth-step) (/ 1.0 duration))
+  (set! (-> *math-camera* smooth-t) start-t)
+  (matrix->quaternion (-> *math-camera* inv-camera-rot-smooth-from)
+                      (-> *math-camera* inv-camera-rot-smooth)))
+
+(defun move-target-from-pad ((trans transform) (pad-idx int))
+  "Move the transform from the joystick. Likely a very old debug function."
+  (let ((local-trans (new 'stack 'vector)))
+    (set! (-> local-trans x)
+          (cond
+            ((cpad-hold? pad-idx circle) -80.0)
+            ((cpad-hold? pad-idx square) 80.0)
+            (else 0.0)))
+    (set! (-> local-trans y) 0.0)
+    (set! (-> local-trans z)
+          (cond
+            ((cpad-hold? pad-idx down) -80.0)
+            ((cpad-hold? pad-idx up) 80.0)
+            (else 0.0)))
+    (set! (-> local-trans w) 1.0)
+    ;; Move in camera space, except for the shoulder buttons.
+    (let ((inv-cam-rot (new 'stack 'vector))
+          (cam-rot-mat (new 'stack 'matrix)))
+      (vector-negate! inv-cam-rot (-> trans rot))
+      (matrix-rotate-zyx! cam-rot-mat (-> trans rot))
+      (vector-matrix*! local-trans local-trans cam-rot-mat))
+    (vector+! (-> trans trans) (-> trans trans) local-trans)
+    (set! (-> trans trans w) 1.0))
+  (if (cpad-hold? pad-idx r1) (+! (-> trans trans y) 80.0))
+  (if (cpad-hold? pad-idx r2) (+! (-> trans trans y) -80.0))
+  (if (cpad-hold? pad-idx x) (+! (-> trans rot x) (deg 3)))
+  (if (cpad-hold? pad-idx triangle) (+! (-> trans rot x) (deg -3)))
+  (if (cpad-hold? pad-idx left) (+! (-> trans rot y) (deg 3)))
+  (if (cpad-hold? pad-idx right) (+! (-> trans rot y) (deg -3)))
+  trans)
+
+(defmacro project-point! (out point fixed?)
+  "Transform a point and return #t if it's inside the clip volume."
+  (with-gensyms (flags)
+    `(let ((,flags 0))
+       (l.q vf24 (-> *math-camera* camera-temp vector 0))
+       (l.q vf25 (-> *math-camera* camera-temp vector 1))
+       (l.q vf26 (-> *math-camera* camera-temp vector 2))
+       (l.q vf27 (-> *math-camera* camera-temp vector 3))
+       (l.q vf29 (-> *math-camera* hmge-scale))
+       (l.q vf30 (-> *math-camera* hvdf-off))
+       (l.q vf28 ,point)
+
+       ;; multiply by matrix
+       (mul acc vf24 vf28 :x)
+       (madd acc acc vf25 vf28 :y)
+       (madd acc acc vf26 vf28 :z)
+       (madd vf28 acc vf27 vf0 :w)
+       (add vf23 vf0 vf0 :w)
+
+       ;; Clip before the divide. Fog stays linear in z.
+       (mul vf31 vf28 vf29)
+       (clip.vf vf31 vf31)
+       (div Q vf0 :w vf31 :w)
+       (wait.q)
+       (m ,flags Clipping)
+       (mul vf28 :xyz vf28 Q)
+       (mul vf23 vf23 Q)
+       (add vf28 vf28 vf30)
+       (max.vf vf28 :w vf28 vf0 :x)
+       ,@(if fixed? '((cvt.w.s vf28 vf28 :fixed 4)) '())
+       (s.q vf28 ,out)
+       (zero? (logand ,flags #x3f)))))
+
+(defun transform-point-vector! ((out vector) (point vector))
+  "Project to screen coordinates and check clipping."
+  (project-point! out point #f))
+
+(defun transform-point-qword! ((out vector4w) (point vector))
+  "Same thing with four fractional bits for the GS."
+  (project-point! out point #t))
+
+(defun transform-point-vector-scale! ((out vector) (point vector))
+  "Project and return the perspective scale in x."
+  (project-point! out point #f)
+  (the-as float vf23))
+
+(defun init-for-transform ((object-matrix matrix))
+  "Load VU0 with the transform, clip and lighting registers."
+  (let ((normal (new 'stack 'matrix))
+        (project (new 'stack 'matrix))
+        (colors (new 'stack 'vector4s-3))
+        (ambient (new 'stack 'vector))
+        (lights (new 'stack 'vector4s-3)))
+    (matrix*! project object-matrix (-> *math-camera* camera-temp))
+    (matrix-3x3-inverse-transpose! normal object-matrix)
+
+    ;; One white light along x. The other two are off.
+    (vector-set! ambient 0.4 0.4 0.4 1.0)
+    (vector-set! (-> colors vector 0) 1.0 1.0 1.0 1.0)
+    (vector-set! (-> colors vector 1) 0.0 0.0 0.0 1.0)
+    (vector-set! (-> colors vector 2) 0.0 0.0 0.0 1.0)
+    (vector-set! (-> lights vector 0) 1.0 0.0 0.0 1.0)
+    (vector-set! (-> lights vector 1) 0.0 1.0 0.0 1.0)
+    (vector-set! (-> lights vector 2) 0.0 0.0 1.0 1.0)
+
+    (l.q TRANSFORM_REG_HMGE_SCALE (-> *math-camera* hmge-scale))
+    (l.q TRANSFORM_REG_HVDF_OFF (-> *math-camera* hvdf-off))
+    (l.q TRANSFORM_REG_GIFTEX (& (-> *math-camera* giftex)))
+    (let ((max-color 255))
+      (m TRANSFORM_REG_MAX_COLOR max-color)
+      (m max-color TRANSFORM_REG_MAX_COLOR))
+    (cvt.s.w TRANSFORM_REG_MAX_COLOR TRANSFORM_REG_MAX_COLOR)
+
+    (l.q TRANSFORM_REG_PROJECT_0 project)
+    (l.q TRANSFORM_REG_PROJECT_1 project 16)
+    (l.q TRANSFORM_REG_PROJECT_2 project 32)
+    (l.q TRANSFORM_REG_PROJECT_3 project 48)
+    (l.q TRANSFORM_REG_NORMAL_0 normal)
+    (l.q TRANSFORM_REG_NORMAL_1 normal 16)
+    (l.q TRANSFORM_REG_NORMAL_2 normal 32)
+    (l.q TRANSFORM_REG_LIGHT_0 lights)
+    (l.q TRANSFORM_REG_LIGHT_1 lights 16)
+    (l.q TRANSFORM_REG_LIGHT_2 lights 32)
+    (l.q TRANSFORM_REG_COLOR_0 colors)
+    (l.q TRANSFORM_REG_COLOR_1 colors 16)
+    (l.q TRANSFORM_REG_COLOR_2 colors 32)
+    (l.q TRANSFORM_REG_AMBIENT ambient)
+    #f))

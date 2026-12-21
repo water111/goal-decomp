@@ -1,0 +1,22 @@
+(deftype-extern collide-list)
+(deftype-extern ambient-list)
+
+(deftype drawable (basic)
+  ((id      int16) ;; visibility bit number
+   (bsphere vector :inline #t :print-as vector))
+  (:methods
+    (defmethod login ((this _type_)) _type_)
+    (defmethod draw ((this _type_) (parent _type_) (frame display-frame)) none)
+    ;; For a group of siblings, count includes this node.
+    (defmethod collide-with-box ((this _type_) (count int) (hits collide-list)) none)
+    (defmethod collide-y-probe ((this _type_) (count int) (hits collide-list)) none)
+    (defmethod collide-ray ((this _type_) (count int) (hits collide-list)) none)
+    (defmethod collect-stats ((this _type_)) none)
+    (defmethod debug-draw ((this _type_) (parent drawable) (frame display-frame)) none)
+    (defmethod unpack-vis ((this _type_) (dst (pointer int8)) (src (pointer int8))) (pointer int8))
+    (defmethod collect-ambients ((this _type_) (bounds sphere) (count int) (hits ambient-list)) none))
+  (:documentation "Base class for nodes in the scene graph."))
+
+(deftype drawable-error (drawable)
+  ((name string))
+  (:documentation "Draws a sphere and an error message at the center of the bounding sphere."))

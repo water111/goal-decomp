@@ -164,10 +164,10 @@ impl FileCompiler<'_> {
         } else if i32::try_from(n).is_ok() || (u32::try_from(n).is_ok() && n as u16 == 0) {
             let hi = (n >> 16) as u16;
             let lo = n as u16;
-            if hi <= i16::MAX as u16 {
+            // BUG: Early GOAL zero-extended negative constants that didn't fit in i16.
+            if hi <= i16::MAX as u16 || (n < 0 && self.settings.bugfix_negative_constant) {
                 self.asm(Opcode::Lui, [VReg(dst), imm(I16(hi as i16))], form)?;
             } else {
-                // BUG: Original GOAL zero-extends even negative constants that don't fit in i16.
                 self.asm(Opcode::Ori, [VReg(dst), zero(), imm(U16(hi))], form)?;
                 self.asm(Opcode::Dsll, [VReg(dst), VReg(dst), imm(ShiftAmount(16))], form)?;
             }

@@ -1,0 +1,344 @@
+;; Font textures live in the spare 8 bits of the 24-bit depth buffer.
+
+(defenum font-color
+  (default
+   white
+   transparent
+   red
+   orange
+   yellow
+   green
+   blue
+   cyan
+   pink
+   menu-selected
+   menu-selected-parent
+   menu
+   menu-parent
+   menu-func-bad
+   menu-flag-on
+   menu-flag-on-parent
+   menu-flag-off
+   menu-flag-off-parent
+   menu-invalid
+   flat-yellow
+   progress-memcard
+   pad-back
+   pad-shine
+   pad-square
+   pad-circle
+   pad-triangle
+   pad-x
+   progress-blue
+   progress-yellow
+   progress-selected
+   progress-percent)
+  :type uint64)
+
+(defenum font-flags
+  (shadow
+   kerning
+   middle
+   middle-vert
+   right
+   large)
+  :bit-list #t
+  :type uint32)
+
+(deftype char-verts (structure)
+  ((pos    vector 4 :inline #t)
+   (color  vector 4 :inline #t)
+   (tex-st vector 4 :inline #t))
+  (:documentation "Four corners of a character in strip order."))
+
+(deftype char-color (structure)
+  ((color rgba 4))
+  (:documentation "One packed color per corner."))
+
+(define *font-default-matrix*
+  (new 'static 'matrix
+       :vector (new 'static 'inline-array vector 4
+                    (static-vector 1.0 0.0 0.0 0.0)
+                    (static-vector 0.0 1.0 0.0 0.0)
+                    (static-vector 0.0 0.0 1.0 0.0)
+                    (static-vector (- (the float SCREEN_HX)) 0.0 0.0 1.0))))
+
+(deftype font-context (basic)
+  ((origin     vector :inline #t)
+   (strip-gif  vector :inline #t)
+   (width      float)
+   (height     float)
+   (projection float)
+   (color      font-color)
+   (flags      font-flags)
+   (mat        matrix)
+   (start-line uint32)
+   (scale      float))
+  (:documentation "Where and how to draw a string.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (mat matrix) (x int) (y int)
+                    &key (color font-color (font-color default))
+                         (flags font-flags (font-flags shadow kerning)))
+      _type_)
+    (defmethod set-mat! ((this _type_) (mat matrix)) _type_)
+    (defmethod set-origin! ((this _type_) (x int) (y int)) _type_)
+    (defmethod set-depth! ((this _type_) (z int)) _type_)
+    (defmethod set-w! ((this _type_) (w float)) _type_)
+    (defmethod set-width! ((this _type_) (width int)) _type_)
+    (defmethod set-height! ((this _type_) (height int)) _type_)
+    (defmethod set-projection! ((this _type_) (proj float)) _type_)
+    (defmethod set-color! ((this _type_) (color font-color)) _type_)
+    (defmethod set-flags! ((this _type_) (flags font-flags)) _type_)
+    (defmethod set-start-line! ((this _type_) (start-line uint)) _type_)
+    (defmethod set-scale! ((this _type_) (scale float)) _type_)))
+
+(defmethod set-mat! ((this font-context) (mat matrix))
+  "Set the character transform matrix."
+  (declare (inline))
+  (set! (-> this mat) mat)
+  this)
+
+(defmethod set-origin! ((this font-context) (x int) (y int))
+  "Set the integer screen-space origin."
+  (declare (inline))
+  (set! (-> this origin x) (the float x))
+  (set! (-> this origin y) (the float y))
+  this)
+
+(defmethod set-depth! ((this font-context) (z int))
+  "Set the integer depth coordinate."
+  (declare (inline))
+  (set! (-> this origin z) (the float z))
+  this)
+
+(defmethod set-w! ((this font-context) (w float))
+  "Set the homogeneous origin coordinate."
+  (declare (inline))
+  (set! (-> this origin w) w)
+  this)
+
+(defmethod set-width! ((this font-context) (width int))
+  "Set the text layout width in pixels."
+  (declare (inline))
+  (set! (-> this width) (the float width))
+  this)
+
+(defmethod set-height! ((this font-context) (height int))
+  "Set the text layout height in pixels."
+  (declare (inline))
+  (set! (-> this height) (the float height))
+  this)
+
+(defmethod set-projection! ((this font-context) (proj float))
+  "Set the font projection scale."
+  (declare (inline))
+  (set! (-> this projection) proj)
+  this)
+
+(defmethod set-color! ((this font-context) (color font-color))
+  "Select the font color-table entry."
+  (declare (inline))
+  (set! (-> this color) color)
+  this)
+
+(defmethod set-flags! ((this font-context) (flags font-flags))
+  "Replace the font rendering flags."
+  (declare (inline))
+  (set! (-> this flags) flags)
+  this)
+
+(defmethod set-start-line! ((this font-context) (start-line uint))
+  "Set the first line used for multiline drawing."
+  (declare (inline))
+  (set! (-> this start-line) start-line)
+  this)
+
+(defmethod set-scale! ((this font-context) (scale float))
+  "Set the glyph scale."
+  (declare (inline))
+  (set! (-> this scale) scale)
+  this)
+
+(defmacro reset-font-depth! (context)
+  "Use the camera's isometric depth without rounding it to an integer."
+  (with-gensyms (ctx)
+    `(let ((,ctx ,context))
+       (set! (-> ,ctx origin z) (-> *math-camera* isometric vector 3 z))
+       ,ctx)))
+
+(defmethod new font-context ((allocation symbol) (type-to-make type) (mat matrix) (x int) (y int)
+                             &key (color font-color (font-color default))
+                                  (flags font-flags (font-flags shadow kerning)))
+  "Start with the full screen and the camera's isometric depth."
+  (let ((this (object-new)))
+    (set-mat! this mat)
+    (set-origin! this x y)
+    (reset-font-depth! this)
+    (set-w! this 1.0)
+    (set-width! this SCREEN_SX)
+    (set-height! this PAL_SCREEN_SY)
+    (set-projection! this 1.0)
+    (set-color! this color)
+    (set-flags! this flags)
+    (set-start-line! this 0)
+    (set-scale! this 1.0)
+    this))
+
+(deftype font-work (structure)
+  ((font-tmpl          dma-gif-packet :inline #t)
+   (char-tmpl          dma-gif-packet :inline #t)
+   (tex1-tmpl          uint64 2)
+   (small-font-lo-tmpl uint64 2)
+   (small-font-hi-tmpl uint64 2)
+   (large-font-lo-tmpl uint64 2)
+   (large-font-hi-tmpl uint64 2)
+   (size1-small        vector :inline #t)
+   (size2-small        vector :inline #t)
+   (size3-small        vector :inline #t)
+   (size1-large        vector :inline #t)
+   (size2-large        vector :inline #t)
+   (size3-large        vector :inline #t)
+   (size-st1           vector :inline #t)
+   (size-st2           vector :inline #t)
+   (size-st3           vector :inline #t)
+   (save               vector :inline #t)
+   (save-color         vector 4 :inline #t)
+   (current-verts      char-verts :inline #t)
+   (src-verts          char-verts :inline #t)
+   (dest-verts         char-verts :inline #t)
+   (justify            vector 64 :inline #t)
+   (color-shadow       vector4w :inline #t)
+   (color-table        char-color 64 :inline #t)
+   (buf                dma-buffer)
+   (str-ptr            uint32)
+   (flags              font-flags)
+   (reg-save           uint32 5))
+  (:documentation "Packet templates, colors and scratch space for draw-string."))
+
+;; DIRECT sends the GIF tag and one quadword per register.
+(defmacro font-packet (&rest regs)
+  (let* ((nreg (length regs))
+         (qwc (+ 1 nreg)))
+    `(new 'static 'dma-gif-packet
+          :dma-vif (new 'static 'dma-packet
+                        :dma (new 'static 'dma-tag :qwc ,qwc :id (dma-tag-id cnt))
+                        :vif1 (new 'static 'vif-tag :imm ,qwc :cmd (vif-tag-type direct)))
+          :gif (new 'static 'array uint64 2
+                    (new 'static 'gif-tag64 :nloop 1 :eop 1 :pre 1 :nreg ,nreg
+                         :prim (new 'static 'gs-prim :prim (gs-prim-type tri-strip)
+                                    :iip 1 :tme 1 :abe 1))
+                    (gs-reg-list ,@regs)))))
+
+(defmacro font-verts ()
+  `(new 'static 'char-verts
+        :pos (new 'static 'inline-array vector 4
+                  (new 'static 'vector :w 1.0)
+                  (new 'static 'vector :w 1.0)
+                  (new 'static 'vector :w 1.0)
+                  (new 'static 'vector :w 1.0))
+        :tex-st (new 'static 'inline-array vector 4
+                     (new 'static 'vector :z 1.0)
+                     (new 'static 'vector :z 1.0)
+                     (new 'static 'vector :z 1.0)
+                     (new 'static 'vector :z 1.0))))
+
+(defmacro font-gradient (top bottom &key (top-right #f) &key (bottom-right #f))
+  "Colors run across the top of the strip, then across the bottom."
+  `(new 'static 'char-color
+        :color (new 'static 'array rgba 4
+                    (static-rgba ,@top)
+                    (static-rgba ,@(or top-right top))
+                    (static-rgba ,@bottom)
+                    (static-rgba ,@(or bottom-right bottom)))))
+
+(define *font-work*
+  (new 'static 'font-work
+       :font-tmpl (font-packet ad)
+       :char-tmpl (font-packet ad st rgbaq xyzf2 st rgbaq xyzf2 st rgbaq xyzf2 st rgbaq xyzf2)
+       :tex1-tmpl (new 'static 'array uint64 2
+                       (new 'static 'gs-tex1 :mmag 1 :mmin 1) (gs-reg tex1-1))
+       ;; Fill in TEX0 once we know where the textures landed.
+       :small-font-lo-tmpl (new 'static 'array uint64 2 0 (gs-reg tex0-1))
+       :small-font-hi-tmpl (new 'static 'array uint64 2 0 (gs-reg tex0-1))
+       :large-font-lo-tmpl (new 'static 'array uint64 2 0 (gs-reg tex0-1))
+       :large-font-hi-tmpl (new 'static 'array uint64 2 0 (gs-reg tex0-1))
+
+       ;; Offsets from the first corner to the other three.
+       :size1-small (static-vector 12.0 0.0 0.0 0.5)
+       :size2-small (static-vector 0.0 8.0 0.0 8.0)
+       :size3-small (static-vector 12.0 8.0 0.0 8.0)
+       :size1-large (static-vector 24.0 0.0 0.0 1.0)
+       :size2-large (static-vector 0.0 16.0 0.0 16.0)
+       :size3-large (static-vector 24.0 16.0 0.0 16.0)
+       :size-st1 (static-vector 0.08985 0.0 0.0 0.5)
+       :size-st2 (static-vector 0.0 0.06153846 0.0 0.5)
+       :size-st3 (static-vector 0.08985 0.06153846 0.0 0.5)
+       :current-verts (font-verts)
+       :src-verts (font-verts)
+       :dest-verts (font-verts)
+       :color-shadow (new 'static 'vector4w :w #x80)
+
+       ;; Indexed by font-color.
+       :color-table
+       (new 'static 'inline-array char-color 64
+         (font-gradient (#x70 #x78 #x70 #x80) (#x30 #x38 #x30 #x80)) ;; default
+         (font-gradient (#x80 #x80 #x80 #x80) (#x60 #x60 #x60 #x80)) ;; white
+         (font-gradient (#x80 #x80 #x80 #x40) (#x60 #x60 #x60 #x40)) ;; transparent
+         (font-gradient (#x80 #x60 #x20 #x80) (#x60 #x00 #x00 #x80)) ;; red
+         (font-gradient (#x80 #x64 #x00 #x80) (#x80 #x00 #x00 #x80)) ;; orange
+         (font-gradient (#x80 #x80 #x00 #x80) (#x28 #x28 #x00 #x80)) ;; yellow
+         (font-gradient (#x20 #x80 #x20 #x80) (#x00 #x30 #x00 #x80)) ;; green
+         (font-gradient (#x40 #x40 #x80 #x80) (#x00 #x00 #x60 #x80)) ;; blue
+         (font-gradient (#x00 #x80 #x80 #x80) (#x00 #x20 #x50 #x80)) ;; cyan
+         (font-gradient (#x80 #x40 #x80 #x80) (#x30 #x00 #x30 #x80)) ;; pink
+         (font-gradient (#x60 #x80 #x80 #x80) (#x00 #x40 #x60 #x80)) ;; menu-selected
+         (font-gradient (#x40 #x60 #x60 #x80) (#x00 #x20 #x40 #x80)) ;; menu-selected-parent
+         (font-gradient (#x80 #x80 #x80 #x80) (#x50 #x50 #x50 #x80)) ;; menu
+         (font-gradient (#x50 #x50 #x50 #x80) (#x28 #x28 #x28 #x80)) ;; menu-parent
+         (font-gradient (#x80 #x54 #x00 #x80) (#x60 #x00 #x00 #x80)) ;; menu-func-bad
+         (font-gradient (#x70 #x80 #x30 #x80) (#x00 #x60 #x00 #x80)) ;; menu-flag-on
+         (font-gradient (#x48 #x58 #x08 #x80) (#x00 #x38 #x00 #x80)
+                       :top-right (#x48 #x58 #x10 #x80)) ;; menu-flag-on-parent
+         (font-gradient (#x58 #x60 #x58 #x80) (#x30 #x40 #x30 #x80)) ;; menu-flag-off
+         (font-gradient (#x40 #x48 #x40 #x80) (#x18 #x28 #x18 #x80)) ;; menu-flag-off-parent
+         (font-gradient (#x30 #x20 #x30 #x80) (#x30 #x20 #x30 #x80)) ;; menu-invalid
+         (font-gradient (#x80 #x79 #x48 #x80) (#x80 #x79 #x48 #x80)) ;; flat-yellow
+         (font-gradient (#x20 #x5e #x78 #x80) (#x80 #x7d #x4f #x80)) ;; progress-memcard
+         (font-gradient (#x1d #x1d #x1d #x80) (#x1d #x1d #x1d #x80)) ;; pad-back
+         (font-gradient (#x40 #x40 #x40 #x80) (#x40 #x40 #x40 #x80)) ;; pad-shine
+         (font-gradient (#x7a #x4d #x65 #x80) (#x7a #x4d #x65 #x80)) ;; pad-square
+         (font-gradient (#x7a #x34 #x34 #x80) (#x7a #x34 #x34 #x80)) ;; pad-circle
+         (font-gradient (#x10 #x65 #x4c #x80) (#x10 #x65 #x4c #x80)) ;; pad-triangle
+         (font-gradient (#x46 #x4a #x78 #x80) (#x46 #x4a #x78 #x80)) ;; pad-x
+         (font-gradient (#x57 #x7e #x80 #x80) (#x29 #x63 #x79 #x80)
+                       :bottom-right (#x29 #x63 #x70 #x80)) ;; progress-blue
+         (font-gradient (#x7f #x7b #x33 #x80) (#x76 #x40 #x14 #x80)) ;; progress-yellow
+         (font-gradient (#x79 #x79 #x02 #x80) (#x1b #x51 #x20 #x80)) ;; progress-selected
+         (font-gradient (#x47 #x68 #x7a #x80) (#x00 #x3c #x4f #x80))))) ;; progress-percent
+
+(defun font-set-tex0 ((dest (pointer gs-tex0)) (tex texture) (tex-addr uint)
+                      (psm uint) (clut-addr uint))
+  "TEX0 takes addresses in 64-word blocks. The CLUT address is already in blocks."
+  (set! (-> dest)
+        (new 'static 'gs-tex0
+             :tcc 1 :cld 1
+             :psm psm
+             :tbp0 (/ (the-as int tex-addr) 64)
+             :tbw (-> tex width 0)
+             :tw (log2 (-> tex w))
+             :th (log2 (-> tex h))
+             :cbp clut-addr)))
+
+;; Optional hooks see the four corners before and after the matrix multiply.
+(defun-extern draw-string ((str string) (buf dma-buffer) (ctxt font-context)
+                           &key (pre-transform (function font-work none) #f)
+                                (post-transform (function font-work none) #f))
+  float)
+
+(defun-extern draw-string-xy ((str string) (buf dma-buffer) (x int) (y int)
+                              &key (color font-color (font-color default))
+                                   (flags font-flags (font-flags shadow kerning)))
+  float)
+
+(defun-extern draw-string-adv ((str string) (buf dma-buffer) (ctxt font-context)) float)
+(defun-extern get-string-length ((str string) (ctxt font-context)) float)

@@ -198,6 +198,12 @@
     ,@(map (lambda (code) `(,func ,code ,@args))
            '(1 2 3 4 5 6 7 10 11 12 13))))
 
+(defenum interrupt
+  ((vbof 3)
+   (vif1 5))
+  :type int32)
+
+(defun-extern install-handler ((source interrupt) (handler (function int))) int)
 (defun-extern install-debug-handler ((exception int) handler) none)
 
 (defun install-default-debug-handler (handler)

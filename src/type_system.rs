@@ -328,7 +328,7 @@ impl Type {
     }
 
     pub fn flags(&self) -> u64 {
-        u64::from(self.flag_size() as u16)
+        u64::from(self.flag_size())
             | (u64::from(self.heap_base) << 16)
             | ((self.methods.len() as u64) << 32)
     }

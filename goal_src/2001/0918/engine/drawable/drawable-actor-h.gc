@@ -1,0 +1,18 @@
+(deftype drawable-actor (drawable)
+  ((actor entity-actor :offset 8))
+  (:documentation "entities for actors placed in the level."))
+
+(deftype drawable-tree-actor (drawable-tree)
+  ()
+  (:inspector #f)
+  (:documentation "top-level tree containing drawable-actors."))
+
+(deftype drawable-inline-array-actor (drawable-inline-array)
+  ((data drawable-actor 1 :inline #t)
+   (pad  uint32))
+  (:inspector #f)
+  (:documentation "inline storage of drawable-actor."))
+
+(defmethod draw ((this drawable-tree-actor) (tree drawable-tree-actor) (frame display-frame))
+  "Nothing to do, drawing is managed by the live actor processes."
+  (none))

@@ -1,0 +1,50 @@
+;; Ambient entities are spatial triggers for background sounds, hints, points of
+;; interest, lighting, weather, and similar level effects. They reuse the drawable system
+;; despite not truly being drawable.
+
+(deftype-extern entity-ambient)
+
+(deftype drawable-ambient (drawable)
+  ((ambient entity-ambient :offset 8))
+  (:documentation "a placed ambient in the scene graph")
+  (:methods
+    (defmethod execute-ambient ((this _type_) (pos vector)) none)))
+
+(deftype drawable-tree-ambient (drawable-tree)
+  ()
+  (:documentation "a top-level tree of drawable-ambients in a level")
+  (:inspector #f))
+
+(deftype drawable-inline-array-ambient (drawable-inline-array)
+  ((data drawable-ambient 1 :inline #t)
+   (pad  uint32))
+  (:documentation "inline storage of drawable ambients.")
+  (:inspector #f))
+
+(defmethod draw ((this drawable-tree-ambient) (tree drawable-tree-ambient) (frame display-frame))
+  "Ambient triggers have no geometry to draw."
+  (none))
+
+(defmethod unpack-vis ((this drawable-tree-ambient) (dst (pointer int8)) (src (pointer int8)))
+  "Ambient trees consume no visibility data."
+  src)
+
+(deftype level-hint (process)
+  ((text-id-to-display text-id)
+   (sound-to-play      string)
+   (sound-id           sound-id)
+   (mode               symbol)
+   (total-time         time-frame)
+   (total-off-time     time-frame)
+   (last-time          time-frame)
+   (voicebox           handle))
+  (:documentation "definintion of a hint to play, and its state.")
+  (:methods
+    (defmethod print-text ((this _type_)) none)
+    (defmethod appeared-for-long-enough? ((this _type_)) symbol))
+  (:states
+    (level-hint-ambient-sound string)
+    (level-hint-error string string)
+    level-hint-exit
+    level-hint-normal
+    (level-hint-sidekick string)))

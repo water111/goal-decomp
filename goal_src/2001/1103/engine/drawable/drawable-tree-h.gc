@@ -1,0 +1,13 @@
+(deftype drawable-tree (drawable-group)
+  ()
+  (:inspector #f)
+  (:documentation
+   "top-level grouping of drawables arranged in a tree hierarchy for culling.
+    More specific classes should be derived for each renderer."))
+
+(deftype drawable-tree-array (drawable-group)
+  ((trees drawable-tree 1 :overlay-at (-> data 0)))
+  (:documentation
+   "Array of trees, the top level grouping for drawables within a level.
+    Typically there are ~5-15 trees per level of various kinds.")
+  (:inspector #f))

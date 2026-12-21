@@ -18,6 +18,7 @@ use crate::ir::{
     MoveWidth, RegKind, StackSlot, StaticData, VRegDef, VRegId, gpr, imm,
 };
 use crate::objectfile::{MAIN_SEGMENT, TOP_LEVEL_SEGMENT, segment_idx_from_nickname};
+use crate::project::CompilerSettings;
 use crate::read::SpanRef;
 use crate::scheme_object::{
     ClosureId, Error, KeywordParam, ListIterator, Object, Pair, Symbol, Value, it,
@@ -142,6 +143,7 @@ pub(crate) struct FileCompiler<'a> {
     pub goos: &'a mut Goos,
     pub specs: &'a mut TypeSpecTable,
     pub defs: DefinitionContext<'a>,
+    settings: &'a CompilerSettings,
     codegen: &'a Codegen,
     default_segment: usize,
     current: FunctionEnv,
@@ -162,12 +164,14 @@ impl<'a> FileCompiler<'a> {
         goos: &'a mut Goos,
         specs: &'a mut TypeSpecTable,
         defs: DefinitionContext<'a>,
+        settings: &'a CompilerSettings,
         codegen: &'a Codegen,
     ) -> Self {
         Self {
             goos,
             specs,
             defs,
+            settings,
             codegen,
             default_segment: MAIN_SEGMENT,
             current: FunctionEnv::default(),

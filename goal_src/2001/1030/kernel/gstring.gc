@@ -447,4 +447,10 @@
 (define *stdcon* *stdcon0*)
 
 ;; shared temporary strings.
+(defmacro str-format (fmt &rest args)
+  "The next str-format will overwrite this string."
+  `(begin
+     (format (clear *temp-string*) ,fmt ,@args)
+     *temp-string*))
+
 (define *temp-string* (new 'global 'string 256 (the string #f)))

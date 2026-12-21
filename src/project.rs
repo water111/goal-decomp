@@ -29,7 +29,40 @@ struct ProjectBuilder {
     refs: BTreeMap<NodeId, Object>,
 }
 
+pub struct CompilerSettings {
+    pub bugfix_negative_constant: bool,
+}
+
+impl CompilerSettings {
+    fn parse(form: Object, heap: &Heap, st: &SymbolTable) -> Result<Self, Error> {
+        let mut entries = it(form);
+        let head = entries.next_e(heap)?;
+        if st.lookup(head.symi_e()?) != "compiler-settings" {
+            return Err(head.err("expected compiler-settings at the start of the project"));
+        }
+
+        let mut bugfix_negative_constant = None;
+        while let Some(entry) = entries.next(heap) {
+            let [key, value] = it(entry?).collect_exact(heap)?;
+            let name = st.lookup(key.symi_e()?);
+            match name {
+                "bugfix-negative-constant" => {
+                    if bugfix_negative_constant.replace(value.bool_e()?).is_some() {
+                        return Err(key.err(format!("duplicate compiler setting {name}")));
+                    }
+                }
+                _ => return Err(key.err(format!("unknown compiler setting {name}"))),
+            }
+        }
+        Ok(Self {
+            bugfix_negative_constant: bugfix_negative_constant
+                .ok_or_else(|| form.err("missing compiler setting bugfix-negative-constant"))?,
+        })
+    }
+}
+
 pub struct Project {
+    pub settings: CompilerSettings,
     node: BTreeMap<NodeId, Node>,
     pub build_order: Vec<NodeId>,
     pub files: BTreeMap<SymId, FileId>,
@@ -168,7 +201,12 @@ impl ProjectBuilder {
     }
 
     /// Convert to a project, creating an error if any libraries are undefined.
-    fn finish(mut self, st: &SymbolTable, reader: &mut Reader) -> Result<Project, Error> {
+    fn finish(
+        mut self,
+        st: &SymbolTable,
+        reader: &mut Reader,
+        settings: CompilerSettings,
+    ) -> Result<Project, Error> {
         for (&id, obj) in &self.refs {
             if self.nodes.contains_key(&id) {
                 continue;
@@ -195,6 +233,7 @@ impl ProjectBuilder {
         let visibility = self.build_visibility(&order, &files, reader.num_files());
 
         Ok(Project {
+            settings,
             node: self.nodes,
             build_order: order,
             files,
@@ -256,11 +295,12 @@ pub fn parse_project_file(
     let mut forms = it(contents);
 
     let run = || {
+        let settings = CompilerSettings::parse(forms.next_e(heap)?, heap, st)?;
         while let Some(form) = forms.next(heap) {
             b.parse(form?, heap, st)?;
         }
 
-        b.finish(st, reader)
+        b.finish(st, reader, settings)
     };
 
     run().map_err(|e| format!("{}\n{}", e.err, reader.format_err_span(&e.loc)))

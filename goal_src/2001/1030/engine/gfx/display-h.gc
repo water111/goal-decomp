@@ -174,3 +174,20 @@
 
 (defmacro frames-per-second ()
   `(-> *display* frames-per-second))
+
+(defmacro calc-frame (display)
+  `(-> ,display frames (-> ,display on-screen) frame))
+
+(defmacro with-dma-buffer-add-bucket (binding &rest body)
+  "Append the chain built by body to a bucket in the current frame."
+  (let ((buf (car (car binding)))
+        (source (cadr (car binding)))
+        (bucket (cadr binding)))
+    (with-gensyms (start end)
+      `(let* ((,buf ,source)
+              (,start (-> ,buf base)))
+         ,@body
+         (let ((,end (the (pointer dma-tag) (-> ,buf base))))
+           (dma-buffer-add-packet ,buf (new 'static 'dma-tag :id (dma-tag-id next)) 0 0)
+           (dma-bucket-insert-tag (the (inline-array dma-bucket) (-> (calc-frame *display*) bucket-group))
+                                  ,bucket ,start ,end))))))

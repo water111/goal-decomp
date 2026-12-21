@@ -5,6 +5,9 @@
     `(let ((,value ,x))
        (* ,value ,value))))
 
+(defmacro minmax (x lo hi)
+  `(max (min ,x ,hi) ,lo))
+
 (defun truncate ((x float))
   "Truncate x toward zero, returning a float
    containing an integer."

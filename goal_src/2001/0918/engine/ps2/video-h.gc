@@ -24,10 +24,18 @@
 
 ;; Height of the screen (in half-height frames) for NTSC and PAL.
 (defconstant NTSC_SCREEN_SY 224)
+(defconstant NTSC_SCREEN_HY (/ NTSC_SCREEN_SY 2))
 (defconstant PAL_SCREEN_SY 256) 
 
-;; Last 64 pages of GS memory, enough for a 512 x 256 depth buffer.
+;; Largest value in the 24-bit depth buffer.
+(defconstant Z_MAX (the float #xffffff))
+
+;; Two color buffers and a depth buffer at the top of GS memory.
+;; Leave room for PAL even in NTSC mode.
+(defconstant FRAME_BUFFER_PAGES (* SCREEN_PAGES_WIDE (/ PAL_SCREEN_SY PSMCT32_PAGE_HEIGHT)))
 (defconstant Z_BUFFER #x1c0)
+(defconstant FRAME_BUFFER_1 (- Z_BUFFER FRAME_BUFFER_PAGES))
+(defconstant FRAME_BUFFER_0 (- FRAME_BUFFER_1 FRAME_BUFFER_PAGES))
 
 (deftype video-parms (structure)
   ((set-video-mode              symbol)
@@ -52,7 +60,7 @@
        :set-video-mode #f
        :reset-video-mode #f
        :screen-sy NTSC_SCREEN_SY
-       :screen-hy (/ NTSC_SCREEN_SY 2)
+       :screen-hy NTSC_SCREEN_HY
        ;; BUG (?): these should be SY/2 (corrected in display.gc)
        :screen-miny (- SCREEN_CY NTSC_SCREEN_SY)
        :screen-maxy (+ SCREEN_CY NTSC_SCREEN_SY)

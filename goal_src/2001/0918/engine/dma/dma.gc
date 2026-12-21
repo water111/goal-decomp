@@ -126,8 +126,8 @@
 
 (defun dma-initialize ()
   "Mask the tag mismatch error on both VIFs. Hardware bug."
-  (set! (-> VIF0_BANK err me0) 1)
-  (set! (-> VIF1_BANK err me0) 1)
+  (set! (-> *vif0-bank* err me0) 1)
+  (set! (-> *vif1-bank* err me0) 1)
   (none))
 
 (defconstant VU0_DATA_MEM (the (pointer uint32) #x11004000))
@@ -181,7 +181,7 @@
 (defun reset-vif1-path ()
   "If DMA or rendering is hung, use Sony functions to reset rendering hardware."
   (inspect VIF1_DMA_BANK)
-  (inspect VIF1_BANK)
+  (inspect *vif1-bank*)
   (reset-path)
   (reset-graph 1 1 *video-reset-parm* 1)
   (format 0 "gkernel: vif1 path reset!~%")

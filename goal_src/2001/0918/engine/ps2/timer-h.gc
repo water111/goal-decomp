@@ -25,7 +25,7 @@
   ((hold uint32 :offset 48 :print-as hex)))
 
 (defconstant TIMER0_BANK (the timer-hold-bank #x10000000))
-(defconstant TIMER1_BANK (the timer-hold-bank #x10000800))
+(defconstant *timer-profile* (the timer-hold-bank #x10000800))
 (defconstant TIMER2_BANK (the timer-bank #x10001000))
 (defconstant TIMER3_BANK (the timer-bank #x10001800))
 
@@ -44,7 +44,9 @@
   (set! (-> timer count) 0)
   (none))
 
-(timer-init TIMER1_BANK (new 'static 'timer-mode :clks (timer-clock-selection busclk/256) :cue 1))
+(timer-init *timer-profile* (new 'static 'timer-mode :clks (timer-clock-selection busclk/256) :cue 1))
+
+(defconstant *profile-gap-color* (static-rgba #x40 0 #x40 #x80))
 
 (deftype profile-frame (structure)
   ((name       symbol)
@@ -71,9 +73,9 @@
     (defmethod new ((heap symbol) (type type)) _type_)
     (defmethod get-frame-ticks ((this _type_)) uint)
     (defmethod reset ((this _type_)) _type_)
-    (defmethod add-frame ((this _type_) (name symbol) (color rgba)) profile-frame)
-    (defmethod add-end-frame ((this _type_) (name symbol) (color rgba)) profile-frame)
-    (defmethod draw ((this _type_) (buf dma-buffer) (y int)) float)))
+    (defmethod add-band ((this _type_) (name symbol) (color rgba)) profile-frame)
+    (defmethod end-band ((this _type_) (name symbol) (color rgba)) profile-frame)
+    (defmethod draw ((this _type_) (buf dma-buffer) (y int)) none)))
 
 (defmethod get-frame-ticks ((this profile-bar))
   (-> this data (- (-> this profile-frame-count) 2) time-stamp))
@@ -81,5 +83,5 @@
 (defmacro add-ee-profile-frame (name &key (r 0) &key (g 0) &key (b 0) &key (a #x80))
   "Create a new profile frame at the current time."
   `(when *debug-segment*
-     (add-frame (-> *display* frames (-> *display* on-screen) frame profile-bar 0)
+     (add-band (-> *display* frames (-> *display* on-screen) frame profile-bar 0)
                 ,name (static-rgba ,r ,g ,b ,a))))

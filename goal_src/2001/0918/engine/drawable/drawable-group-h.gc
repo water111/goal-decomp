@@ -1,0 +1,10 @@
+(deftype drawable-group (drawable)
+  ((length int16 :offset 6) ;; in the padding before bsphere.
+   (data   drawable 1))
+  (:inspector #f)
+  (:documentation "List of drawable references.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (length int)) _type_)))
+
+;; unused counter.
+(define *collide-nodes* 0)

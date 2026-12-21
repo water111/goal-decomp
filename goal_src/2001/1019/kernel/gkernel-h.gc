@@ -160,14 +160,14 @@
 ;; A process can remove itself from all its engines when it dies.
 
 (deftype connectable (structure)
-  ((next0 connectable)
-   (prev0 connectable)
-   (next1 connectable)
-   (prev1 connectable))
+  ((next0 connectable :print-as connectable)
+   (prev0 connectable :print-as connectable)
+   (next1 connectable :print-as connectable)
+   (prev1 connectable :print-as connectable))
   (:c-type #t)
   (:documentation
    "Linked-list node for processes belonging to an engine.
-    List 0 is the list of engines we belong to, list 1 is the list of processes."))
+    List 0 links slots in an engine. List 1 links connections owned by a process."))
 
 (deftype process (process-tree)
   ((pool             dead-pool)    ;; the memory pool we came from, and should return to when we die
@@ -433,7 +433,7 @@
 (define-extern *debug-draw-pauseable* symbol)
 
 (defun-extern enter-state (arg0 arg1 arg2 arg3 arg4 arg5) object)
-(defun-extern process-disconnect ((proc process)) int)
+(defun-extern process-disconnect ((proc process)) none)
 (defun-extern change-parent ((this process-tree) (new-parent process-tree)) process-tree)
 
 (defun-extern search-process-tree ((obj process-tree) (func (function process-tree object)))

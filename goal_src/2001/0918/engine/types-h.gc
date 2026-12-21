@@ -21,6 +21,12 @@
   (:documentation
    "Game time in 60ths of a second."))
 
+(defmacro seconds (x)
+  "Convert a literal number of seconds to whole game frames."
+  `(the time-frame ,(* 1 (* x 60))))
+
+(defconstant TIME_FRAMES_PER_SECOND (seconds 1))
+
 (defun-extern get-current-time () time-frame)
 
 (deftype part-id (uint32)

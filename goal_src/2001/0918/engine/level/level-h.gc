@@ -79,6 +79,11 @@
    (art-group                 load-dir-art-group)
    (info                      level-load-info)
    (texture-page              texture-page 9)
+   (tfrag-page                texture-page :overlay-at (-> texture-page 0) :print-as nothing)
+   (pris-page                 texture-page :overlay-at (-> texture-page 1) :print-as nothing)
+   (shrub-page                texture-page :overlay-at (-> texture-page 2) :print-as nothing)
+   (alpha-page                texture-page :overlay-at (-> texture-page 3) :print-as nothing)
+   (water-page                texture-page :overlay-at (-> texture-page 4) :print-as nothing)
    (loaded-texture-page       texture-page 16)
    (loaded-texture-page-count int32)
    (foreground-sink-group     dma-foreground-sink-group 3 :inline #t)
@@ -86,6 +91,12 @@
    (entity                    entity-links-array)
    (ambient                   entity-ambient-data-array)
    (closest-object            float 9)
+   (closest-tfrag             float :overlay-at (-> closest-object 0) :print-as nothing)
+   (closest-shrub             float :overlay-at (-> closest-object 2) :print-as nothing)
+   (closest-alpha             float :overlay-at (-> closest-object 3) :print-as nothing)
+   (closest-tie               float :overlay-at (-> closest-object 5) :print-as nothing)
+   (closest-fg-tfrag          float :overlay-at (-> closest-object 6) :print-as nothing)
+   (closest-fg-pris           float :overlay-at (-> closest-object 7) :print-as nothing)
    (upload-size               int32 9)
    (level-distance            float :print-as meters)
    (inside-sphere?            symbol)
@@ -198,6 +209,7 @@
         :inside-boxes? #f))
 
 (define-extern *level* level-group)
+(defun-extern level-remap-texture ((id texture-id)) texture-id)
 
 (when (zero? *level*)
   (set! *level*

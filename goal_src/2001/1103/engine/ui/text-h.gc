@@ -1,0 +1,30 @@
+;; Each game string has a language-independent text-id. The IDs are also
+;; shared with short spoken clips such as Daxter hints.
+(defenum text-id
+  ()
+  :type uint32)
+
+(deftype game-text (structure)
+  ((id   text-id)
+   (text string))
+  (:pad-inline-arrays #f))
+
+(deftype game-text-info (basic)
+  ((length      int32)
+   (language-id int32)
+   (group-name  string)
+   (data        game-text 0 :inline #t))
+  (:dynamic-size #t)
+  (:documentation "Text for one language and group, sorted by id for binary search.")
+  (:methods
+    (defmethod lookup-text! ((this _type_) (id text-id) (return-false? symbol)) string)))
+
+;; One COMMON text object per language.
+(define *text-group-names* (new 'static 'array string 1 "common"))
+
+;; Heap for the currently loaded COMMON text object.
+(define *common-text-heap* (new 'global 'kheap))
+(define *common-text* (the game-text-info #f))
+
+(defun-extern print-game-text ((str string) (ctx font-context) (no-draw symbol)
+                               (alpha int) (line-height int)) float)

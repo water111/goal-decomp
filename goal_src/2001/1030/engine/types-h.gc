@@ -16,12 +16,16 @@
 (defmacro deg (x)
   `(* ANGLE_UNITS_PER_TURN ,(* (/ 1.0 360.0) x)))
 
-(defconstant TIME_FRAMES_PER_SECOND 300.0)
-
 (deftype time-frame (int64)
   ()
   (:documentation
    "Game time in 300ths of a second."))
+
+(defmacro seconds (x)
+  "Convert a literal number of seconds to whole game ticks."
+  `(the time-frame ,(* 1 (* x 300))))
+
+(defconstant TIME_FRAMES_PER_SECOND (the float (seconds 1)))
 
 (defun-extern get-current-time () time-frame)
 (defun-extern get-integral-current-time () time-frame)
