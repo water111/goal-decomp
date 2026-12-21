@@ -137,6 +137,7 @@ impl Asm {
             sym!("sqrt") => Self::WriteQ(Opcode::Vsqrt),
             sym!("rsqrt") => Self::WriteQ(Opcode::Vrsqrt),
             sym!("div") => Self::WriteQ(Opcode::Vdiv),
+            sym!("clip.vf") => Self::Generic(Opcode::Vclip),
             sym!("wait.q") => Self::Generic(Opcode::Vwaitq),
             sym!("nop.vf") => Self::Generic(Opcode::Vnop),
             sym!("opmul") => Self::OpMul,
@@ -270,7 +271,9 @@ impl FileCompiler<'_> {
 
     fn asm_dst(&mut self, arg: Object) -> Result<(IrReg, Val), Error> {
         let error = || arg.err("expected a register variable or register name");
-        let value = self.symbol_value(arg.sym_e()?).ok_or_else(error)?;
+        let value = self.with_expanded_form(arg, |this, dst| {
+            this.symbol_value(dst.sym_e()?).ok_or_else(error)
+        })?;
         let reg = match &value.kind {
             ValKind::Local(reg) => IrReg::VReg(*reg),
             ValKind::Hreg(reg) => IrReg::Hreg(reg.clone()),
@@ -368,7 +371,16 @@ impl FileCompiler<'_> {
                 let dst = args.next_e(&self.goos.heap)?;
                 if let (IrReg::Hreg(Register::Vf(reg)), _) = self.asm_dst(dst)? {
                     let mask = self.vu_mask(&mut args)?;
-                    let [src] = args.collect_exact(&self.goos.heap)?;
+                    let src = args.next_e(&self.goos.heap)?;
+                    let vector = if args.ended() {
+                        vector
+                    } else {
+                        let [key, bits] = args.collect_exact(&self.goos.heap)?;
+                        if key.symi_e()? != sym!(":fixed") {
+                            return Err(key.err("expected :fixed"));
+                        }
+                        vu::fixed_conversion(vector, self.constant_i64(bits)?, bits)?
+                    };
                     let dst = Ee(Operand::Register(Register::Vf(reg)));
                     Ir::Asm(vector, [imm(mask), dst, self.vu_src(src)?].into())
                 } else {

@@ -1509,6 +1509,10 @@ impl<'a> FileCompiler<'a> {
         let layout = self.memory_layout(ty)?;
         let (op, src) = if layout.size() == 16 {
             self.quad_store_source(value, form)?
+        } else if layout == MemoryLayout::Float && matches!(value.kind, ValKind::Constant(_)) {
+            let dst = IrReg::VReg(self.new_reg(RegKind::Fpr));
+            self.move_to(dst.clone(), &value, MovePolicy::Coalesce, form)?;
+            (Opcode::Swc1, dst)
         } else {
             let op = layout.store_op().map_err(|e| form.err(e))?;
             (op, self.to_reg_of(&value, layout.reg_kind(), form)?)

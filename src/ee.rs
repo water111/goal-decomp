@@ -738,6 +738,7 @@ impl fmt::Display for FpcReg {
 pub struct ViReg(u8);
 
 impl ViReg {
+    pub const CLIPPING: Self = Self(18);
     pub const R: Self = Self(20);
     pub const Q: Self = Self(22);
 

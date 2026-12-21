@@ -171,8 +171,8 @@ impl FileCompiler<'_> {
             // LUI would sign-extend bit 31.
             self.asm(Opcode::Ori, [VReg(dst), zero(), imm(U16((n >> 16) as u16))], form)?;
             self.asm(Opcode::Dsll, [VReg(dst), VReg(dst), imm(ShiftAmount(16))], form)
-        } else if n as u32 == 0 && i16::try_from(n >> 32).is_ok() {
-            self.asm(Opcode::Addiu, [VReg(dst), zero(), imm(I16((n >> 32) as i16))], form)?;
+        } else if n as u32 == 0 {
+            self.load_integer(dst, n >> 32, form)?;
             self.asm(Opcode::Dsll32, [VReg(dst), VReg(dst), imm(ShiftAmount(0))], form)
         } else {
             self.emit(Ir::Integer(dst, n), form)

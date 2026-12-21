@@ -25,7 +25,7 @@ struct Node {
 #[derive(Default)]
 struct ProjectBuilder {
     nodes: BTreeMap<NodeId, Node>,
-    roots: Vec<NodeId>,
+    first_seen: Vec<NodeId>,
     refs: BTreeMap<NodeId, Object>,
 }
 
@@ -48,55 +48,46 @@ impl NodeId {
 impl ProjectBuilder {
     /// Parse a reference or definition: "filename" or (library name deps..) or ("filename" deps...)
     fn parse(&mut self, obj: Object, heap: &Heap, st: &mut SymbolTable) -> Result<NodeId, Error> {
-        let id = match obj.value {
-            // plain string -> file
-            Value::String(s) => NodeId::File(st.intern(heap.strings.get(s))),
-            // plain symbol -> library
-            Value::Symbol(Symbol::Interned(s)) => NodeId::Library(s),
-            // definition
+        let (id, definition) = match obj.value {
+            Value::String(s) => (NodeId::File(st.intern(heap.strings.get(s))), None),
+            Value::Symbol(Symbol::Interned(s)) => (NodeId::Library(s), None),
             Value::Pair(_) => {
                 let mut args = it(obj);
                 let head = args.next_e(heap)?;
-
-                // thing being defined (filname or library)
                 let (id, kind) = match head.value {
-                    // filename -> file
                     Value::String(s) => {
                         (NodeId::File(st.intern(heap.strings.get(s))), NodeKind::File)
                     }
-                    // library or package -> library
                     Value::Symbol(Symbol::Interned(s))
                         if s == sym!("library") || s == sym!("package") =>
                     {
                         let name = args.next_e(heap)?.symi_e()?;
-                        (
-                            NodeId::Library(name),
-                            NodeKind::Library {
-                                package: s == sym!("package"),
-                            },
-                        )
+                        let package = s == sym!("package");
+                        (NodeId::Library(name), NodeKind::Library { package })
                     }
                     _ => return Err(head.err("expected filename, library or package")),
                 };
-
-                // accumulate dependencies, which themselves may be definitions
-                let mut dependencies = Vec::new();
-                while let Some(arg) = args.next(heap) {
-                    dependencies.push(self.parse(arg?, heap, st)?);
-                }
-
-                let node = Node { kind, dependencies };
-
-                if self.nodes.insert(id, node).is_some() {
-                    return Err(obj.err("duplicate definition"));
-                }
-
-                id
+                (id, Some((kind, args)))
             }
             _ => return Err(obj.err("expected project node")),
         };
 
-        self.refs.entry(id).or_insert(obj);
+        // Record the name before descending into its dependencies.
+        self.refs.entry(id).or_insert_with(|| {
+            self.first_seen.push(id);
+            obj
+        });
+
+        if let Some((kind, mut args)) = definition {
+            let mut dependencies = Vec::new();
+            while let Some(arg) = args.next(heap) {
+                dependencies.push(self.parse(arg?, heap, st)?);
+            }
+            let node = Node { kind, dependencies };
+            if self.nodes.insert(id, node).is_some() {
+                return Err(obj.err("duplicate definition"));
+            }
+        }
         Ok(id)
     }
 
@@ -199,14 +190,7 @@ impl ProjectBuilder {
             }
         }
 
-        let mut order = Vec::new();
-        let mut done = BTreeSet::new();
-        let mut active = BTreeSet::new();
-
-        for &id in &self.roots {
-            self.visit(id, &mut active, &mut done, &mut order)?;
-        }
-
+        let order = self.build_order()?;
         let files = self.resolve_files(&order, reader, st)?;
         let visibility = self.build_visibility(&order, &files, reader.num_files());
 
@@ -218,29 +202,47 @@ impl ProjectBuilder {
         })
     }
 
-    fn visit(
-        &self,
-        id: NodeId,
-        active: &mut BTreeSet<NodeId>,
-        done: &mut BTreeSet<NodeId>,
-        order: &mut Vec<NodeId>,
-    ) -> Result<(), Error> {
-        if done.contains(&id) {
-            return Ok(());
+    /// Among nodes whose dependencies are satisfied, take the first mentioned in the project.
+    fn build_order(&self) -> Result<Vec<NodeId>, Error> {
+        let mut ready = BTreeSet::new();
+        let mut dependents = BTreeMap::<NodeId, Vec<usize>>::new();
+        let mut remaining = Vec::new();
+        for (index, id) in self.first_seen.iter().enumerate() {
+            let deps = &self.nodes[id].dependencies;
+            remaining.push(deps.len());
+            if deps.is_empty() {
+                ready.insert(index);
+            }
+            for &dep in deps {
+                dependents.entry(dep).or_default().push(index);
+            }
         }
 
-        if !active.insert(id) {
+        let mut order = Vec::new();
+        while let Some(index) = ready.pop_first() {
+            let id = self.first_seen[index];
+            order.push(id);
+            if let Some(users) = dependents.remove(&id) {
+                for user in users {
+                    remaining[user] -= 1;
+                    if remaining[user] == 0 {
+                        ready.insert(user);
+                    }
+                }
+            }
+        }
+
+        // Follow unresolved dependencies to report a node on the cycle itself.
+        if let Some(&start) = dependents.keys().next() {
+            let mut seen = BTreeSet::new();
+            let mut id = start;
+            while seen.insert(id) {
+                let deps = &self.nodes[&id].dependencies;
+                id = *deps.iter().find(|d| dependents.contains_key(d)).unwrap();
+            }
             return Err(self.refs[&id].err("dependency cycle"));
         }
-
-        for &dep in &self.nodes[&id].dependencies {
-            self.visit(dep, active, done, order)?;
-        }
-
-        active.remove(&id);
-        done.insert(id);
-        order.push(id);
-        Ok(())
+        Ok(order)
     }
 }
 
@@ -255,8 +257,7 @@ pub fn parse_project_file(
 
     let run = || {
         while let Some(form) = forms.next(heap) {
-            let root = b.parse(form?, heap, st)?;
-            b.roots.push(root);
+            b.parse(form?, heap, st)?;
         }
 
         b.finish(st, reader)

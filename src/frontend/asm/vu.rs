@@ -3,6 +3,7 @@ use crate::ee::{FixedKind, Lane, VfReg, ViReg};
 
 pub(crate) fn vu_register(name: &str) -> Option<Register> {
     match name {
+        "Clipping" => Some(Register::Vi(ViReg::CLIPPING)),
         "R" => Some(Register::Vi(ViReg::R)),
         "Q" => Some(Register::Vi(ViReg::Q)),
         _ if name.starts_with("vf") => {
@@ -18,6 +19,21 @@ pub(crate) fn vu_register(name: &str) -> Option<Register> {
         }
         _ => None,
     }
+}
+
+pub(super) fn fixed_conversion(op: Opcode, bits: i64, at: Object) -> Result<Opcode, Error> {
+    use Opcode::*;
+    Ok(match (op, bits) {
+        (Vitof0 | Vftoi0, 0) => op,
+        (Vitof0, 4) => Vitof4,
+        (Vitof0, 12) => Vitof12,
+        (Vitof0, 15) => Vitof15,
+        (Vftoi0, 4) => Vftoi4,
+        (Vftoi0, 12) => Vftoi12,
+        (Vftoi0, 15) => Vftoi15,
+        (Vitof0 | Vftoi0, _) => return Err(at.err("expected 0, 4, 12 or 15 fractional bits")),
+        _ => return Err(at.err(":fixed requires a conversion")),
+    })
 }
 
 pub(super) enum Destination {

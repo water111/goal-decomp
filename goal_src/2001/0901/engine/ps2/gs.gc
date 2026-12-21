@@ -461,20 +461,24 @@
 
 ;; GIF packets
 
-(deftype gif-tag-prim (uint32)
-  ()
-  (:documentation "Word of the GIF tag containing the primitive."))
-
-(deftype gif-tag-count (uint32)
-  ()
-  (:documentation "Word of the GIF tag containing the loop count."))
-
 (defenum gif-flag
   (packed
    reg-list
    image
    disable)
   :type uint8)
+
+(deftype gif-tag-prim (uint32)
+  ((id   uint16 :size 14)
+   (pre  uint8 :size 1)
+   (prim gs-prim :size 11)
+   (flg  gif-flag :size 2)
+   (nreg uint8 :size 4))
+  (:documentation "Word of the GIF tag containing the primitive."))
+
+(deftype gif-tag-count (uint32)
+  ()
+  (:documentation "Word of the GIF tag containing the loop count."))
 
 (deftype gif-tag64 (uint64)
   ((nloop uint16 :size 15)

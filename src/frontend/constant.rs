@@ -145,7 +145,7 @@ impl FileCompiler<'_> {
         Ok((code, Some(value)))
     }
 
-    /// `the-as` preserves the bits. `the` converts floats at runtime.
+    /// `the-as` preserves the bits. `the` converts the value.
     fn fold_the(&mut self, head: Object, mut args: ListIterator, form: Object) -> Result<Folding, Error> {
         let [spec, expr] = args.collect_exact(&self.goos.heap)?;
         let (expr, value) = self.fold(expr)?;
@@ -161,10 +161,20 @@ impl FileCompiler<'_> {
                 (Constant::Int(x), true) => Constant::Float(f32::from_bits(x as u32)),
                 (value, _) => value,
             };
-        } else if ty != c.ty {
-            if self.value_type(ty)?.is_some_and(|v| v.fpr)
-                || self.value_type(c.ty)?.is_some_and(|v| v.fpr)
+        } else if ty != c.ty && self.numeric_mode(ty)? == Some(MathMode::Float) {
+            let Constant::Int(n) = c.value else {
+                return Ok((code, None));
+            };
+            // Leave inexact conversions to the EE and its rounding mode.
+            if !matches!(self.numeric_mode(c.ty)?, Some(MathMode::Int | MathMode::Uint))
+                || i32::try_from(n).is_err()
+                || n as f32 as i64 != n
             {
+                return Ok((code, None));
+            }
+            c.value = Constant::Float(n as f32);
+        } else if ty != c.ty {
+            if self.value_type(c.ty)?.is_some_and(|v| v.fpr) {
                 return Ok((code, None));
             }
             let shift = self.cast_shift(c.ty, ty)?;

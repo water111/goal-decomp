@@ -5,7 +5,7 @@
    (strip uint32)
    (regs  uint32)
    (fan   uint32))
-  (:documentation "Fog value and GIF tag pieces for strips and fans."))
+  (:documentation "Fog value and GIF tag pieces for strips and fans. Lefover from old renderers."))
 
 (deftype math-camera (basic)
   ((d                          float :print-as meters)
@@ -60,3 +60,23 @@
     (defmethod new ((allocation symbol) (type-to-make type)) _type_)))
 
 (define-extern *math-camera* math-camera)
+
+;; VU0 registers loaded by init-for-transform.
+(defconstant TRANSFORM_REG_PROJECT_0 vf1)
+(defconstant TRANSFORM_REG_PROJECT_1 vf2)
+(defconstant TRANSFORM_REG_PROJECT_2 vf3)
+(defconstant TRANSFORM_REG_PROJECT_3 vf4)
+(defconstant TRANSFORM_REG_MAX_COLOR vf6)
+(defconstant TRANSFORM_REG_HMGE_SCALE vf7)
+(defconstant TRANSFORM_REG_HVDF_OFF vf8)
+(defconstant TRANSFORM_REG_GIFTEX vf9)
+(defconstant TRANSFORM_REG_NORMAL_0 vf17)
+(defconstant TRANSFORM_REG_NORMAL_1 vf18)
+(defconstant TRANSFORM_REG_NORMAL_2 vf19)
+(defconstant TRANSFORM_REG_LIGHT_0 vf23)
+(defconstant TRANSFORM_REG_LIGHT_1 vf24)
+(defconstant TRANSFORM_REG_LIGHT_2 vf25)
+(defconstant TRANSFORM_REG_AMBIENT vf26)
+(defconstant TRANSFORM_REG_COLOR_0 vf27)
+(defconstant TRANSFORM_REG_COLOR_1 vf28)
+(defconstant TRANSFORM_REG_COLOR_2 vf29)
