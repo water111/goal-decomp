@@ -27,3 +27,5 @@
   ()
   (:documentation
    "Index in particle table."))
+
+(deftype-extern level)

@@ -1,0 +1,160 @@
+;; Three screen buffers and two sets of DMA buffers.
+
+;; This file is generally a bit of a mess, they have tons of unused
+;; dma buffers, gif-tags, etc. It's very likely this code survived many
+;; different engine design experiments.
+
+;; Conceptually, DMA buffer and framebuffer are double buffered:
+;; The engine writes DMA-buffer A while VU1 reads DMA-buffer B.
+;; GS renders to frame buffer A while B is displayed on screen.
+
+;; The z-buffer is only needed during drawing so it is not double-buffered.
+
+(deftype display-env (structure)
+  ((pmode   gs-pmode :print-as hex)
+   (smode2  gs-smode2 :print-as hex)
+   (dspfb   gs-display-fb :print-as hex)
+   (display gs-display :print-as hex)
+   (bgcolor gs-bgcolor :print-as hex))
+  (:align-inline #f)
+  (:documentation "GS settings for putting a frame on screen."))
+
+(deftype draw-env (structure)
+  ((frame1         gs-frame :print-as hex)
+   (frame1addr     uint64 :print-as hex)
+   (zbuf1          gs-zbuf :print-as hex)
+   (zbuf1addr      uint64 :print-as hex)
+   (xyoffset1      gs-xy-offset :print-as hex)
+   (xyoffset1addr  uint64 :print-as hex)
+   (scissor1       gs-scissor :print-as hex)
+   (scissor1addr   uint64 :print-as hex)
+   (prmodecont     gs-prmode-cont :print-as hex)
+   (prmodecontaddr uint64 :print-as hex)
+   (colclamp       gs-color-clamp :print-as hex)
+   (colclampaddr   uint64 :print-as hex)
+   (dthe           gs-dthe :print-as hex)
+   (dtheaddr       uint64 :print-as hex)
+   (test1          gs-test :print-as hex)
+   (test1addr      uint64 :print-as hex))
+  (:documentation "Eight A+D writes to set up drawing into a frame."))
+
+(defun put-draw-env ((packet (pointer gif-tag)))
+  "Send the GIF tag and the draw-env right after it."
+  (dma-send GIF_DMA_BANK (the-as uint packet) (1+ (-> packet 0 nloop))))
+
+(deftype display-frame (basic)
+  ((buffer       dma-buffer 11)
+   (calc-buf     dma-buffer :overlay-at (-> buffer 1))
+   (vu1-buf      dma-buffer :overlay-at calc-buf)
+   (debug-buf    dma-buffer :overlay-at (-> buffer 8))
+   (global-buf   dma-buffer :overlay-at (-> buffer 9))
+   (bucket-group dma-bucket :overlay-at (-> buffer 10))
+   (profile-bar  profile-bar 2)
+   (run-time     int64))
+  (:documentation "DMA buffers and timing for one frame.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type)) _type_)))
+
+(defmethod new display-frame ((allocation symbol) (type-to-make type))
+  "Allocate a display-frame. Doesn't allocate dma-buffers, only profile bars."
+  (let ((this (object-new)))
+    (set! (-> this calc-buf) (the-as dma-buffer 0))
+    (set! (-> this global-buf) (the-as dma-buffer 0))
+    (set! (-> this debug-buf) (the-as dma-buffer 0))
+    (when *debug-segment*
+      (set! (-> this profile-bar 0) (new 'debug 'profile-bar))
+      (set! (-> this profile-bar 1) (new 'debug 'profile-bar)))
+    this))
+
+(deftype virtual-frame (structure)
+  ((display      display-env)
+   (display-last display-env)
+   (gif          (pointer gif-tag) :print-as hex)
+   (draw         draw-env)
+   (frame        display-frame))
+  (:align-inline #f)
+  (:documentation "Screen and DMA buffers for one turn through the display loop."))
+
+(deftype display (basic)
+  ((display-env0       display-env :inline #t)
+   (display-env1       display-env :inline #t)
+   (display-env2       display-env :inline #t)
+   (gif-tag0           gif-tag :print-as hex)
+   (draw0              draw-env :inline #t)
+   (gif-tag1           gif-tag :print-as hex)
+   (draw1              draw-env :inline #t)
+   (gif-tag2           gif-tag :print-as hex)
+   (draw2              draw-env :inline #t)
+   (on-screen          int32)
+   (last-screen        int32)
+   (frames             virtual-frame 6 :inline #t)
+   (bg-clear-color     rgba 4)
+   (game-frame-counter time-frame)
+   (real-frame-counter time-frame)
+   (time-ratio         float)
+   (seconds-per-frame  float)
+   (frames-per-second  float))
+  (:documentation "Screen buffers, draw packets and frame timing.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (psm int) (w int)
+                    (h int) (ztest int) (zpsm int)) _type_)
+    (defmethod time-ratio-set! ((this _type_) (ratio float)) float)))
+
+(define-extern *display* display)
+(defun-extern set-display ((obj display) (psm int) (w int) (h int) (ztest int) (zpsm int)) display)
+
+(defmethod new display ((allocation symbol) (type-to-make type) (psm int) (w int)
+                        (h int) (ztest int) (zpsm int))
+  (let ((this (object-new)))
+    (set-display this psm w h ztest zpsm)
+
+    (set! (-> this frames 0 display) (-> this display-env0))
+    (set! (-> this frames 1 display) (-> this display-env1))
+    (set! (-> this frames 2 display) (-> this display-env2))
+    (set! (-> this frames 3 display) (-> this display-env0))
+    (set! (-> this frames 4 display) (-> this display-env1))
+    (set! (-> this frames 5 display) (-> this display-env2))
+
+    (set! (-> this frames 0 display-last) (-> this display-env2))
+    (set! (-> this frames 1 display-last) (-> this display-env0))
+    (set! (-> this frames 2 display-last) (-> this display-env1))
+    (set! (-> this frames 3 display-last) (-> this display-env2))
+    (set! (-> this frames 4 display-last) (-> this display-env0))
+    (set! (-> this frames 5 display-last) (-> this display-env1))
+
+    (set! (-> this frames 0 gif) (&-> this gif-tag0))
+    (set! (-> this frames 1 gif) (&-> this gif-tag1))
+    (set! (-> this frames 2 gif) (&-> this gif-tag2))
+    (set! (-> this frames 3 gif) (&-> this gif-tag0))
+    (set! (-> this frames 4 gif) (&-> this gif-tag1))
+    (set! (-> this frames 5 gif) (&-> this gif-tag2))
+
+    (set! (-> this frames 0 draw) (-> this draw0))
+    (set! (-> this frames 1 draw) (-> this draw1))
+    (set! (-> this frames 2 draw) (-> this draw2))
+    (set! (-> this frames 3 draw) (-> this draw0))
+    (set! (-> this frames 4 draw) (-> this draw1))
+    (set! (-> this frames 5 draw) (-> this draw2))
+
+    (set! (-> this frames 0 frame) (new 'global 'display-frame))
+    (set! (-> this frames 1 frame) (new 'global 'display-frame))
+    (set! (-> this frames 2 frame) (-> this frames 0 frame))
+    (set! (-> this frames 3 frame) (-> this frames 1 frame))
+    (set! (-> this frames 4 frame) (-> this frames 0 frame))
+    (set! (-> this frames 5 frame) (-> this frames 1 frame))
+
+    (default-buffer-init *default-regs-buffer*)
+    (set! (-> this bg-clear-color 0) (static-rgba #x80 #x80 #x80 #x80))
+    (set! (-> this bg-clear-color 1) (static-rgba #x80 #x80 #x80 #x80))
+    (set! (-> this bg-clear-color 2) (static-rgba #x80 #x80 #x80 #x80))
+    (set! (-> this bg-clear-color 3) (static-rgba #x80 #x80 #x80 #x80))
+    this))
+
+(define *pre-draw-hook* (the-as (function object none) nothing))
+(define *post-draw-hook* (the-as (function dma-buffer none) nothing))
+
+(defmacro seconds-per-frame ()
+  `(-> *display* seconds-per-frame))
+
+(defmacro frames-per-second ()
+  `(-> *display* frames-per-second))

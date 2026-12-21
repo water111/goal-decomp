@@ -234,10 +234,8 @@ impl FileCompiler<'_> {
 
         if matches!(op, MathOp::Min | MathOp::Max) && mode != MathMode::Float {
             // Preserve the accumulator before evaluating a possibly effectful RHS.
-            let lhs = self.to_vreg(&result, RegKind::Gpr, first)?;
             let dst = self.new_gpr();
-            let (width, policy) = (MoveWidth::Infer, MovePolicy::NoCoalesce);
-            self.emit(Ir::Move { dst: IrReg::VReg(dst), src: IrReg::VReg(lhs), width, policy }, form)?;
+            self.move_to(IrReg::VReg(dst), &result, MovePolicy::NoCoalesce, first)?;
             let rhs = self.math_arg(arg, mode)?;
             let (other, _) = self.copy_to_gpr(&rhs, arg)?;
             let cmp = if mode.is_signed() { Opcode::Slt } else { Opcode::Sltu };

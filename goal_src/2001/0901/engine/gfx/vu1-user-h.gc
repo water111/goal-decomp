@@ -34,7 +34,22 @@
 ;; tracked in the generic-bucket-state.
 
 (defenum bucket-id
-  ()
+  ((merc-tfrag-tex0      9)
+   (generic-tfrag-tex0  10)
+   (merc-tfrag-tex1     15)
+   (generic-tfrag-tex1  16)
+   (merc-pris0          17)
+   (generic-pris0       18)
+   (merc-pris1          19)
+   (generic-pris1       20)
+   (merc-alpha-tex      21)
+   (generic-alpha-tex   22)
+   (merc-pris-common    42)
+   (generic-pris-common 43)
+   (merc-water0         44)
+   (generic-water0      45)
+   (merc-water1         46)
+   (generic-water1      47))
   :type int32)
 
 (deftype dma-foreground-sink (basic)
@@ -53,8 +68,6 @@
 (deftype generic-dma-foreground-sink (dma-foreground-sink)
   ((state generic-bucket-state :inline #t))
   (:documentation "Where to send generic foreground DMA for a level."))
-
-(deftype-extern level)
 
 (deftype dma-foreground-sink-group (basic)
   ((sink         dma-foreground-sink 3)

@@ -1,0 +1,224 @@
+;; Two levels can be loaded at once. The default level is for shared stuff.
+
+(defconstant LEVEL_COUNT 2)
+
+(deftype-extern bsp-header)
+(deftype-extern drawable)
+(deftype-extern engine)
+(deftype-extern entity-links-array)
+(deftype-extern entity-ambient-data-array)
+(deftype-extern entity-links)
+(deftype-extern mood-context)
+
+(deftype level-vis-info (basic)
+  ((level              symbol)
+   (from-level         symbol)
+   (from-bsp           bsp-header)
+   (flags              uint32 :print-as hex)
+   (length             uint32)
+   (allocated-length   uint32)
+   (dictionary-length  uint32)
+   (dictionary         uint32 :print-as hex)
+   (string-block       uint32 :print-as hex)
+   (ramdisk            uint32)
+   (vis-bits           pointer)
+   (current-vis-string uint32)
+   (vis-string         uint32 0))
+  (:dynamic-size #t)
+  (:documentation "Visibility of one level from a camera in this or a neighboring level."))
+
+(defmethod asize-of ((this level-vis-info))
+  "Include the dictionary after the header."
+  (+ (-> level-vis-info size) (-> this dictionary-length)))
+
+(deftype level-load-info (basic)
+  ((name-list         symbol 3)
+   (index             int32)
+   (name              symbol :overlay-at (-> name-list 0))
+   (visname           symbol :overlay-at (-> name-list 1))
+   (nickname          symbol :overlay-at (-> name-list 2))
+   (packages          pair)
+   (sound-banks       pair)
+   (music-bank        symbol)
+   (ambient-sounds    pair)
+   (mood              symbol)
+   (mood-func         symbol)
+   (ocean             symbol)
+   (sky               symbol)
+   (sun-fade          float)
+   (continues         pair)
+   (tasks             pair)
+   (priority          int32)
+   (load-commands     pair)
+   (alt-load-commands pair)
+   (bsp-mask          uint64)
+   (bsphere           sphere)
+   (buzzer            int32)
+   (bottom-height     float :print-as meters)
+   (run-packages      pair)
+   (prev-level        basic)
+   (next-level        basic))
+  (:documentation "What to load for a level and how to set it up."))
+
+(deftype login-state (basic)
+  ((state int32)
+   (pos   uint32)
+   (elts  uint32)
+   (elt   drawable 16))
+  (:documentation "Where to resume logging in drawables next frame."))
+
+(deftype level (basic)
+  ((name                      symbol)
+   (load-name                 symbol)
+   (nickname                  symbol)
+   (index                     int32)
+   (status                    symbol)
+   (other                     level)
+   (heap                      kheap :inline #t)
+   (bsp                       bsp-header)
+   (art-group                 load-dir-art-group)
+   (info                      level-load-info)
+   (texture-page              texture-page 9)
+   (loaded-texture-page       texture-page 16)
+   (loaded-texture-page-count int32)
+   (foreground-sink-group     dma-foreground-sink-group 3 :inline #t)
+   (foreground-draw-engine    engine 3)
+   (entity                    entity-links-array)
+   (ambient                   entity-ambient-data-array)
+   (closest-object            float 9)
+   (upload-size               int32 9)
+   (level-distance            float :print-as meters)
+   (inside-sphere?            symbol)
+   (inside-boxes?             symbol)
+   (display?                  symbol)
+   (meta-inside?              symbol)
+   (mood                      mood-context)
+   (mood-func                 (function mood-context float int none))
+   (vis-bits                  pointer)
+   (all-visible?              symbol)
+   (force-all-visible?        symbol)
+   (linking                   basic)
+   (vis-info                  level-vis-info 8)
+   (vis-self-index            int32)
+   (vis-adj-index             int32)
+   (vis-buffer                uint8 2048)
+   (mem-usage-block           memory-usage-block)
+   (mem-usage                 int32)
+   (code-memory-start         pointer)
+   (code-memory-end           pointer)
+   (texture-mask              uint32 9)
+   (pad                       uint8 60 :print-as nothing)) ;; MATCH
+  (:documentation "One level's heap, draw lists, visibility and loading state.")
+  (:methods
+    (defmethod deactivate ((this _type_)) _type_)
+    (defmethod is-object-visible? ((this _type_) (index int)) symbol)
+    (defmethod add-irq-to-tex-buckets! ((this _type_)) none)
+    (defmethod unload! ((this _type_)) _type_)
+    (defmethod bsp-name ((this _type_)) symbol)
+    (defmethod compute-memory-usage ((this _type_) (force? object)) memory-usage-block)
+    (defmethod point-in-boxes? ((this _type_) (point vector)) symbol)
+    (defmethod update-vis! ((this _type_) (info level-vis-info) (unused uint) (bsp-vis-base uint))
+      symbol)
+    (defmethod load-continue ((this _type_)) _type_)
+    (defmethod load-begin ((this _type_)) _type_)
+    (defmethod login-begin ((this _type_)) _type_)
+    (defmethod vis-load ((this _type_)) uint)
+    (defmethod unused-21 ((this _type_)) none)
+    (defmethod birth ((this _type_)) _type_)
+    (defmethod level-status-set! ((this _type_) (status symbol)) _type_)
+    (defmethod load-required-packages ((this _type_)) _type_)
+    (defmethod init-vis ((this _type_)) int)
+    (defmethod vis-clear ((this _type_)) int)
+    (defmethod debug-print-splitbox ((this _type_) (point vector) (output string)) none)))
+
+(deftype level-group (basic)
+  ((length           int32)
+   (log-in-level-bsp bsp-header :print-as nothing)
+   (loading-level    level :print-as nothing)
+   (entity-link      entity-links :print-as entity-links)
+   (border?          basic)
+   (vis?             basic)
+   (want-level       basic)
+   (receiving-level  basic)
+   (load-commands    pair)
+   (play?            symbol)
+   (level            level 3 :inline #t :offset 96) ;; MATCH
+   (data             level 3 :inline #t :overlay-at level)
+   (level0           level :inline #t :overlay-at (-> level 0) :print-as level)
+   (level1           level :inline #t :overlay-at (-> level 1) :print-as level)
+   (level-default    level :inline #t :overlay-at (-> level 2) :print-as level)
+   (pad              uint32 :print-as nothing)) ;; MATCH
+  (:allow-array-access #t)
+  (:documentation "Manage the two gameplay levels and the default level.")
+  (:methods
+    (defmethod level-get ((this _type_) (name symbol)) level)
+    (defmethod level-get-with-status ((this _type_) (status symbol)) level)
+    (defmethod level-get-for-use ((this _type_) (name symbol) (status symbol)) level)
+    (defmethod activate-levels! ((this _type_)) int)
+    (defmethod debug-print-entities ((this _type_) (mode symbol) (expected-type type)) none)
+    (defmethod debug-draw-actors ((this _type_) (mode symbol)) none)
+    (defmethod actors-update ((this _type_)) object)
+    (defmethod level-update ((this _type_)) int)
+    (defmethod level-get-target-inside ((this _type_)) level)
+    (defmethod alloc-levels! ((this _type_) (compact? symbol)) int)
+    (defmethod load-commands-set! ((this _type_) (commands pair)) pair)
+    (defmethod art-group-get-by-name ((this _type_) (name string)) art-group)
+    (defmethod load-command-get-index ((this _type_) (name symbol) (index int)) pair)
+    (defmethod update-vis-volumes ((this _type_)) none)
+    (defmethod update-vis-volumes-from-nav-mesh ((this _type_)) none)
+    (defmethod print-volume-sizes ((this _type_)) none)
+    (defmethod level-status ((this _type_) (name symbol)) symbol)
+    (defmethod level-get-most-disposable ((this _type_)) level)))
+
+(defmacro level-sinks (index page merc generic)
+  "Merc and generic share a texture page but draw into separate buckets."
+  `(new 'static 'dma-foreground-sink-group
+        :merc-sink (new 'static 'dma-foreground-sink
+                        :bucket (bucket-id ,merc)
+                        :foreground-texture-page ,page
+                        :foreground-texture-level ,index)
+        :generic-sink (new 'static 'generic-dma-foreground-sink
+                           :bucket (bucket-id ,generic)
+                           :foreground-texture-page ,page
+                           :foreground-texture-level ,index
+                           :foreground-output-bucket 1)))
+
+(defmacro static-level (index name status tfrag pris water)
+  "Set up one level slot with a pair of DMA buckets for each texture page."
+  `(new 'static 'level
+        :name ,name
+        :index ,index
+        :status ,status
+        :foreground-sink-group
+        (new 'static 'inline-array dma-foreground-sink-group 3
+             (level-sinks ,index 0 ,@tfrag)
+             (level-sinks ,index 1 ,@pris)
+             (level-sinks ,index 2 ,@water))
+        :inside-sphere? #f
+        :inside-boxes? #f))
+
+(define-extern *level* level-group)
+
+(when (zero? *level*)
+  (set! *level*
+        (new 'static 'level-group
+             :length LEVEL_COUNT
+             :log-in-level-bsp #f
+             :loading-level #f
+             :entity-link #f
+             :border? #f
+             :want-level #f
+             :load-commands '()
+             :play? #f
+             :level0 (static-level 0 #f 'inactive
+                                   (merc-tfrag-tex0 generic-tfrag-tex0)
+                                   (merc-pris0 generic-pris0)
+                                   (merc-water0 generic-water0))
+             :level1 (static-level 1 #f 'inactive
+                                   (merc-tfrag-tex1 generic-tfrag-tex1)
+                                   (merc-pris1 generic-pris1)
+                                   (merc-water1 generic-water1))
+             :level-default (static-level 2 'default 'reserved
+                                          (merc-alpha-tex generic-alpha-tex)
+                                          (merc-pris-common generic-pris-common)
+                                          (merc-water0 generic-water0)))))

@@ -39,8 +39,7 @@
     ("gsound-h" "types-h" "vector-h"))
   "timer"
   "video-h"
-  (library gfx
-    ("vu1-user-h" kernel))
+  "vu1-user-h"
   (library dma
     ("dma-h" "vif-h")
     ("dma" "dma-h")
@@ -53,4 +52,16 @@
     ("vif-h" kernel)
     ("video-h" "dma-h")
     ("pad" "types-h" "trigonometry-h")
-    ("gs" "video-h" "dma-buffer" "math" "vector-h")))
+    ("gs" "video-h" "dma-buffer" "math" "vector-h"))
+  ("vector" "display-h" "trigonometry")
+  (library load
+    ("file-io" kernel)
+    ("loader-h" "types-h"))
+  (library level
+    ("level-h" "loader-h" "texture-h" "vu1-user-h"))
+  (library gfx
+    ("vu1-user-h" "types-h")
+    ("display-h" "gs" "timer-h" "dma-bucket")
+    ("texture-h" "file-io" "types-h" "gs")
+    (library rendering
+      ("math-camera-h" "matrix-h" "quaternion-h"))))

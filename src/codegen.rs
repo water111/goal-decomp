@@ -342,7 +342,7 @@ impl<'a> SegmentBuilder<'a> {
         }
         data.resize(start, 0);
         data.extend_from_slice(&obj.bytes);
-        data.resize((start + size).next_multiple_of(4), 0);
+        data.resize(start + size, 0);
 
         for &(offset, ref link) in &obj.links {
             let pos = start as u32 + offset;

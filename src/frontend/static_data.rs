@@ -348,8 +348,9 @@ impl FileCompiler<'_> {
     // Literal strings are shared by segment. An explicit new gets its own storage.
     fn string_data(&mut self, id: StringId, form: Object) -> Result<StaticData, Error> {
         let text = self.goos.heap.strings.get(id);
-        let mut data =
-            StaticData::new(self.data_segment(), BASIC_TAG_OFFSET, 9 + text.len() as u32, form)?;
+        // String literals include the terminator and fill out the last word.
+        let size = (9 + text.len() as u32).next_multiple_of(4);
+        let mut data = StaticData::new(self.data_segment(), BASIC_TAG_OFFSET, size, form)?;
         data.link(0, DataLink::Type(self.goos.st.intern("string"), OBJECT_METHOD_COUNT), form)?;
         data.write(4, &(text.len() as u32).to_le_bytes(), form)?;
         data.write(8, text.as_bytes(), form)?;

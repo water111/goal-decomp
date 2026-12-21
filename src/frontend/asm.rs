@@ -19,7 +19,7 @@ pub(super) enum Asm {
     /// An instruction with its operands written in MIPS order.
     Generic(Opcode),
     Math(AsmMath),
-    Convert { scalar: Opcode, vector: Opcode },
+    Unary { scalar: Opcode, vector: Opcode },
     Merge { lo: Opcode, hi: Opcode },
     RegOrImm { immediate: Opcode, variable: Opcode },
     Xor,
@@ -99,15 +99,20 @@ impl Asm {
             sym!("sr.uw") => Self::RegOrImm { immediate: Opcode::Srl, variable: Opcode::Srlv },
             sym!("sl.vw") => Self::Generic(Opcode::Psllw),
             sym!("sr.vw") => Self::Generic(Opcode::Psraw),
+            sym!("sub.vw") => Self::Generic(Opcode::Psubw),
+            sym!("ceq.vw") => Self::Generic(Opcode::Pceqw),
+            sym!("pack.vh") => Self::Generic(Opcode::Ppach),
             sym!("add.s") => Self::Generic(Opcode::Adds),
             sym!("sub.s") => Self::Generic(Opcode::Subs),
             sym!("mul.s") => Self::Generic(Opcode::Muls),
+            sym!("div.s") => Self::Generic(Opcode::Divs),
+            sym!("abs.s") => Self::Unary { scalar: Opcode::Abss, vector: Opcode::Vabs },
             sym!("adda.s") => Self::Generic(Opcode::Addas),
             sym!("mula.s") => Self::Generic(Opcode::Mulas),
             sym!("madda.s") => Self::Generic(Opcode::Maddas),
             sym!("madd.s") => Self::Generic(Opcode::Madds),
-            sym!("cvt.s.w") => Self::Convert { scalar: Opcode::Cvtsw, vector: Opcode::Vitof0 },
-            sym!("cvt.w.s") => Self::Convert { scalar: Opcode::Cvtws, vector: Opcode::Vftoi0 },
+            sym!("cvt.s.w") => Self::Unary { scalar: Opcode::Cvtsw, vector: Opcode::Vitof0 },
+            sym!("cvt.w.s") => Self::Unary { scalar: Opcode::Cvtws, vector: Opcode::Vftoi0 },
             sym!("s.s") => Self::Memory(Opcode::Swc1),
             sym!("l.s") => Self::Memory(Opcode::Lwc1),
             sym!("sync.l") => Self::Generic(Opcode::Syncl),
@@ -351,7 +356,7 @@ impl FileCompiler<'_> {
     ) -> Result<Val, Error> {
         let ir = match op {
             Asm::Generic(opcode) => self.generic_asm(opcode, &args.collect_vec(&self.goos.heap)?, form)?,
-            Asm::Convert { scalar, vector } => {
+            Asm::Unary { scalar, vector } => {
                 let dst = args.next_e(&self.goos.heap)?;
                 if let (IrReg::Hreg(Register::Vf(reg)), _) = self.asm_dst(dst)? {
                     let mask = self.vu_mask(&mut args)?;

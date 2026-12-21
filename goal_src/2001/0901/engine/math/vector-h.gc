@@ -329,7 +329,7 @@
        (set! (-> ,v w) ,w)
        ,v)))
 
-(defmacro vector3s-copy! (dst src)
+(defmacro vector3s-copy-macro! (dst src)
   `(begin
      (set! (-> ,dst x) (-> ,src x))
      (set! (-> ,dst y) (-> ,src y))

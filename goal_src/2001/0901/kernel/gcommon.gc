@@ -282,6 +282,11 @@
 (defun-extern cpad-open ((pad cpad-info) (number int)) cpad-info)
 (defun-extern cpad-get-data ((pad cpad-info)) cpad-info)
 
+(deftype-extern file-stream)
+(defun-extern file-stream-open ((stream file-stream) (name string) (mode symbol)) file-stream)
+(defun-extern file-stream-length ((stream file-stream)) int)
+(defun-extern file-stream-read ((stream file-stream) (data pointer) (size int)) int)
+
 ;; GOAL linker options
 (defenum link-flag
   (output-load-msg       ;; inform listener of objects loaded

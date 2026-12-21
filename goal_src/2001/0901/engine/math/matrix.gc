@@ -143,7 +143,7 @@
   (let ((temp (new 'stack 'vector)))
     (vector-set! temp (-> v x) (-> v y) (-> v z) 1.0)
     (vector-matrix*! temp temp mat)
-    (vector3s-copy! dst temp))
+    (vector3s-copy-macro! dst temp))
   dst)
 
 (defun vector3s-rotate*! ((dst vector3s) (v vector3s) (mat matrix))
@@ -151,7 +151,7 @@
   (let ((temp (new 'stack 'vector)))
     (vector-set! temp (-> v x) (-> v y) (-> v z) 1.0)
     (vector-rotate*! temp temp mat)
-    (vector3s-copy! dst temp))
+    (vector3s-copy-macro! dst temp))
   dst)
 
 (defun matrix-transpose! ((dst matrix) (src matrix))
