@@ -16,6 +16,7 @@
 
 (defun integral? ((x float))
   "Is x an integer?"
+  (declare (inline))
   (= (truncate x) x))
 
 (defun fractional-part ((x float))

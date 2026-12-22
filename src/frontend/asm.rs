@@ -113,6 +113,7 @@ impl Asm {
             sym!("pack.vh") => Self::Generic(Opcode::Ppach),
             sym!("rot3.vw") => Self::Generic(Opcode::Prot3w),
             sym!("add.s") => Self::Generic(Opcode::Adds),
+            sym!("c.eq.s") => Self::Generic(Opcode::Ceqs),
             sym!("c.lt.s") => Self::Generic(Opcode::Clts),
             sym!("sub.s") => Self::Generic(Opcode::Subs),
             sym!("mul.s") => Self::Generic(Opcode::Muls),

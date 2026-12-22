@@ -1,0 +1,33 @@
+(define *wind-work* (new 'global 'wind-work))
+
+(defconstant WIND_GUST_TICKS 120)
+(defconstant WIND_MAX_TURN (/ ANGLE_UNITS_PER_TURN 64.0))
+
+;; The gust table repeats. Each byte stores a scale in sixteenths.
+(defmacro wind-gust-scale (table index)
+  `(* (/ 1.0 16.0) (the float (-> ,table (mod ,index (-> ,table length))))))
+
+(defun update-wind ((work wind-work) (gust-table (array uint8)))
+  "Advance the heading and gust cycle in work. Record the force and
+   scaled direction in the global wind history for TIEs and shrubs."
+  (let ((heading (rem (+ (-> work wind-normal w)
+                         (rand-vu-float-range (- WIND_MAX_TURN) WIND_MAX_TURN))
+                      ANGLE_UNITS_PER_TURN)))
+    (set! (-> work wind-normal w) heading)
+    (set! (-> work wind-normal x) (cos heading))
+    (set! (-> work wind-normal z) (sin heading)))
+
+  ;; Interpolate the scale over 120 ticks. Strength varies on every tick.
+  (+! (-> work wind-time) 1)
+  (let* ((slot (logand (-> work wind-time) (1- WIND_SAMPLES)))
+         (strength (rand-vu-float-range 0.0 100.0))
+         (gust (the int (/ (-> work wind-time) WIND_GUST_TICKS)))
+         (frac (* (/ 1.0 (the float WIND_GUST_TICKS))
+                  (the float (mod (-> work wind-time) WIND_GUST_TICKS))))
+         (start (wind-gust-scale gust-table gust))
+         (end (wind-gust-scale gust-table (1+ gust)))
+         (scale (+ (* (- end start) frac) start))
+         (force (* scale strength)))
+    (set! (-> *wind-work* wind-force slot) force)
+    (vector-float*! (-> *wind-work* wind-array slot) (-> work wind-normal) force))
+  (none))

@@ -154,5 +154,21 @@
 (define *mem-usage* (new 'debug 'memory-usage-block))
 (define *dma-mem-usage* (new 'debug 'memory-usage-block))
 
+(defmacro with-dma-mem-usage (kind &rest body)
+  "Charge the bytes written to the global DMA buffer to this renderer."
+  (with-gensyms (start result usage)
+    `(let* ((,start (-> (calc-frame *display*) global-buf base))
+            (,result (begin ,@body))
+            (,usage *dma-mem-usage*))
+       (when (nonzero? ,usage)
+         (set! (-> ,usage length) (max (1+ (the int (mem-usage-id ,kind))) (-> ,usage length)))
+         (set! (-> ,usage data (mem-usage-id ,kind) name) ,(symbol->string kind))
+         (+! (-> ,usage data (mem-usage-id ,kind) count) 1)
+         (+! (-> ,usage data (mem-usage-id ,kind) used)
+             (&- (-> (calc-frame *display*) global-buf base) ,start))
+         (set! (-> ,usage data (mem-usage-id ,kind) total)
+               (-> ,usage data (mem-usage-id ,kind) used)))
+       ,result)))
+
 ;; Shared by the callbacks that walk the process tree.
 (define *temp-mem-usage* (the memory-usage-block #f))

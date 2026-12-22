@@ -314,8 +314,14 @@
   :bit-list #t
   :type int32)
 
+(defun-extern kset-language ((language int)) none)
+(defconstant GAME_TERRITORY_SCEI 2)
+(defun-extern scf-get-territory () int)
+
 (define-extern global kheap)
 (defun-extern loado ((name string) (heap kheap)) object)
+(defun-extern link-begin ((data pointer) (name (pointer uint8)) (size int)
+                          (heap kheap) (flags link-flag)) int)
 (define-extern loading-level kheap)
 (defun-extern dgo-load ((package string) &key (allocation kheap global)
                         (flags link-flag (link-flag output-load-msg output-load-true-msg

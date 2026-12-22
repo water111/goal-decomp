@@ -63,18 +63,24 @@
        (set! (-> ,buf base) (-> ,buf data))
        (set! (-> ,buf end) (&+ (-> ,buf data) (-> ,buf allocated-length))))))
 
-(defmacro dma-buffer-add-uint64 (buffer &rest values)
-  "Append 64-bit words in order, then advance the buffer once."
+(defmacro dma-buffer-add-words (type buffer &rest values)
+  "Append words in order, then advance the buffer once."
   (with-gensyms (buf dest)
     (let ((i 0))
       `(let* ((,buf ,buffer)
-              (,dest (the (pointer uint64) (-> ,buf base))))
+              (,dest (the (pointer ,type) (-> ,buf base))))
          ,@(map (lambda (value)
                   (let ((store `(set! (-> ,dest ,i) ,value)))
                     (set! i (+ i 1))
                     store))
                 values)
-         (set! (-> ,buf base) (&+ ,dest (* (size-of uint64) ,(length values))))))))
+         (set! (-> ,buf base) (&+ ,dest (* (size-of ,type) ,(length values))))))))
+
+(defmacro dma-buffer-add-uint64 (buffer &rest values)
+  `(dma-buffer-add-words uint64 ,buffer ,@values))
+
+(defmacro dma-buffer-add-uint128 (buffer &rest values)
+  `(dma-buffer-add-words uint128 ,buffer ,@values))
 
 (defmacro dma-buffer-add-gif-tag (buffer tag regs)
   `(dma-buffer-add-uint64 ,buffer ,tag ,regs))

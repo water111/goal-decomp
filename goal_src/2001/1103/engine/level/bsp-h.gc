@@ -107,6 +107,26 @@
    (yon-bottom-right    vector :inline #t))
   (:documentation "Vertices of the near and far clipping planes."))
 
+;; VU0 registers shared by the background draw methods.
+(defconstant BACKGROUND_REGS_PLANE_0 vf16)
+(defconstant BACKGROUND_REGS_PLANE_1 vf17)
+(defconstant BACKGROUND_REGS_PLANE_2 vf18)
+(defconstant BACKGROUND_REGS_PLANE_3 vf19)
+(defconstant BACKGROUND_REGS_SHRUB_0 vf20)
+(defconstant BACKGROUND_REGS_SHRUB_1 vf21)
+(defconstant BACKGROUND_REGS_SHRUB_2 vf22)
+(defconstant BACKGROUND_REGS_SHRUB_3 vf23)
+(defconstant BACKGROUND_REGS_CAMERA_ROT_0 vf24)
+(defconstant BACKGROUND_REGS_CAMERA_ROT_1 vf25)
+(defconstant BACKGROUND_REGS_CAMERA_ROT_2 vf26)
+(defconstant BACKGROUND_REGS_CAMERA_ROT_3 vf27)
+(defconstant BACKGROUND_REGS_PROJECT_0 vf28)
+(defconstant BACKGROUND_REGS_PROJECT_1 vf29)
+(defconstant BACKGROUND_REGS_PROJECT_2 vf30)
+(defconstant BACKGROUND_REGS_PROJECT_3 vf31)
+
+(defun-extern foreground-engine-execute ((draw-engine engine) (frame display-frame)
+                                        (level-index int) (sink-index int)) none)
 (defun-extern inspect-bsp-tree ((header bsp-header) (node bsp-node)) bsp-header)
 
 (defmethod inspect ((this bsp-header))

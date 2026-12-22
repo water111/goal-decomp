@@ -53,9 +53,6 @@
       ("dma-disasm" "dma-buffer"))
     ("pad" "types-h" "trigonometry-h")
     ("gs" "video-h" "dma-buffer" "math" "vector-h"))
-  (library load
-    ("file-io" kernel)
-    ("loader-h" "types-h"))
   (library level
     ("level-h" "loader-h" "texture-h" "vu1-user-h"))
   (library gfx
@@ -135,7 +132,7 @@
   ("sync-info-h" "display-h" "trigonometry")
   ("smush-control-h" "sync-info-h")
   ("trajectory-h" "vector-h")
-  ("debug-h" "matrix-h" "vu1-user-h" "display-h" "vector-h")
+  ("debug-h" "drawable-h" "matrix-h" "vu1-user-h" "display-h" "vector-h")
   ("joint-mod-h" "vu1-user-h" "display-h" "game-h" "main-h" "debug-h" "geometry" "vector")
   ("collide-func-h" "pat-h")
   ("collide-mesh-h" "vector-h" "matrix-h" "art-h" "bounding-box-h" "collide-func-h" "pat-h")
@@ -178,4 +175,22 @@
   ("credits-h" "progress-h")
   ("rpc-h" "types-h" "vector-h")
   ("path-h" "main-h" "actor-link-h" "vector-h")
-  ("navigate-h" "main-h" "actor-link-h" "collide-shape-h" "vector-h"))
+  ("navigate-h" "main-h" "actor-link-h" "collide-shape-h" "vector-h")
+  (library load
+    ("file-io" kernel)
+    ("loader-h" "types-h" "file-io")
+    ("load-dgo" "rpc-h" "gsound-h" "display-h" "dma-buffer")
+    ("ramdisk" "rpc-h" "gsound-h"))
+  ("gsound" "gsound-h" "rpc-h" "settings-h" "cam-update-h" "main-h" "entity-h" "effect-control-h" "font-h" "progress-h")
+  ("transformq" "transformq-h" "geometry" "vector" "display-h" "dynamics-h")
+  ("collide-func" "collide-func-h" "collide-cache-h" "vector")
+  ("joint" "joint-h" "transformq" "memory-usage-h" "process-drawable-h" "file-io" "loader-h" "res" "math-camera" "subdivide-h" "merc-h")
+  ("cylinder" "collide-func" "matrix" "cam-debug-h")
+  ("wind" "wind-h" "vector" "trigonometry" "math")
+  ("bsp" "bsp-h" "entity-h" "subdivide-h" "main-h" "memory-usage-h" "timer" "dma" "texture" "math-camera")
+  ("subdivide" "subdivide-h" "tfrag-h" "timer")
+  ("sprite" "sprite-h" "sparticle-h" "shadow-h" "vector" "trigonometry" "matrix" "math-camera" "texture" "memory-usage-h")
+  ("sprite-distort" "sprite")
+  ("debug-sphere" "debug-h" "trigonometry" "vector-h")
+  ("debug" "debug-sphere" "display" "math-camera" "geometry" "matrix" "vector" "lights-h"
+           "drawable-group-h" "bsp-h" "cam-debug-h" "main-h"))

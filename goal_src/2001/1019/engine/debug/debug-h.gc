@@ -4,7 +4,7 @@
    (h-first    int32)
    (h-last     int32))
   (:documentation
-   "Circular buffer of positions for recording and siplaying position.."))
+   "Circular buffer of positions along a debug trail."))
 
 (deftype debug-vertex (structure)
   ((trans  vector4w :inline #t :print-as vector4w)
@@ -18,8 +18,13 @@
   ((length    int32)
    (pos-count int32)
    (vertex    debug-vertex 600 :inline #t))
-  (:documentation "Storage for debug-vertices. Not sure why it's called stats."))
+  (:documentation "Debug vertex buffer with separate vertex and position counts."))
 
+(defun-extern add-debug-line ((enabled symbol) (bucket vu1-bucket) (p0 vector) (p1 vector) (color rgba)
+                              &key (mode symbol #f) (color2 rgba (the rgba -1))) symbol)
 (defun-extern add-debug-matrix ((enabled symbol) (bucket vu1-bucket) (transform matrix)) matrix)
 (defun-extern add-debug-text-sphere ((enabled symbol) (bucket vu1-bucket) (center vector)
                                     (radius float) (text string) (color rgba)) symbol)
+(defun-extern add-debug-sphere ((enabled symbol) (bucket vu1-bucket) (center vector) (radius float)
+                               (color rgba)) symbol)
+(defun-extern drawable-frag-count ((obj drawable)) int)

@@ -1,0 +1,474 @@
+;; The loader sends each bank request immediately. The player batches sound
+;; commands for the frame and sends them when the previous RPC finishes.
+
+(define *sound-player-rpc*
+  (new 'global 'rpc-buffer-pair (size-of sound-rpc-union) 128 (rpc-port sound-player)))
+
+(define *sound-loader-rpc*
+  (new 'global 'rpc-buffer-pair (size-of sound-rpc-union) 1 (rpc-port sound-loader)))
+
+(defun sound-name= ((a sound-name) (b sound-name))
+  "Compare all 16 bytes of two sound names."
+  (and (= (-> a lo) (-> b lo)) (= (-> a hi) (-> b hi))))
+
+(defconstant NUM_DVD_TIMES 41)
+(defconstant VOICES_PER_CORE 24)
+
+(deftype sound-iop-info (basic)
+  ((frame       uint32 :offset 16)
+   (strpos      int32)
+   (str-id      sound-id)
+   (str-id-sign int32 :overlay-at str-id)
+   (freemem     uint32)
+   (chinfo      uint8 (* 2 VOICES_PER_CORE))
+   (freemem2    uint32)
+   (times       uint32 NUM_DVD_TIMES)
+   (times-seq   uint32))
+  (:documentation
+   "OVERLORD writes stream position, free memory, voice activity and DVD timings
+    into EE memory each vblank. The DMA transfer starts at frame."))
+
+(define *sound-iop-info* (new 'global 'sound-iop-info))
+
+(defun str-is-playing? ()
+  "Check whether the IOP reports an active audio stream."
+  (!= (-> *sound-iop-info* strpos) -1))
+
+(defun current-str-id ()
+  "Return the ID of the current audio stream."
+  (the sound-id (-> *sound-iop-info* str-id-sign)))
+
+(defun current-str-pos ()
+  "Return the stream position, or -1 if no stream is playing."
+  (-> *sound-iop-info* strpos))
+
+(defun new-sound-id ()
+  "Allocate a playback ID. Skip the reserved IDs when the counter wraps."
+  (+! *current-sound-id* 1)
+  (when (< (the int *current-sound-id*) FIRST_SOUND_ID)
+    (set! *current-sound-id* (the sound-id FIRST_SOUND_ID)))
+  *current-sound-id*)
+
+(defconstant IRX_MAJOR 2)
+
+(defun check-irx-version ()
+  "Register the status buffer and check the IOP sound driver version."
+  (let ((cmd (the sound-rpc-get-irx-version (add-element *sound-loader-rpc*))))
+    (set! (-> cmd command) (sound-command get-irx-version))
+    (set! (-> cmd ee-addr) (the uint (& (-> *sound-iop-info* frame))))
+    (call *sound-loader-rpc* 0 (the pointer cmd) (size-of sound-rpc-union))
+    (sync *sound-loader-rpc* #f)
+    (format 0 "IRX version ~D.~D~%" (-> cmd major) (-> cmd minor))
+    (when (or (!= (-> cmd major) IRX_MAJOR) (nonzero? (-> cmd minor)))
+      (format 0 "ERROR: IRX is the wrong version - need ~D.~D~%" IRX_MAJOR 0)
+      (format 0 "~%~%Please do (:mch) then mkee on linux-dog~%~%~%")
+      (assertion-failed)))
+  (none))
+
+(check-irx-version)
+
+(defmacro with-sound-command (binding &key (entry '(get-sound-buffer-entry)) &rest body)
+  "Reserve a sound command and initialize its command."
+  (let* ((cmd (car binding))
+         (command (cadr binding))
+         (type (string->symbol (string-append "sound-rpc-" (symbol->string command)))))
+    `(let ((,cmd (the ,type ,entry)))
+       (set! (-> ,cmd command) (sound-command ,command))
+       ,@body)))
+
+(defmacro with-sound-loader (binding &rest body)
+  "Fill in one loader command and send it to OVERLORD."
+  `(with-sound-command ,binding :entry (add-element *sound-loader-rpc*)
+     ,@body
+     (call *sound-loader-rpc* 0 (the pointer 0) 0)))
+
+(defun sound-bank-load ((name sound-name))
+  "Load a sound bank and return a new ID."
+  (let ((id (new-sound-id)))
+    (with-sound-loader (cmd load-bank)
+      (set! (-> cmd bank-name) name))
+    id))
+
+(defun sound-bank-unload ((name sound-name))
+  "Free a sound bank on the IOP."
+  (with-sound-loader (cmd unload-bank)
+    (set! (-> cmd bank-name) name))
+  (none))
+
+(defun sound-music-load ((name sound-name))
+  "Load a music bank on the IOP."
+  (with-sound-loader (cmd load-music)
+    (set! (-> cmd bank-name) name))
+  (none))
+
+(sound-bank-load (static-sound-name "common"))
+(sound-bank-load (static-sound-name "empty1"))
+(sound-bank-load (static-sound-name "empty2"))
+(set! *sound-bank-1* 'empty1)
+(set! *sound-bank-2* 'empty2)
+
+(defun sound-reload-info ()
+  "Ask OVERLORD to reload the sound metadata."
+  (with-sound-loader (cmd reload-info))
+  (none))
+
+(defun set-language ((language language-enum))
+  "Select the language for dialog."
+  (with-sound-loader (cmd set-language)
+    (set! (-> cmd lang) language))
+  (none))
+
+(defun swap-sound-buffers ()
+  "Send queued commands if the previous batch has finished."
+  (unless (check-busy *sound-player-rpc*)
+    (call *sound-player-rpc* 0 (the pointer 0) 0))
+  (none))
+
+(defun get-sound-buffer-entry ()
+  "Reserve a command in the current playback buffer."
+  (add-element *sound-player-rpc*))
+
+(defun free-last-sound-buffer-entry ()
+  "Discard the last command in the current playback buffer."
+  (free-last-element *sound-player-rpc*)
+  (none))
+
+(defun sound-basic-cb ((value int) (result (pointer int32)))
+  "Store the callback result."
+  (set! (-> result) value)
+  (none))
+
+(defmacro ear-trans ()
+  "Listen from the camera during movies and from Jak during normal play."
+  `(cond
+     ((or (movie?) *external-cam-mode*) (camera-pos))
+     (*target* (target-pos 0))
+     (else (camera-pos))))
+
+(defun sound-trans-convert ((dst (pointer int32)) (src vector))
+  "Convert a position to integer sound coordinates, with 256 units per meter."
+  (let ((pos (if src src (ear-trans))))
+    (set! (-> dst 0) (the int (* (/ 1.0 16.0) (-> pos x))))
+    (set! (-> dst 1) (the int (* (/ 1.0 16.0) (-> pos y))))
+    (set! (-> dst 2) (the int (* (/ 1.0 16.0) (-> pos z)))))
+  (none))
+
+(defun sound-angle-convert ((angle float))
+  "Convert a camera angle to integer degrees in the range 0 to 359."
+  (let* ((wrapped (low-deg (high-deg angle)))
+         (degrees (the int (* (/ 360.0 ANGLE_UNITS_PER_TURN) wrapped))))
+    (when (< degrees 0)
+      (+! degrees 360))
+    (when (> degrees 359)
+      (+! degrees -360))
+    degrees))
+
+(defun string->sound-name ((str string))
+  "Copy at most 15 bytes and zero the rest of the name."
+  ;; MATCH - this is odd but it doesn't look like
+  ;; name is a stack variable, but instead a stack structure.
+  ;; It could be qword instead of this awkward thing.
+  (let ((name (new 'stack 'inline-array 'sound-name 1)))
+    (set! (-> name 0) 0)
+    (let ((out (the (pointer uint8) name))
+          (in (-> str data)))
+      (while (and (nonzero? (-> in)) (< (&- in (-> str data)) 15))
+        (set! (-> out) (-> in))
+        (&+! out 1)
+        (&+! in 1)))
+    (-> name 0)))
+
+(defconstant SOUND_VOLUME_MAX 1024)
+(defconstant SOUND_VOLUME_SCALE (/ (the float SOUND_VOLUME_MAX) 100.0))
+
+(defun sound-set-volume ((group sound-group) (volume float))
+  "Set the master volume for a group as a percentage."
+  (with-sound-command (cmd set-master-volume)
+    (set! (-> cmd group) group)
+    (set! (-> cmd volume) (the int (* SOUND_VOLUME_SCALE volume))))
+  (none))
+
+(defun sound-set-reverb ((reverb int) (left float) (right float) (core uint))
+  "Set the reverb preset and left and right depths for the selected SPU cores."
+  (with-sound-command (cmd set-reverb)
+    (set! (-> cmd core) core)
+    (set! (-> cmd reverb) reverb)
+    (set! (-> cmd left) (the int (* 32767.0 left)))
+    (set! (-> cmd right) (the int (* 32767.0 right))))
+  (none))
+
+(defun sound-set-ear-trans ((ear vector) (camera vector) (angle float))
+  "Update the listener and camera positions and the camera heading."
+  (with-sound-command (cmd set-ear-trans)
+    (sound-trans-convert (-> cmd ear-trans) ear)
+    (sound-trans-convert (-> cmd cam-trans) camera)
+    (set! (-> cmd cam-angle) (sound-angle-convert angle)))
+  (none))
+
+(defmacro sound-trans-from-process (cmd pos)
+  "For #t use the current drawable's root. For #f use the listener."
+  (with-gensyms (proc)
+    `(let ((,proc (the process-drawable pp)))
+       (when (= ,pos #t)
+         (if (and ,proc (type-type? (-> ,proc type) process-drawable) (nonzero? (-> ,proc root)))
+             (set! ,pos (-> ,proc root trans))
+             (set! ,pos #f)))
+       (sound-trans-convert (-> ,cmd parms trans) (the vector ,pos)))))
+
+(defun sound-play-by-name ((name sound-name) (id sound-id) (vol int) (pitch int) (bend int)
+                           (group sound-group) (pos object))
+  "Queue a sound by name and return its playback ID."
+  (with-sound-command (cmd play)
+    (set! (-> cmd id) id)
+    (set! (-> cmd name) name)
+    (set! (-> cmd parms mask) (sound-mask))
+    (set! (-> cmd parms group) group)
+    (set! (-> cmd parms volume) vol)
+    (set! (-> cmd parms pitch-mod) pitch)
+    (set! (-> cmd parms bend) bend)
+    (sound-trans-from-process cmd pos)
+    id))
+
+(defun sound-play-by-spec ((spec sound-spec) (id sound-id) (pos object))
+  "Queue a sound with its playback and distance falloff settings."
+  (with-sound-command (cmd play)
+    (set! (-> cmd id) id)
+    (set! (-> cmd name) (-> spec sound-name))
+    (set! (-> cmd parms mask) (-> spec mask))
+    (set! (-> cmd parms group) (-> spec group))
+    (set! (-> cmd parms volume) (-> spec volume))
+    (set! (-> cmd parms pitch-mod) (-> spec pitch-mod))
+    (set! (-> cmd parms bend) (-> spec bend))
+    (set! (-> cmd parms fo-min) (-> spec fo-min))
+    (set! (-> cmd parms fo-max) (-> spec fo-max))
+    (set! (-> cmd parms fo-curve) (-> spec fo-curve))
+    (set! (-> cmd parms priority) (-> spec priority))
+    (sound-trans-from-process cmd pos))
+  id)
+
+(defun sound-pause ((id sound-id))
+  "Pause a sound by playback ID."
+  (with-sound-command (cmd pause-sound)
+    (set! (-> cmd id) id))
+  (none))
+
+(defun sound-stop ((id sound-id))
+  "Stop a sound by playback ID."
+  (with-sound-command (cmd stop-sound)
+    (set! (-> cmd id) id))
+  (none))
+
+(defun sound-continue ((id sound-id))
+  "Resume a sound by playback ID."
+  (with-sound-command (cmd continue-sound)
+    (set! (-> cmd id) id))
+  (none))
+
+(defun sound-group-pause ((group sound-group))
+  "Pause all sounds in the group."
+  (with-sound-command (cmd pause-group)
+    (set! (-> cmd group) group))
+  (none))
+
+(defun sound-group-stop ((group sound-group))
+  "Stop all sounds in the group."
+  (with-sound-command (cmd stop-group)
+    (set! (-> cmd group) group))
+  (none))
+
+(defun sound-group-continue ((group sound-group))
+  "Resume all sounds in the group."
+  (with-sound-command (cmd continue-group)
+    (set! (-> cmd group) group))
+  (none))
+
+(defun sound-set-falloff-curve ((curve int) (falloff float) (ease float))
+  "Set the curve parameters in fixed point with 12 fractional bits."
+  (with-sound-command (cmd set-falloff-curve)
+    (set! (-> cmd curve) curve)
+    (set! (-> cmd falloff) (the int (* 4096.0 falloff)))
+    (set! (-> cmd ease) (the int (* 4096.0 ease))))
+  (none))
+
+(defun sound-set-sound-falloff ((name sound-name) (near int) (far int) (curve int))
+  "Select the falloff curve and distance range for a sound."
+  (with-sound-command (cmd set-sound-falloff)
+    (set! (-> cmd name) name)
+    (set! (-> cmd min) near)
+    (set! (-> cmd max) far)
+    (set! (-> cmd curve) curve))
+  (none))
+
+(defun sound-set-flava ((flava uint))
+  "Select the current music variation."
+  (with-sound-command (cmd set-flava)
+    (set! (-> cmd flava) flava))
+  (none))
+
+;; Entity sounds share a scratch spec. Each update fills it in just before
+;; copying the parameters into the playback buffer.
+(define *ambient-spec* (new 'static 'sound-spec))
+
+(defmethod new ambient-sound ((allocation symbol) (type-to-make type) (src basic) (pos vector))
+  "Create an ambient sound from an entity, sound spec or name. Return zero if no sound was found."
+  (let ((spec (the sound-spec #f))
+        (name (the sound-name 0))
+        (times (the (pointer float) #f))
+        (params (the (pointer float) #f))
+        (count 0))
+    (declare (stack-reg))
+    (typecase src
+      ((entity-actor entity-ambient)
+       (let ((effect (res-lump-struct (the entity src) 'effect-name symbol :mode 'exact :time 0.0)))
+         (when effect
+           (set! name (string->sound-name (symbol->string effect)))
+           (set! times (res-lump-data (the entity src) 'cycle-speed (pointer float)))
+           (set! spec *ambient-spec*)
+           (let ((tag (the res-tag 0)))
+             (declare (stack-reg))
+             (let ((data (res-lump-data (the entity src) 'effect-param (pointer float)
+                                        :mode 'exact :time 0.0 :tag-ptr (& tag))))
+               (when data
+                 (set! params data)
+                 (set! count (the int (-> tag elt-count)))))))))
+      ((sound-spec) (set! spec (the sound-spec src)))
+      ((symbol) (set! name (string->sound-name (symbol->string (the symbol src)))))
+      ((string) (set! name (string->sound-name (the string src))))
+      (else (format 0 "ERROR: ambient sound was told to play an unknown ~A.~%" src)))
+    (cond
+      ((or spec (nonzero? name))
+       (let ((this (object-new)))
+         (set! (-> this spec) spec)
+         (set! (-> this name) name)
+         (set! (-> this volume) SOUND_VOLUME_MAX)
+         (set! (-> this pitch) 0)
+         (set! (-> this playing-id) (new-sound-id))
+         (set! (-> this params) params)
+         (set! (-> this param-count) count)
+         (set! (-> this entity) #f)
+         (set! (-> this sound-count) 1)
+         (if times
+             (begin
+               (set! (-> this time-base)
+                     (the int (* (the float TIME_FRAMES_PER_SECOND) (-> times 0))))
+               (set! (-> this time-random)
+                     (the int (* (the float TIME_FRAMES_PER_SECOND) (-> times 1)))))
+             (set! (-> this time-base) -1))
+         (vector-copy! (-> this trans) pos)
+         this))
+      (else (the ambient-sound 0)))))
+
+(defmacro schedule-ambient-sound (sound)
+  "Delay the next play by the base interval plus a random number of frames."
+  `(set! (-> ,sound play-time)
+         (+ (current-time) (-> ,sound time-base) (rand-vu-int-count (-> ,sound time-random)))))
+
+(defmethod update! ((this ambient-sound))
+  "Continuous sounds reuse their ID. Timed sounds get a new ID each time they play."
+  (cond
+    ((-> this spec)
+     (when (or (< (-> this time-base) 0) (>= (current-time) (-> this play-time)))
+       (when (>= (-> this time-base) 0)
+         (schedule-ambient-sound this)
+         (set! (-> this playing-id) (new-sound-id)))
+       (let ((spec (-> this spec)))
+         (when (= spec *ambient-spec*)
+           (set! (-> spec volume) (-> this volume))
+           (set! (-> spec pitch-mod) (-> this pitch))
+           (set! (-> spec bend) 0)
+           (set! (-> spec sound-name) (-> this name))
+           (set! (-> spec fo-max) (-> this falloff-far)))
+         (set! (-> spec mask) (sound-mask))
+         (when (-> this params)
+           (effect-param->sound-spec spec (-> this params) (-> this param-count)))
+         (when (and (nonzero? (-> spec fo-max))
+                    (< (* UNITS_PER_METER (the float (-> spec fo-max)))
+                       (vector-vector-distance (ear-trans) (-> this trans))))
+           (return (none)))
+         (when (and *debug-effect-control* (>= (-> this time-base) 0))
+           (format #t "(~5D) effect sound ~A ~G " (current-time) (-> pp name) (& (-> spec sound-name)))
+           (format #t "volume: ~f  pitch-mod: ~f~%"
+                   (* (/ 1.0 SOUND_VOLUME_SCALE) (the float (-> spec volume)))
+                   (* (/ 1.0 1524.0) (the float (-> spec pitch-mod)))))
+         (let ((volume (-> spec volume)))
+           (set! (-> spec volume) (-> this volume))
+           (set! (-> this playing-id) (sound-play-by-spec spec (-> this playing-id) (-> this trans)))
+           (set! (-> spec volume) volume)))))
+    ((< (-> this time-base) 0)
+     (set! (-> this playing-id)
+           (sound-play-by-name (-> this name) (-> this playing-id) (-> this volume)
+                               (-> this pitch) 0 (sound-group sfx) (-> this trans))))
+    (else
+      (when (>= (current-time) (-> this play-time))
+        (set! (-> this playing-id)
+              (sound-play-by-name (-> this name) (new-sound-id) (-> this volume)
+                                  (-> this pitch) 0 (sound-group sfx) (-> this trans)))
+        (schedule-ambient-sound this))))
+  (none))
+
+(defmethod stop! ((this ambient-sound))
+  "Stop the current playback instance."
+  (sound-stop (-> this playing-id))
+  (none))
+
+(defmethod update-trans! ((this ambient-sound) (pos vector))
+  "Move the sound and update its position on the IOP if it is playing."
+  (vector-copy! (-> this trans) pos)
+  (when (nonzero? (-> this playing-id))
+    (with-sound-command (cmd set-param)
+      (set! (-> cmd id) (-> this playing-id))
+      (sound-trans-from-process cmd pos)
+      (set! (-> cmd parms mask) (sound-mask trans))
+      (-> cmd id)))
+  (none))
+
+(defmethod update-vol! ((this ambient-sound) (volume int))
+  "Set the ambient volume as a percentage."
+  (when (nonzero? (-> this playing-id))
+    (with-sound-command (cmd set-param)
+      (set! (-> cmd id) (-> this playing-id))
+      (set! (-> cmd parms volume) (the int (* SOUND_VOLUME_SCALE (the float volume))))
+      (set! (-> cmd parms mask) (sound-mask volume))
+      (-> cmd id)))
+  (set! (-> this volume) (the int (* SOUND_VOLUME_SCALE (the float volume))))
+  (none))
+
+(defmethod change-sound! ((this ambient-sound) (name sound-name))
+  "Stop the old sound and assign a fresh playback ID if the name changes."
+  (unless (and (= (-> this name lo) (-> name lo))
+               (= (-> name hi) (-> this name hi)))
+    (stop! this)
+    (set! (-> this playing-id) (new-sound-id))
+    (set! (-> this name) name))
+  (none))
+
+(deftype dvdstats (basic)
+  ((lastx  float NUM_DVD_TIMES)
+   (worstx float NUM_DVD_TIMES))
+  (:documentation "Most recent and worst DVD timings for each IOP counter."))
+
+(define *dvdstats* (new 'global 'dvdstats))
+
+(dotimes (i NUM_DVD_TIMES)
+  (set! (-> *dvdstats* lastx i) 0.0)
+  (set! (-> *dvdstats* worstx i) 0.0))
+
+(defun show-iop-info ((buf dma-buffer))
+  "Draw one row per SPU core. X marks an active voice."
+  (dotimes (ch VOICES_PER_CORE)
+    (draw-string-xy (if (zero? (-> *sound-iop-info* chinfo ch)) "." "X")
+                    buf (+ (* ch 16) 16) 48 :flags (font-flags shadow)))
+  (dotimes (ch VOICES_PER_CORE)
+    (draw-string-xy (if (zero? (-> *sound-iop-info* chinfo (+ ch VOICES_PER_CORE))) "." "X")
+                    buf (+ (* ch 16) 16) 64 :flags (font-flags shadow)))
+  (none))
+
+(defun-debug make-sqrt-table ()
+  "Print the IOP's square root lookup table as C source."
+  (format #t "static int sqrt_table[256] =~%{~%")
+  (dotimes (i 256)
+    (let* ((root (sqrtf (* 16777216.0 (the float i))))
+           (rounded (the int (+ 0.5 root))))
+      (format #t "~D,~%" rounded)))
+  (format #t "};~%")
+  (none))

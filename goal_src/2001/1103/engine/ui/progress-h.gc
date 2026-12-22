@@ -200,3 +200,5 @@
 (define *progress-process* (the (pointer progress) #f))
 
 (define *progress-last-task-index* 0)
+
+(defun-extern activate-progress ((parent process) (screen progress-screen)) object)

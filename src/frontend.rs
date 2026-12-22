@@ -1848,6 +1848,8 @@ impl<'a> FileCompiler<'a> {
         } else {
             let index = if let Some(reg) = factor {
                 Val::reg(index.ty, self.multiply_index(&index, reg, arg)?)
+            } else if stride == 1 {
+                index
             } else {
                 let scale = i32::try_from(stride).map_err(|_| arg.err("array stride out of range"))?;
                 Val::new(index.ty, ValKind::Scale(Box::new(index), scale))

@@ -296,13 +296,14 @@ impl FileCompiler<'_> {
         if let ValKind::Sum { terms, constant } = &addr.kind
             && let Ok(n) = i16::try_from(constant.unwrap_or(0))
         {
-            // Stores evaluate the indices from the base out, loads from the element in.
+            // Stores compute scaled indices from the base out. If the first term
+            // is already in a register, use it to start the sum.
             let reg = match access {
-                Access::Store => {
+                Access::Store if matches!(terms[0].kind, ValKind::Scale(..)) => {
                     let (base, indices) = terms.split_last().unwrap();
                     self.sum(indices.iter().rev().chain([base]), None, form)?
                 }
-                Access::Load => self.sum(terms.iter(), None, form)?,
+                _ => self.sum(terms.iter(), None, form)?,
             };
             return Ok((reg, n));
         }

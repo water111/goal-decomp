@@ -44,4 +44,7 @@
   (set! (-> this channel-offset) channel-offset)
   (none))
 
+(define-extern *debug-effect-control* symbol)
+(defun-extern effect-param->sound-spec ((spec sound-spec) (params (pointer float)) (count int)) sound-spec)
+
 (none)

@@ -97,8 +97,8 @@
    (unknown-63          63)
    (unknown-64          64)
    (common-page-tex     65)
-   (unknown-66          66)
-   (unknown-67          67)
+   (sprite              66)
+   (debug               67)
    (debug-no-zbuf       68))
   :type int32)
 

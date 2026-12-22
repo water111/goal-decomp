@@ -1,0 +1,749 @@
+;; Debug drawing uses the current frame's debug DMA buffer. Most callers
+;; pass an enable flag so they can leave the draw calls in their update code.
+
+(defun transform-float-point ((in vector) (out vector4w))
+  "Project a point using the VU0 registers set by init-for-transform.
+   Store GS coordinates in 28.4 fixed point and return out."
+  (rlet ((p :reg vf5))
+    (l.q p in)
+    (mul acc TRANSFORM_REG_PROJECT_3 p :w)
+    (madd acc acc TRANSFORM_REG_PROJECT_0 p :x)
+    (madd acc acc TRANSFORM_REG_PROJECT_1 p :y)
+    (madd p acc TRANSFORM_REG_PROJECT_2 p :z)
+    (div Q TRANSFORM_REG_GIFTEX :x p :w)
+    (wait.q)
+    (mul p :xyz p Q)
+    (add p p TRANSFORM_REG_HVDF_OFF)
+    (max.vf p :w p vf0 :x)
+    (min.vf p :w p TRANSFORM_REG_MAX_COLOR :x)
+    (cvt.w.s p p :fixed 4)
+    (s.q p out)
+    out))
+
+(defmacro debug-prim (prim)
+  `(new 'static 'gs-prim :prim (gs-prim-type ,prim) :iip 1 :abe 1))
+
+(defmacro debug-quad (data i)
+  "Read one packed color or position from a vector4w array."
+  (with-gensyms (v)
+    `(let ((,v (-> ,data vector ,i)))
+       (-> ,v quad))))
+
+(defun-debug add-debug-point ((enable-draw symbol) (bucket vu1-bucket) (pt vector))
+  "Draw a multicolored diamond at the projected point."
+  (unless enable-draw (return #f))
+  (let ((point-data (new 'stack 'vector4w-2)))
+    (set! (-> pt w) 1.0)
+    (when (transform-point-qword! (-> point-data vector 0) pt)
+      (with-dma-buffer-add-bucket ((dma-buff (-> (calc-frame *display*) debug-buf)) bucket)
+        (with-cnt-vif-block (dma-buff)
+          (dma-buffer-add-gif-tag dma-buff
+                                  (new 'static 'gif-tag :nloop 1 :eop 1 :pre 1 :nreg 8 :prim (debug-prim tri-strip))
+                                  (gs-reg-list rgbaq xyzf2 rgbaq xyzf2 rgbaq xyzf2 rgbaq xyzf2))
+          ;; Top
+          (set! (-> point-data vector 1 x) 255)
+          (set! (-> point-data vector 1 y) 128)
+          (set! (-> point-data vector 1 z) 128)
+          (set! (-> point-data vector 1 w) 128)
+          (+! (-> point-data vector 0 y) 160)
+          (dma-buffer-add-uint128 dma-buff (debug-quad point-data 1) (debug-quad point-data 0))
+          ;; Left
+          (+! (-> point-data vector 0 x) -256)
+          (+! (-> point-data vector 0 y) -160)
+          (set! (-> point-data vector 1 x) 128)
+          (set! (-> point-data vector 1 y) 255)
+          (dma-buffer-add-uint128 dma-buff (debug-quad point-data 1) (debug-quad point-data 0))
+          ;; Right
+          (+! (-> point-data vector 0 x) 512)
+          (set! (-> point-data vector 1 y) 128)
+          (set! (-> point-data vector 1 z) 255)
+          (dma-buffer-add-uint128 dma-buff (debug-quad point-data 1) (debug-quad point-data 0))
+          ;; The bottom point keeps blue and restores red.
+          (+! (-> point-data vector 0 x) -256)
+          (+! (-> point-data vector 0 y) -160)
+          (set! (-> point-data vector 1 x) 255)
+          (set! (-> point-data vector 1 y) 128)
+          (dma-buffer-add-uint128 dma-buff (debug-quad point-data 1) (debug-quad point-data 0))))))
+  #f)
+
+(defmacro debug-color! (dst color)
+  `(begin
+     (set! (-> ,dst x) (-> ,color r))
+     (set! (-> ,dst y) (-> ,color g))
+     (set! (-> ,dst z) (-> ,color b))
+     (set! (-> ,dst w) (-> ,color a))))
+
+(defmacro debug-depth-color! (dst color z)
+  (with-gensyms (scale)
+    `(let ((,scale (max 0.2 (min 1.0 (* (/ 1.0 Z_MAX) (the float ,z))))))
+       (set! (-> ,dst x) (the int (* (the float (-> ,color r)) ,scale)))
+       (set! (-> ,dst y) (the int (* (the float (-> ,color g)) ,scale)))
+       (set! (-> ,dst z) (the int (* (the float (-> ,color b)) ,scale)))
+       (set! (-> ,dst w) (-> ,color a)))))
+
+(defun-debug internal-draw-debug-line ((bucket vu1-bucket) (p0 vector) (p1 vector) (first-color rgba)
+                                       (mode symbol) (second-color rgba))
+  "Project and draw a 3D line immediately. A false mode uses the supplied colors, fade halves the
+   second endpoint RGB, and fade-depth scales both endpoint colors by projected depth. A second
+   color of -1 or opaque white reuses the first color."
+  (let ((dma-buff (-> (calc-frame *display*) debug-buf)))
+    (if (< (div-up (- (the uint (-> dma-buff end)) (the uint (-> dma-buff base))) 16) #x8000)
+        (return (the pointer #f))))
+  (if (or (= second-color -1) (= second-color (static-rgba #xff #xff #xff #xff)))
+      (set! second-color first-color))
+  (case mode
+    (('fade)
+     (set! second-color
+           (new 'static 'rgba :a (-> second-color a)
+                :b (/ (-> second-color b) 2)
+                :g (/ (-> second-color g) 2)
+                :r (/ (-> second-color r) 2)))))
+
+  (let ((projected-points (new 'stack 'vector4w-2))
+        (colors (new 'stack 'vector4w-2)))
+    (set! (-> p0 w) 1.0)
+    (set! (-> p1 w) 1.0)
+    (when (and (transform-point-qword! (-> projected-points vector 0) p0)
+               (transform-point-qword! (-> projected-points vector 1) p1))
+      (with-dma-buffer-add-bucket ((line-dma-buff (-> (calc-frame *display*) debug-buf)) bucket)
+        (with-cnt-vif-block (line-dma-buff)
+          (dma-buffer-add-gif-tag line-dma-buff
+                                  (new 'static 'gif-tag :nloop 1 :eop 1 :pre 1 :nreg 4 :prim (debug-prim line))
+                                  (gs-reg-list rgbaq xyzf2 rgbaq xyzf2))
+          (case mode
+            (('fade-depth)
+             (debug-depth-color! (-> colors vector 0) first-color (-> projected-points vector 0 z)))
+            (else
+             (debug-color! (-> colors vector 0) first-color)))
+          (if (= mode 'fade-depth)
+              (debug-depth-color! (-> colors vector 1) second-color (-> projected-points vector 1 z))
+              (debug-color! (-> colors vector 1) second-color))
+          (+! (-> projected-points vector 0 z) -8192)
+          (+! (-> projected-points vector 1 z) -8192)
+          (dma-buffer-add-uint128 line-dma-buff
+                                  (debug-quad colors 0)
+                                  (debug-quad projected-points 0)
+                                  (debug-quad colors 1)
+                                  (debug-quad projected-points 1)))))))
+
+(defun-debug internal-draw-debug-text-3d ((bucket vu1-bucket) (str string) (location vector)
+                                          (font-color-id font-color) (offset vector2h))
+  "Project location, apply the 2D offset, and append text with font-color-id to bucket immediately."
+  (let ((projected (new 'stack-no-clear 'vector4w)))
+    (set! (-> projected quad) 0)
+    (when (transform-point-qword! projected location)
+      (with-dma-buffer-add-bucket ((dma-buff (-> (calc-frame *display*) debug-buf)) bucket)
+        (let ((font-ctx (new 'stack
+                             'font-context
+                             *font-default-matrix*
+                             (+ (- (-> offset x) SCREEN_MINX) (/ (-> projected x) 16))
+                             (- (+ (- (-> offset y) 8) (/ (-> projected y) 16)) (-> *video-parms* screen-miny))
+                             :color font-color-id)))
+          (set-depth! font-ctx (/ (-> projected z) 16))
+          (draw-string str dma-buff font-ctx))))))
+
+(defun-debug add-debug-outline-triangle ((enable-draw symbol) (bucket vu1-bucket) (p0 vector) (p1 vector)
+                                         (p2 vector) (color rgba))
+  "Draw the three edges of a triangle."
+  (when enable-draw
+    (add-debug-line #t bucket p0 p1 color)
+    (add-debug-line #t bucket p1 p2 color)
+    (add-debug-line #t bucket p2 p0 color))
+  #f)
+
+(defun-debug add-debug-triangle-normal ((enable-draw symbol) (bucket vu1-bucket) (p0 vector) (p1 vector)
+                                        (p2 vector) (color rgba))
+  "Draw a one-meter normal from the centroid of the triangle."
+  (when enable-draw
+    (let ((center (new 'stack-no-clear 'vector))
+          (normal-end (vector-3pt-cross! (new 'stack-no-clear 'vector) p0 p1 p2)))
+      (vector-float/! normal-end normal-end (* (/ 1.0 UNITS_PER_METER) (vector-length normal-end)))
+      (vector+! center p0 p1)
+      (vector+! center center p2)
+      (vector-float/! center center 3.0)
+      (vector+! normal-end normal-end center)
+      (add-debug-line #t bucket center normal-end color)))
+  #f)
+
+(defun-debug add-debug-flat-triangle ((enable-draw symbol) (bucket vu1-bucket) (p0 vector) (p1 vector)
+                                      (p2 vector) (color rgba))
+  "Project and draw one flat-shaded triangle."
+  (unless enable-draw (return #f))
+
+  (let ((projected-points (new 'stack 'vector4w-3))
+        (colors (new 'stack 'vector4w-3)))
+    (set! (-> p0 w) 1.0)
+    (set! (-> p1 w) 1.0)
+    (set! (-> p2 w) 1.0)
+    (when (and (transform-point-qword! (-> projected-points vector 0) p0)
+               (transform-point-qword! (-> projected-points vector 1) p1)
+               (transform-point-qword! (-> projected-points vector 2) p2))
+      (with-dma-buffer-add-bucket ((dma-buff (-> (calc-frame *display*) debug-buf)) bucket)
+        (with-cnt-vif-block (dma-buff)
+          (dma-buffer-add-gif-tag dma-buff
+                                  (new 'static 'gif-tag :nloop 1 :eop 1 :pre 1 :nreg 6 :prim (debug-prim tri))
+                                  (gs-reg-list rgbaq xyzf2 rgbaq xyzf2 rgbaq xyzf2))
+          (debug-color! (-> colors vector 0) color)
+          (+! (-> projected-points vector 0 z) -8192)
+          (+! (-> projected-points vector 1 z) -8192)
+          (+! (-> projected-points vector 2 z) -8192)
+          (dma-buffer-add-uint128 dma-buff
+                                  (debug-quad colors 0)
+                                  (debug-quad projected-points 0)
+                                  (debug-quad colors 0)
+                                  (debug-quad projected-points 1)
+                                  (debug-quad colors 0)
+                                  (debug-quad projected-points 2))))))
+  #f)
+
+;; Keep a copy of lines and text that need to stay visible while the game is paused.
+(when *debug-segment*
+  (deftype debug-line (structure)
+    ((flags  int32)
+     (bucket vu1-bucket)
+     (v1     vector :inline #t)
+     (v2     vector :inline #t)
+     (color  rgba)
+     (mode   symbol)
+     (color2 rgba))
+    (:documentation "A buffered line with a color at each endpoint."))
+
+  (deftype debug-text-3d (structure)
+    ((flags  int32)
+     (bucket vu1-bucket)
+     (pos    vector :inline #t)
+     (color  font-color)
+     (offset vector2h :inline #t)
+     (str    string))
+    (:documentation "A buffered label with a world position and a screen offset."))
+
+  (deftype debug-tracking-thang (basic)
+    ((length           int32)
+     (allocated-length int32))
+    (:documentation "Current count and capacity of a debug draw buffer."))
+
+  (defconstant DEBUG_LINE_COUNT 16384)
+  (defconstant DEBUG_TEXT_COUNT 512)
+  (defconstant DEBUG_TEXT_LENGTH 80)
+
+  (define *debug-lines*
+    (the (inline-array debug-line)
+         (malloc 'debug (* DEBUG_LINE_COUNT (align16 (size-of debug-line))))))
+  (define *debug-lines-trk* (new 'debug 'debug-tracking-thang))
+  (set! (-> *debug-lines-trk* allocated-length) DEBUG_LINE_COUNT)
+
+  (define *debug-text-3ds*
+    (the (inline-array debug-text-3d)
+         (malloc 'debug (* DEBUG_TEXT_COUNT (align16 (size-of debug-text-3d))))))
+  (define *debug-text-3d-trk* (new 'debug 'debug-tracking-thang))
+  (set! (-> *debug-text-3d-trk* allocated-length) DEBUG_TEXT_COUNT)
+  (dotimes (i (-> *debug-text-3d-trk* allocated-length))
+    (set! (-> *debug-text-3ds* i str) (new 'debug 'string DEBUG_TEXT_LENGTH (the string #f)))))
+
+(defun-debug get-debug-line ()
+  "Reserve the next line, or return #f if the buffer is full."
+  (cond
+    ((< (-> *debug-lines-trk* length) (-> *debug-lines-trk* allocated-length))
+     (+! (-> *debug-lines-trk* length) 1)
+     (-> *debug-lines* (1- (-> *debug-lines-trk* length))))
+    (else (the debug-line #f))))
+
+(defun-debug get-debug-text-3d ()
+  "Reserve the next label, or return #f if the buffer is full."
+  (cond
+    ((< (-> *debug-text-3d-trk* length) (-> *debug-text-3d-trk* allocated-length))
+     (+! (-> *debug-text-3d-trk* length) 1)
+     (let ((texts *debug-text-3ds*))
+       (-> texts (1- (-> *debug-text-3d-trk* length)))))
+    (else (the debug-text-3d #f))))
+
+(defun-debug debug-reset-buffers ()
+  "Clear the persistent line and 3D-text counts and leave pauseable drawing disabled."
+  (set! (-> *debug-lines-trk* length) 0)
+  (set! (-> *debug-text-3d-trk* length) 0)
+  (set! *debug-draw-pauseable* #f)
+  #f)
+
+(defun-debug debug-draw-buffers ()
+  "Draw every persistent debug line and 3D text entry."
+  (dotimes (i (-> *debug-lines-trk* length))
+    (let ((line (-> *debug-lines* i)))
+      (internal-draw-debug-line (-> line bucket) (-> line v1) (-> line v2)
+                                (-> line color) (-> line mode) (-> line color2))))
+  (dotimes (i (-> *debug-text-3d-trk* length))
+    (let ((text (-> *debug-text-3ds* i)))
+      (internal-draw-debug-text-3d (-> text bucket) (-> text str) (-> text pos)
+                                   (-> text color) (-> text offset))))
+  #f)
+
+(defun-debug add-debug-line ((enable-draw symbol) (bucket vu1-bucket) (p0 vector) (p1 vector) (color rgba)
+                             &key (mode symbol #f) (color2 rgba (the rgba -1)))
+  "Draw a 3D line or queue it for replay while paused. Both endpoints default to color."
+  (when enable-draw
+    (cond
+      (*debug-draw-pauseable*
+       (let ((line (get-debug-line)))
+         (when line
+           (set! (-> line bucket) bucket)
+           (vector-copy! (-> line v1) p0)
+           (vector-copy! (-> line v2) p1)
+           (set! (-> line color) color)
+           (set! (-> line color2) color2)
+           (set! (-> line mode) mode))))
+      (else (internal-draw-debug-line bucket p0 p1 color mode color2))))
+  #f)
+
+(defun-debug add-debug-line2d ((enable-draw symbol) (bucket vu1-bucket) (p0 vector) (p1 vector)
+                               (color vector))
+  "Convert two screen-coordinate points to GS coordinates and draw a line with the supplied packed
+   color vector."
+  (unless enable-draw (return #f))
+  (with-dma-buffer-add-bucket ((dma-buff (-> (calc-frame *display*) debug-buf)) bucket)
+    (let ((projected-p0 (new 'stack 'vector4w))
+          (projected-p1 (new 'stack 'vector4w)))
+      (set! (-> projected-p0 quad) (-> p0 quad))
+      (set! (-> projected-p1 quad) (-> p1 quad))
+      (set! (-> projected-p0 x) (* (+ (-> projected-p0 x) SCREEN_CX) 16))
+      (set! (-> projected-p0 y) (* -16 (- SCREEN_CY (-> projected-p0 y))))
+      (set! (-> projected-p0 z) #x7fffff)
+      (set! (-> projected-p1 x) (* (+ (-> projected-p1 x) SCREEN_CX) 16))
+      (set! (-> projected-p1 y) (* -16 (- SCREEN_CY (-> projected-p1 y))))
+      (set! (-> projected-p1 z) #x7fffff)
+      (with-cnt-vif-block (dma-buff)
+        (dma-buffer-add-gif-tag dma-buff
+                                (new 'static 'gif-tag :nloop 1 :eop 1 :pre 1 :nreg 4 :prim (debug-prim line))
+                                (gs-reg-list rgbaq xyzf2 rgbaq xyzf2))
+        (dma-buffer-add-uint128 dma-buff (-> color quad) (-> projected-p0 quad))
+        (dma-buffer-add-uint128 dma-buff (-> color quad) (-> projected-p1 quad)))))
+  #f)
+
+(defun-debug add-debug-box ((enable-draw symbol) (bucket vu1-bucket) (min-point vector) (max-point vector)
+                            (color rgba))
+  "Draw all twelve edges of the axis-aligned box bounded by min-point and max-point."
+  (let ((start (vector-copy! (new 'stack 'vector) min-point))
+        (end (vector-copy! (new 'stack 'vector) min-point)))
+    (when enable-draw
+      (set! (-> end x) (-> max-point x))
+      (add-debug-line #t bucket start end color)
+      (set! (-> end x) (-> min-point x))
+      (set! (-> end y) (-> max-point y))
+      (add-debug-line #t bucket start end color)
+      (set! (-> end y) (-> min-point y))
+      (set! (-> end z) (-> max-point z))
+      (add-debug-line #t bucket start end color)
+      (set! (-> start y) (-> max-point y))
+      (set! (-> end y) (-> max-point y))
+      (add-debug-line #t bucket start end color)
+      (set! (-> end z) (-> min-point z))
+      (set! (-> end x) (-> max-point x))
+      (add-debug-line #t bucket start end color)
+      (set! (-> end y) (-> min-point y))
+      (set! (-> start x) (-> max-point x))
+      (add-debug-line #t bucket start end color)
+      (vector-copy! start max-point)
+      (vector-copy! end max-point)
+      (set! (-> end x) (-> min-point x))
+      (add-debug-line #t bucket start end color)
+      (set! (-> end x) (-> max-point x))
+      (set! (-> end y) (-> min-point y))
+      (add-debug-line #t bucket start end color)
+      (set! (-> end y) (-> max-point y))
+      (set! (-> end z) (-> min-point z))
+      (add-debug-line #t bucket start end color)
+      (set! (-> start y) (-> min-point y))
+      (set! (-> end y) (-> min-point y))
+      (add-debug-line #t bucket start end color)
+      (set! (-> end z) (-> max-point z))
+      (set! (-> end x) (-> min-point x))
+      (add-debug-line #t bucket start end color)
+      (set! (-> end y) (-> max-point y))
+      (set! (-> start x) (-> min-point x))
+      (add-debug-line #t bucket start end color)))
+  #f)
+
+(defun-debug add-debug-x ((enable-draw symbol) (bucket vu1-bucket) (center vector) (color rgba))
+  "Mark center with a cross in the xz plane."
+  (unless enable-draw (return #f))
+  (let ((start (new 'stack 'vector))
+        (end (new 'stack 'vector)))
+    (vector+! start center (new 'static 'vector :x (meters -0.3)))
+    (vector+! end center (new 'static 'vector :x (meters 0.3)))
+    (add-debug-line #t bucket start end color)
+    (vector+! start center (new 'static 'vector :z (meters -0.3)))
+    (vector+! end center (new 'static 'vector :z (meters 0.3)))
+    (add-debug-line #t bucket start end color))
+  #f)
+
+(defun-debug add-debug-text-3d ((enable-draw symbol) (bucket vu1-bucket) (text string) (location vector)
+                                &key (font-color-id font-color (font-color default))
+                                (offset vector2h (the vector2h #f)))
+  "Draw a label at location. Buffered labels keep up to 79 characters."
+  (when enable-draw
+    (cond
+      (*debug-draw-pauseable*
+       (let ((buffered-text (get-debug-text-3d)))
+         (when buffered-text
+           (set! (-> buffered-text flags) 0)
+           (set! (-> buffered-text bucket) bucket)
+           (vector-copy! (-> buffered-text pos) location)
+           (cond
+             (offset
+              (set! (-> buffered-text offset x) (-> offset x))
+              (set! (-> buffered-text offset y) (-> offset y)))
+             (else
+              (set! (-> buffered-text offset x) 0)
+              (set! (-> buffered-text offset y) 0)
+              (none)))
+           (set! (-> buffered-text color) font-color-id)
+           (let ((length 0)
+                 (src (-> text data))
+                 (dst (-> buffered-text str data)))
+             (while (and (nonzero? (-> src 0)) (< length (1- DEBUG_TEXT_LENGTH)))
+               (set! (-> dst 0) (-> src 0))
+               (set! src (&+ src 1))
+               (set! dst (&+ dst 1))
+               (+! length 1))
+             (set! (-> dst 0) 0)
+             (none)))))
+      (else
+       (internal-draw-debug-text-3d bucket text location font-color-id
+                                    (if offset offset (new 'static 'vector2h))))))
+  #f)
+
+(defun-debug add-debug-sphere-with-transform ((enable-draw symbol) (bucket vu1-bucket) (point vector)
+                                              (radius float) (xform matrix) (color rgba))
+  "Transform the sphere center by xform and leave the radius unchanged."
+  (rlet ((row0 :reg vf1) (row1 :reg vf2) (row2 :reg vf3) (row3 :reg vf4) (p :reg vf5))
+    (when enable-draw
+      (l.q p point)
+      (l.q row0 (-> xform vector 0))
+      (l.q row1 (-> xform vector 1))
+      (l.q row2 (-> xform vector 2))
+      (l.q row3 (-> xform vector 3))
+      (mul acc row3 vf0 :w)
+      (madd acc acc row0 p :x)
+      (madd acc acc row1 p :y)
+      (madd p acc row2 p :z)
+      (let ((world-point (new 'stack-no-clear 'vector)))
+        (s.q p world-point)
+        (add-debug-sphere enable-draw bucket world-point radius color)))
+    #f))
+
+(defun-debug add-debug-sphere ((enable-draw symbol) (bucket vu1-bucket) (center vector) (radius float)
+                               (color rgba))
+  "Draw a wireframe sphere of radius at center."
+  (if enable-draw (add-debug-sphere-from-table bucket center radius color))
+  #f)
+
+(defun-debug add-debug-text-sphere ((enable-draw symbol) (bucket vu1-bucket) (center vector)
+                                    (radius float) (text string) (color rgba))
+  "Label the sphere at its center using the default font color."
+  (add-debug-sphere enable-draw bucket center radius color)
+  (add-debug-text-3d enable-draw bucket text center)
+  #f)
+
+(defun-debug add-debug-spheres ((enable-draw symbol) (bucket vu1-bucket) (centers (inline-array vector))
+                                (count int) (color rgba))
+  "Draw count spheres from centers, taking each sphere's radius from the center vector's w lane."
+  (when enable-draw
+    (let ((center (-> centers 0)))
+      (countdown (remaining count)
+        (add-debug-sphere #t bucket center (-> center w) color)
+        (&+! center (size-of vector)))))
+  #f)
+
+(defun-debug add-debug-circle ((enable-draw symbol) (bucket vu1-bucket) (center vector) (radius float)
+                               (color rgba) (orientation matrix))
+  "Draw a twelve-segment circle in the xz plane, rotated by orientation."
+  ;; The original includes this string in the function body.
+  "note: you may pass #f for orientation"
+  (unless enable-draw (return #f))
+  (let ((angle 0.0)
+        (start-point (new 'stack 'vector))
+        (end-point (new 'stack 'vector)))
+    (dotimes (i 12)
+      (vector-set! start-point (* radius (cos angle)) 0.0 (* radius (sin angle)) 1.0)
+      (set! angle (+ (deg 30) angle))
+      (vector-set! end-point (* radius (cos angle)) 0.0 (* radius (sin angle)) 1.0)
+      (when orientation
+        (vector-matrix*! start-point start-point orientation)
+        (vector-matrix*! end-point end-point orientation))
+      (vector+! start-point start-point center)
+      (vector+! end-point end-point center)
+      (add-debug-line #t bucket start-point end-point color)))
+  #f)
+
+(defun-debug add-debug-vector ((enable-draw symbol) (bucket vu1-bucket) (origin vector) (direction vector)
+                               (length float) (color rgba))
+  "Draw a line from origin to origin plus direction times length."
+  (unless enable-draw (return #f))
+  (let ((end (new 'stack 'vector)))
+    (set! (-> end x) (+ (-> origin x) (* (-> direction x) length)))
+    (set! (-> end y) (+ (-> origin y) (* (-> direction y) length)))
+    (set! (-> end z) (+ (-> origin z) (* (-> direction z) length)))
+    (add-debug-line #t bucket origin end color))
+  #f)
+
+(defun-debug add-debug-matrix ((enable-draw symbol) (bucket vu1-bucket) (xform matrix))
+  "Draw the axes of xform in red, green and blue."
+  (add-debug-vector enable-draw bucket (-> xform vector 3) (-> xform vector 0) (meters 2)
+                    (static-rgba #xff 0 0 #x80))
+  (add-debug-vector enable-draw bucket (-> xform vector 3) (-> xform vector 1) (meters 2)
+                    (static-rgba 0 #xff 0 #x80))
+  (add-debug-vector enable-draw bucket (-> xform vector 3) (-> xform vector 2) (meters 2)
+                    (static-rgba 0 0 #xff #x80))
+  xform)
+
+(defun-debug add-debug-rot-matrix ((enable-draw symbol) (bucket vu1-bucket) (rotation matrix)
+                                   (origin vector))
+  "Draw the axes of rotation at origin in red, green and blue."
+  (add-debug-vector enable-draw bucket origin (-> rotation vector 0) (meters 2)
+                    (static-rgba #xff 0 0 #x80))
+  (add-debug-vector enable-draw bucket origin (-> rotation vector 1) (meters 2)
+                    (static-rgba 0 #xff 0 #x80))
+  (add-debug-vector enable-draw bucket origin (-> rotation vector 2) (meters 2)
+                    (static-rgba 0 0 #xff #x80))
+  rotation)
+
+(defun-debug add-debug-yrot-vector ((enable-draw symbol) (bucket vu1-bucket) (origin vector) (yrot float)
+                                    (length float) (color rgba))
+  "Draw a line of length from origin in the horizontal direction selected by yrot."
+  (unless enable-draw (return #f))
+  (let ((end (new 'stack 'vector)))
+    (vector-set! end
+                 (+ (-> origin x) (* (sin yrot) length))
+                 (-> origin y)
+                 (+ (-> origin z) (* (cos yrot) length))
+                 1.0)
+    (add-debug-line enable-draw bucket end origin color))
+  #f)
+
+(defun-debug add-debug-arc ((enable-draw symbol) (bucket vu1-bucket) (center vector) (start-angle float)
+                            (end-angle float) (radius float) (color rgba) (orientation matrix))
+  "Draw a twelve-segment arc and connect both ends to the center."
+  ;; The original includes this string in the function body.
+  "note: you may pass #f for orientation"
+  (unless enable-draw (return #f))
+  (let ((angle start-angle)
+        (start-point (new 'stack 'vector))
+        (end-point (new 'stack 'vector)))
+    (dotimes (i 12)
+      (vector-set! start-point (* radius (sin angle)) 0.0 (* radius (cos angle)) 1.0)
+      (+! angle (the float (/ (the int (- end-angle start-angle)) 12)))
+      (vector-set! end-point (* radius (sin angle)) 0.0 (* radius (cos angle)) 1.0)
+      (when orientation
+        (vector-matrix*! start-point start-point orientation)
+        (vector-matrix*! end-point end-point orientation))
+      (vector+! start-point start-point center)
+      (vector+! end-point end-point center)
+      (add-debug-line #t bucket start-point end-point color)
+      (cond
+        ((zero? i)
+         (add-debug-line #t bucket start-point center color))
+        ((= i 11)
+         (add-debug-line #t bucket end-point center color)))))
+  #f)
+
+(defun-debug add-debug-curve ((enable-draw symbol) (bucket vu1-bucket) (cverts (inline-array vector))
+                              (num-cverts int) (knots (pointer float)) (num-knots int) (color rgba)
+                              (option symbol))
+  "Sample the curve at four intervals per control point and connect the samples."
+  (unless enable-draw (return #f))
+  (let ((previous (new 'stack 'vector))
+        (current (new 'stack 'vector))
+        (segment-count (* num-cverts 4)))
+    (curve-evaluate! current (-> knots 0) cverts num-cverts knots num-knots)
+    (dotimes (i segment-count)
+      (vector-copy! previous current)
+      (curve-evaluate! current (/ (the float (1+ i)) (the float segment-count))
+                       cverts num-cverts knots num-knots)
+      (add-debug-line #t bucket previous current color)))
+  #f)
+
+(defun-debug add-debug-curve2 ((enable-draw symbol) (bucket vu1-bucket) (curve-data curve) (color rgba)
+                               (option symbol))
+  "Draw a curve from its stored control points and knots."
+  (if enable-draw
+      (add-debug-curve #t bucket
+                       (-> curve-data cverts)
+                       (-> curve-data num-cverts)
+                       (-> curve-data knots)
+                       (-> curve-data num-knots)
+                       color option))
+  #f)
+
+(defun-debug add-debug-points ((enable-draw symbol) (bucket vu1-bucket) (points (inline-array vector))
+                               (count int) (color rgba) (fixed-y float) (highlight-index int))
+  "Label and mark count points. A nonzero fixed-y overrides every point's y coordinate, and
+   highlight-index is drawn white while the remaining points use color."
+  (when enable-draw
+    (dotimes (i count)
+      (let ((point (new 'stack 'vector)))
+        (vector-copy! point (-> points i))
+        (if (!= 0.0 fixed-y)
+            (set! (-> point y) fixed-y))
+        (add-debug-text-3d #t bucket (str-format "~d" i) point :font-color-id (font-color white))
+        (add-debug-x #t bucket point (if (= i highlight-index) (static-rgba #xff #xff #xff #x80) color)))))
+  #f)
+
+(defun-debug debug-percent-bar ((enable-draw symbol) (bucket vu1-bucket) (x int) (y int) (fraction float)
+                                (color rgba))
+  "Draw a 255-pixel bar at x,y with a colored fill proportional to fraction."
+  (unless enable-draw (return #f))
+  (with-dma-buffer-add-bucket ((dma-buff (-> (calc-frame *display*) debug-buf)) bucket)
+    (draw-sprite2d-xy dma-buff x y 255 14 (static-rgba 0 0 0 #x40))
+    (draw-sprite2d-xy dma-buff x (+ y 2) (the int (* 255.0 fraction)) 10 color))
+  #f)
+
+(defun-debug debug-pad-display ((pad cpad-info))
+  "Draw the last 32 positions of the left stick as a fading trail of squares."
+  (let ((history (new 'static 'inline-array vector 32)))
+    (countdown (i 31)
+      (set! (-> history (1+ i) quad) (-> history i quad)))
+    (set! (-> history 0 x) (* (sin (-> pad stick0-dir)) (-> pad stick0-speed)))
+    (set! (-> history 0 y) (* (cos (-> pad stick0-dir)) (-> pad stick0-speed)))
+    (dotimes (i 32)
+      (with-dma-buffer-add-bucket ((dma-buff (-> (calc-frame *display*) debug-buf)) (vu1-bucket debug))
+        (draw-sprite2d-xy dma-buff
+                          (the int (* 120.0 (-> history i x)))
+                          (the int (* 144.0 (-> history i y)))
+                          10
+                          10
+                          (new 'static 'rgba :a #x80 :r (- 255 (* 7 i)))))))
+  #f)
+
+(defun-debug add-debug-light ((enable-draw symbol) (bucket vu1-bucket) (light-data light) (origin vector)
+                              (label string))
+  "Draw the light direction and mark its intensity with a labeled sphere in the light color."
+  (unless enable-draw (return #f))
+  (when (!= 0.0 (-> light-data levels x))
+    (add-debug-vector enable-draw bucket origin (-> light-data direction) (meters 3)
+                      (static-rgba #xff #xff #xff #x80))
+    (let ((position (vector+*! (new 'stack 'vector) origin (-> light-data direction)
+                              (* (meters 3) (-> light-data levels x))))
+          (packed-color (new 'static 'rgba
+                             :a (the int (* 128.0 (-> light-data color w)))
+                             :b (the int (* 128.0 (-> light-data color z)))
+                             :g (the int (* 128.0 (-> light-data color y)))
+                             :r (the int (* 128.0 (-> light-data color x)))))
+          (text (str-format "~S ~,,2f" label (-> light-data levels x))))
+      (add-debug-text-sphere enable-draw bucket position (* (meters 0.5) (-> light-data levels x))
+                             text packed-color)))
+  #f)
+
+(defun-debug add-debug-lights ((enable-draw symbol) (bucket vu1-bucket) (lights (inline-array light))
+                               (origin vector))
+  "Draw the three directional lights and ambient light in lights from origin."
+  (unless enable-draw (return #f))
+  (add-debug-light enable-draw bucket (-> lights 0) origin "dir0")
+  (add-debug-light enable-draw bucket (-> lights 1) origin "dir1")
+  (add-debug-light enable-draw bucket (-> lights 2) origin "dir2")
+  (add-debug-light enable-draw bucket (-> lights 3) origin "ambi")
+  #f)
+
+(defun-debug drawable-frag-count ((drawable-data drawable))
+  "Count leaf drawables, descending into groups and skipping empty entries."
+  (let ((count 0))
+    (cond
+      ((not drawable-data))
+      ((type-type? (-> drawable-data type) drawable-group)
+       (dotimes (i (-> (the drawable-group drawable-data) length))
+         (+! count (drawable-frag-count (-> (the drawable-group drawable-data) data i)))))
+      (else (+! count 1)))
+    count))
+
+(defmethod inspect ((obj debug-vertex-stats))
+  (declare (segment debug))
+  (format #t "[~8x] ~A~%" obj (-> obj type))
+  (format #t "~Tlength: ~D~%" (-> obj length))
+  (format #t "~Tpos-count: ~D~%" (-> obj pos-count))
+  (format #t "~Tdata[~D]: @ #x~X~%" (-> obj length) (-> obj vertex))
+  (dotimes (i (-> obj length))
+    (let ((vertex (-> obj vertex i)))
+      (format #t
+              "  ~D : trans: ~D ~D ~D ~D"
+              i
+              (-> vertex trans x)
+              (-> vertex trans y)
+              (-> vertex trans z)
+              (-> vertex trans w))
+      (format #t "   st: ~D ~D~%" (-> vertex st x) (-> vertex st y))
+      (format #t
+              "       col: ~X   norm: ~D ~D ~D~%"
+              (-> vertex color)
+              (-> vertex normal x)
+              (-> vertex normal y)
+              (-> vertex normal z))))
+  obj)
+
+(defun-debug history-init ((history pos-history) (num-points int))
+  "Set the trail capacity. Allocate the points on the first draw."
+  (set! (-> history num-points) num-points)
+  (set! (-> history points) (the (inline-array vector) #f))
+  history)
+
+(defun-debug history-draw-and-update ((history pos-history) (draw-enabled int) (position vector))
+  "Record position once per update. Leave a gap between the newest and oldest samples."
+  (when (and draw-enabled (not (-> history points)))
+    (set! (-> history points)
+          (the (inline-array vector) (malloc 'debug (* (-> history num-points) (size-of vector))))))
+  (when (-> history points)
+    (vector-copy! (-> history points (-> history h-first)) position)
+    (+! (-> history h-first) 1)
+    (when (>= (-> history h-first) (-> history num-points))
+      (set! (-> history h-first) 0)
+      (none)))
+  (when draw-enabled
+    (dotimes (i (1- (-> history num-points)))
+      (if (!= (+ i 1) (-> history h-first))
+        (add-debug-line #t
+                        (vu1-bucket debug-no-zbuf)
+                        (-> history points i)
+                        (-> history points (1+ i))
+                        (static-rgba #x80 #xc0 #x80 #x80)))))
+  #f)
+
+(defun-debug dma-timeout-cam ()
+  "Set the debug camera to the fixed position and rotation used to investigate DMA timeouts."
+  (let ((position (new 'stack 'vector))
+        (rotation (new 'stack 'matrix)))
+    (set! (-> position x) -666764.4)
+    (set! (-> position y) 21102.984)
+    (set! (-> position z) 51613.348)
+    (set! (-> position w) 1.0)
+
+    (set! (-> rotation vector 0 x) -0.911)
+    (set! (-> rotation vector 0 y) 0.0)
+    (set! (-> rotation vector 0 z) 0.4122)
+    (set! (-> rotation vector 0 w) 0.0)
+
+    (set! (-> rotation vector 1 x) -0.0984)
+    (set! (-> rotation vector 1 y) 0.971)
+    (set! (-> rotation vector 1 z) -0.2174)
+    (set! (-> rotation vector 1 w) 0.0)
+
+    (set! (-> rotation vector 2 x) -0.4003)
+    (set! (-> rotation vector 2 y) -0.2387)
+    (set! (-> rotation vector 2 z) -0.8847)
+    (set! (-> rotation vector 2 w) 0.0)
+
+    (set! (-> rotation vector 3 x) 0.0)
+    (set! (-> rotation vector 3 y) 0.0)
+    (set! (-> rotation vector 3 z) 0.0)
+    (set! (-> rotation vector 3 w) 1.0)
+
+    (debug-set-camera-pos-rot! position rotation)))
+
+(defun-debug display-file-info ()
+  "Print file versions, source names and tool diagnostics for the active levels."
+  (when (and *display-file-info* (!= *master-mode* 'menu))
+    (dotimes (i (-> *level* length))
+      (let ((level-data (-> *level* level i)))
+        (when (= (-> level-data status) 'active)
+          (let ((bsp-data (-> level-data bsp)))
+            (format *stdcon* "file name: ~S~%" (-> bsp-data info file-name))
+            (format *stdcon* "version: ~D.~D~%" (-> bsp-data info major-version) (-> bsp-data info minor-version))
+            (format *stdcon* "maya file: ~S~%" (-> bsp-data info maya-file-name))
+            (format *stdcon* "mdb file: ~S~%" (-> bsp-data info mdb-file-name))
+            (format *stdcon* "~S" (-> bsp-data info tool-debug)))))))
+  (none))

@@ -1,0 +1,52 @@
+;; OVERLORD caches the level's visibility file in IOP RAM. The EE requests
+;; byte ranges by file ID and receives the data in the RPC reply.
+
+(defenum ramdisk-rpc-function
+  (get-data
+   reset-and-load
+   (bypass-load-file 4))
+  :type uint32)
+
+(deftype ramdisk-rpc-fill (structure)
+  ((rsvd1    int32)
+   (ee-id    int32)
+   (rsvd2    int32 2)
+   (filename sound-name))
+  (:documentation
+   "Clear the RAM disk, load filename from DVD and assign it the ID ee-id."))
+
+(deftype ramdisk-rpc-load (structure)
+  ((rsvd   int32)
+   (ee-id  int32)
+   (offset uint32)
+   (length uint32))
+  (:documentation
+   "Read length bytes from the cached file at offset. The RPC reply holds up to 8 KB."))
+
+(deftype ramdisk-rpc-load-to-ee (structure)
+  ((rsvd     int32)
+   (addr     int32)
+   (offset   int32)
+   (length   int32)
+   (filename sound-name))
+  (:documentation
+   "Read length bytes from DVD directly into EE memory at addr. OVERLORD ignores offset."))
+
+(define *ramdisk-rpc* (new 'global 'rpc-buffer-pair (size-of ramdisk-rpc-fill) 1 (rpc-port ramdisk)))
+(define *current-ramdisk-id* 0)
+
+(defun ramdisk-load ((file-id int) (offset uint) (length uint) (destination pointer))
+  "Start a read from the RAM disk. Call ramdisk-sync before using the data."
+  (let ((cmd (the ramdisk-rpc-load (add-element *ramdisk-rpc*))))
+    (set! (-> cmd offset) offset)
+    (set! (-> cmd ee-id) file-id)
+    (set! (-> cmd length) length)
+    (call *ramdisk-rpc* (ramdisk-rpc-function get-data) destination length))
+  (none))
+
+(defun ramdisk-sync ()
+  "Wait for the current RAM disk transfer to finish."
+  (sync *ramdisk-rpc* #t)
+  (none))
+
+(none)

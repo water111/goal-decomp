@@ -12,6 +12,9 @@
     (defmethod new ((allocation symbol) (type-to-make type) (close-distance float)
                     (far-distance float)) _type_)))
 
+(define-extern *subdivide-settings* subdivide-settings)
+(defun-extern update-subdivide-settings! ((settings subdivide-settings) (camera math-camera) (index int)) none)
+
 (defmethod new subdivide-settings ((allocation symbol) (type-to-make type) (close-distance float)
                                    (far-distance float))
   "Allocate subdivision settings and initialize the first three level profiles with

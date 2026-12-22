@@ -59,7 +59,7 @@
   (:methods
     (defmethod new ((allocation symbol) (type-to-make type) (channel-count int)) _type_)
     (defmethod current-cycle-distance ((this _type_)) float)
-    (defmethod debug-print-channels ((this _type_) (detail? symbol)) int)))
+    (defmethod debug-print-channels ((this _type_) (detail? symbol)) none)))
 
 (deftype matrix-stack (structure)
   ((top  matrix)
@@ -94,8 +94,10 @@
    (flattened      vector 24 :inline #t :overlay-at mtx-acc))
   (:documentation "Scratchpad storage for decoding joint animations and blending channels."))
 
-(defun-extern cspace<-parented-transformq-joint! ((node cspace) (local transformq)) none)
+(defun-extern cspace<-parented-transformq-joint! ((node cspace) (local transformq)) object)
 (defun-extern cspace<-transformq! ((node cspace) (local transformq)) matrix)
 (defun-extern vector<-cspace! ((dst vector) (node cspace)) vector)
 
 (defun-extern joint-control-reset! ((control joint-control) (channel joint-control-channel)) none)
+(defun-extern create-interpolated-joint-animation-frame ((dst joint-anim-frame) (count int)
+                                                       (drawable process-drawable)) none)

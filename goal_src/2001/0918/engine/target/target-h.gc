@@ -44,3 +44,7 @@
 (define-perm *sidekick* sidekick #f)
 
 (none)
+
+(defun-extern target-pos ((joint-index int)) vector)
+
+(none)

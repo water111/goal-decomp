@@ -1,0 +1,236 @@
+;; OVERLORD loads DGO objects and STR files on the IOP. Each RPC port has its
+;; own buffers so a level load can overlap animation and audio streaming.
+
+(defenum load-msg-result
+  (done
+   error
+   more
+   aborted
+   (invalid 666))
+  :type uint16)
+
+(defenum dgo-command
+  (begin
+   continue
+   cancel)
+  :type uint32)
+
+(defenum str-play-command
+  (play
+   stop
+   queue)
+  :type uint32)
+
+(deftype load-dgo-msg (structure)
+  ((rsvd    uint16)
+   (result  load-msg-result)
+   (b1      pointer)
+   (b2      pointer)
+   (bt      pointer)
+   (name    sound-name)
+   (address uint32 :overlay-at b1))
+  (:documentation
+   "OVERLORD alternates between b1 and b2 while the EE links the previous object.
+    The last object goes directly into the heap at bt. Each reply includes the
+    address of the loaded object in place of b1."))
+
+(deftype load-chunk-msg (structure)
+  ((rsvd     uint16)
+   (result   load-msg-result)
+   (address  uint32)
+   (section  uint32)
+   (maxlen   uint32)
+   (id       sound-id :overlay-at address)
+   (basename uint8 48))
+  (:documentation
+   "Read a section of a STR file or the whole file for section -1.
+    maxlen is the buffer capacity on input and the byte count on return."))
+
+(deftype dgo-header (structure)
+  ((length   uint32)
+   (rootname uint8 60)
+   (data     uint8 0 :print-as nothing))
+  (:documentation "Header preceding each object in a DGO. length excludes the header."))
+
+(define-extern *load-dgo-rpc* rpc-buffer-pair)
+
+(when (zero? *load-dgo-rpc*)
+  (set! *load-dgo-rpc* (new 'global 'rpc-buffer-pair (size-of load-dgo-msg) 1 (rpc-port dgo)))
+  (define *load-str-rpc* (new 'global 'rpc-buffer-pair (size-of load-chunk-msg) 1 (rpc-port load-str)))
+  (define *play-str-rpc* (new 'global 'rpc-buffer-pair (size-of load-chunk-msg) 2 (rpc-port play-str)))
+  (define *load-str-lock* #f)
+  (define *que-str-lock* #f)
+  (define *dgo-name* (new 'global 'string 64 (the string #f))))
+
+(defun str-load ((name string) (chunk-id int) (address pointer) (max-length int))
+  "Start an asynchronous read. Return #f if the previous request is still pending."
+  (when (or (check-busy *load-str-rpc*) *load-str-lock*)
+    (return #f))
+  (let ((cmd (the load-chunk-msg (add-element *load-str-rpc*))))
+    (set! (-> cmd result) (load-msg-result invalid))
+    (set! (-> cmd address) (the uint address))
+    (set! (-> cmd section) chunk-id)
+    (set! (-> cmd maxlen) max-length)
+    (charp<-string (-> cmd basename) name)
+    ;; Only the first 32 bytes come back in the reply.
+    (call *load-str-rpc* 0 (the pointer cmd) 32)
+    (set! *load-str-lock* #t)
+    (set! *que-str-lock* #t)
+    #t))
+
+(defun str-load-status ((length-out (pointer int32)))
+  "Return busy, error or complete. On success store the byte count in length-out."
+  (when (check-busy *load-str-rpc*)
+    (return 'busy))
+  (set! *load-str-lock* #f)
+  (set! *que-str-lock* #t)
+  (let ((response (the load-chunk-msg (pop-last-received *load-str-rpc*))))
+    (when (= (-> response result) (load-msg-result error))
+      (return 'error))
+    (set! (-> length-out) (-> response maxlen))
+    'complete))
+
+(defun str-load-cancel ()
+  "Release the lock. The IOP finishes any read already in progress."
+  (set! *load-str-lock* #f)
+  (set! *que-str-lock* #t)
+  (none))
+
+(defmacro str-play-cmd (command name &key (ambient #f) &key (id #f))
+  "Prefix ambient VAG names with $ so OVERLORD skips the animation name lookup."
+  (with-gensyms (cmd)
+    `(let ((,cmd (the load-chunk-msg (add-element *play-str-rpc*))))
+       ,(if ambient
+            `(begin
+               (set! (-> ,cmd basename 0) #\$)
+               (charp<-string (& (-> ,cmd basename 1)) ,name))
+            `(charp<-string (-> ,cmd basename) ,name))
+       ,@(if id `((set! (-> ,cmd id) ,id)) '())
+       (set! (-> ,cmd result) (the load-msg-result (str-play-command ,command))))))
+
+(defun str-play-async ((name string) (id sound-id))
+  "Play the audio for an animation."
+  (set! *que-str-lock* #t)
+  (str-play-cmd play name :id id)
+  (none))
+
+(defun str-play-stop ((name string))
+  "Stop the audio for an animation."
+  (set! *que-str-lock* #t)
+  (str-play-cmd stop name)
+  (none))
+
+(defun str-play-queue ((name string))
+  "Preload the next clip if no load or playback command took priority this frame."
+  (when (and (not (check-busy *play-str-rpc*)) (not *load-str-lock*) (not *que-str-lock*))
+    (str-play-cmd queue name))
+  (set! *que-str-lock* #f)
+  (none))
+
+(defun str-ambient-play ((name string))
+  "Play a VAG by name."
+  (set! *que-str-lock* #t)
+  (str-play-cmd play name :ambient #t)
+  (none))
+
+(defun str-ambient-stop ((name string))
+  "Stop a VAG by name."
+  (set! *que-str-lock* #t)
+  (str-play-cmd stop name :ambient #t)
+  (none))
+
+(defun str-play-kick ()
+  "Send the accumulated stream commands when the playback RPC is idle."
+  (cond
+    ((check-busy *play-str-rpc*))
+    (else (call *play-str-rpc* 0 (the pointer 0) 0)))
+  (none))
+
+(define *dgo-time* (the time-frame 0))
+
+(defun dgo-load-begin ((name string) (buffer1 pointer) (buffer2 pointer) (buffer-top pointer))
+  "Wait for the previous DGO request and start loading the first object."
+  (set! *dgo-time* (-> *display* real-integral-frame-counter))
+  (format 0 "Starting level load clock~%")
+  (sync *load-dgo-rpc* #t)
+  (let ((cmd (the load-dgo-msg (add-element *load-dgo-rpc*))))
+    (set! (-> cmd result) (load-msg-result invalid))
+    (set! (-> cmd b1) buffer1)
+    (set! (-> cmd b2) buffer2)
+    (set! (-> cmd bt) buffer-top)
+    (set! (-> cmd name) (string->sound-name name))
+    (call *load-dgo-rpc* (dgo-command begin) (the pointer cmd) (size-of load-dgo-msg))
+    cmd))
+
+(defun dgo-load-get-next ((last-object (pointer symbol)))
+  "Return the loaded object or #f if none is ready. Clear last-object if more remain."
+  (set! (-> last-object) #t)
+  (let ((location (the dgo-header #f)))
+    (unless (check-busy *load-dgo-rpc*)
+      (let ((response (the load-dgo-msg (pop-last-received *load-dgo-rpc*))))
+        (when response
+          (when (or (= (-> response result) (load-msg-result done))
+                    (= (-> response result) (load-msg-result more)))
+            (set! location (the dgo-header (-> response address))))
+          (when (= (-> response result) (load-msg-result more))
+            (set! (-> last-object) #f))
+          (when (= (-> response result) (load-msg-result done))
+            (format 0 "Elapsed time for level = ~Fs~%"
+                    (* (/ 1.0 NTSC_FRAMES_PER_SECOND)
+                       (the float (- (-> *display* real-integral-frame-counter) *dgo-time*))))))))
+    location))
+
+(defun dgo-load-continue ((buffer-top pointer))
+  "Release the previous buffer and supply the new heap address for the final object."
+  (let ((cmd (the load-dgo-msg (add-element *load-dgo-rpc*))))
+    (set! (-> cmd result) (load-msg-result invalid))
+    (set! (-> cmd b1) (the pointer 0))
+    (set! (-> cmd b2) (the pointer 0))
+    (set! (-> cmd bt) buffer-top)
+    (set! (-> cmd name) 0)
+    (call *load-dgo-rpc* (dgo-command continue) (the pointer cmd) (size-of load-dgo-msg))
+    cmd))
+
+(defun dgo-load-cancel ()
+  "Wait for the current transfer before sending the cancel request."
+  (sync *load-dgo-rpc* #t)
+  (let ((cmd (add-element *load-dgo-rpc*)))
+    (call *load-dgo-rpc* (dgo-command cancel) cmd (size-of load-dgo-msg)))
+  (none))
+
+(defun find-temp-buffer ((size int))
+  "Find room for size bytes in the current frame's global DMA buffer."
+  (let ((qwc (+ (/ size 16) 2)))
+    (cond
+      ((< (the uint qwc) (dma-buffer-free (-> (calc-frame *display*) global-buf)))
+       (align& (-> (calc-frame *display*) global-buf base) 16))
+      ;; BUG: Checks the same buffer twice.
+      ((< (the uint qwc) (dma-buffer-free (-> (calc-frame *display*) global-buf)))
+       (align& (-> (calc-frame *display*) global-buf base) 16)))))
+
+(defun dgo-load-link ((obj-file dgo-header) (heap kheap) (print-login symbol) (last-object symbol))
+  "Start linking the object into heap. Return #t if the linker finished in one pass."
+  (let ((obj-data (-> obj-file data)))
+    ;; The object is already in memory by the time we check for overflow.
+    (when (>= (the int (&+ obj-data (-> obj-file length))) (the int (-> heap top-base)))
+      (format 0 "ERROR: -----> dgo file header #x~X has overrun heap #x~X by ~D bytes.  This is very bad!~%"
+              obj-file heap (&- (&+ obj-data (-> obj-file length)) (-> heap top-base))))
+    (when last-object
+      (format 0 "NOTICE: loaded ~g, ~D bytes (~f K) at top ~D~%"
+              (-> obj-file rootname)
+              (-> obj-file length)
+              (* (/ 1.0 1024.0) (the float (-> obj-file length)))
+              (&- (&+ obj-data (-> obj-file length)) (-> heap base))))
+    (string<-charp (clear *dgo-name*) (-> obj-file rootname))
+    (nonzero?
+      (link-begin obj-data (-> *dgo-name* data) (-> obj-file length) heap
+                  (if print-login
+                      (link-flag output-load-msg output-load-true-msg execute-login print-login fast-link)
+                      (link-flag output-load-msg output-load-true-msg execute-login fast-link))))))
+
+(defun destroy-mem ((start (pointer uint32)) (end (pointer uint32)))
+  "Fill the words from start up to end with all ones."
+  (while (< (the int start) (the int end))
+    (set! (-> start) #xffffffff)
+    (set! start (&+ start (size-of uint32))))
+  (none))

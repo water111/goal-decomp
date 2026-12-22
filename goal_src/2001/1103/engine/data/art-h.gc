@@ -149,7 +149,7 @@
   (:documentation
    "A collection of indexed art elements, normally stored as an -ag file in level data.")
   (:methods
-    (defmethod relocate ((this _type_) (heap kheap) (name (pointer uint8))) none :replace #t)
+    (defmethod relocate ((this _type_) (heap kheap) (name (pointer uint8))) _type_ :replace #t)
     (defmethod link-art! ((this _type_)) art-group)
     (defmethod unlink-art! ((this _type_)) int)))
 

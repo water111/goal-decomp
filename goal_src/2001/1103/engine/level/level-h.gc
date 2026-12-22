@@ -128,7 +128,7 @@
     (defmethod add-irq-to-tex-buckets! ((this _type_)) none)
     (defmethod unload! ((this _type_)) _type_)
     (defmethod bsp-name ((this _type_)) symbol)
-    (defmethod compute-memory-usage ((this _type_) (force? object)) memory-usage-block)
+    (defmethod compute-memory-usage ((this _type_) &key (force? object #f)) memory-usage-block)
     (defmethod point-in-boxes? ((this _type_) (point vector)) symbol)
     (defmethod update-vis! ((this _type_) (info level-vis-info) (unused uint) (bsp-vis-base uint))
       symbol)

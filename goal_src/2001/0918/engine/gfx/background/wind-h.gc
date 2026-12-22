@@ -11,11 +11,13 @@
     2 5 2 3 2 2 3 16 10 2 4 2 8 2 2 16
     2 2 8 2 16 2 4 16 10 2 4 2 8 2 2 16))
 
+(defconstant WIND_SAMPLES 256)
+
 (deftype wind-work (basic)
-  ((wind-array  vector 256 :inline #t)
+  ((wind-array  vector WIND_SAMPLES :inline #t)
    (wind-normal vector :inline #t :print-as vector)
    (wind-temp   vector :inline #t :print-as vector)
-   (wind-force  float 256)
+   (wind-force  float WIND_SAMPLES)
    (wind-time   uint32))
   (:documentation
    "wind-normal.w is the heading in rotation units, while its xz lanes
@@ -27,4 +29,5 @@
 
 (defun wind-get-hashed-index ((position vector))
   "Hash a world position and the current wind tick into the 256-sample wind ring."
-  (logand (+ (the int (-> position x)) (the int (-> position z)) (-> *wind-work* wind-time)) 255))
+  (logand (+ (the int (-> position x)) (the int (-> position z)) (-> *wind-work* wind-time))
+          (1- WIND_SAMPLES)))

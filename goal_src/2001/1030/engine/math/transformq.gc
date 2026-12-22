@@ -1,0 +1,270 @@
+
+(defmethod print ((this transformq))
+  (format #t "#<transformq @ #x~X~%" this)
+  (format #t "~T~Ttrans:~F ~F ~F ~F ~%"
+          (-> this trans x) (-> this trans y) (-> this trans z) (-> this trans w))
+  (format #t "~T~Tquat:  ~F ~F ~F ~F ~%"
+          (-> this quat x) (-> this quat y) (-> this quat z) (-> this quat w))
+  (format #t "~T~Tscale:~F ~F ~F ~F>"
+          (-> this scale x) (-> this scale y) (-> this scale z) (-> this scale w))
+  this)
+
+(defmethod get-quat ((this trsqv))
+  "Return the current rotation."
+  (-> this quat))
+
+(defmethod set-quat! ((this trsqv) (rotation quaternion))
+  "Copy rotation into this transform."
+  (quaternion-copy! (get-quat this) rotation))
+
+(defmethod reset-dir-targ! ((this trsqv))
+  "Copy the current rotation into dir-targ."
+  (quaternion-copy! (-> this dir-targ) (get-quat this)))
+
+(defmethod y-angle ((this trsqv))
+  "Return the current quaternion's yaw."
+  (quaternion-y-angle (get-quat this)))
+
+(defmethod seek-heading! ((this trsqv) (heading vector) (yaw-rate float) (response-time time-frame))
+  "Turn toward heading in the XZ plane, slowing down near the desired yaw."
+  (let* ((error (deg-diff (quaternion-y-angle (-> this quat)) (vector-y-angle heading)))
+         (limit (min (* yaw-rate (seconds-per-frame))
+                     (/ (* 5.0 (abs error)) (the float response-time))))
+         (step (max (min error limit) (- limit))))
+    (let ((prev (-> this old-y-angle-diff)))
+      ;; Ignore a sudden reversal for one frame, but remember its sign.
+      (if (or (= prev 0.0)
+              (and (< 0.0 step) (< 0.0 prev))
+              (and (< step 0.0) (< prev 0.0))
+              (>= (- (current-time) (-> this angle-change-time)) (seconds 0.2)))
+          (set-time! (-> this angle-change-time))
+          (set! step (* 0.000000001 step)))
+      (set! (-> this old-y-angle-diff) step))
+    (let ((rotation (get-quat this)))
+      (quaternion-rotate-y! rotation rotation step))))
+
+(defmethod set-heading! ((this trsqv) (heading vector))
+  "Face the heading while keeping the current up direction."
+  (let ((rotation (get-quat this)))
+    (forward-up-nopitch->quaternion
+     rotation
+     (vector-normalize-copy! (new 'stack-no-clear 'vector) heading 1.0)
+     (vector-y-quaternion! (new 'stack-no-clear 'vector) rotation))))
+
+(defmethod seek-point! ((this trsqv) (point vector) (yaw-rate float) (response-time time-frame))
+  "Turn toward point about the world Y axis."
+  (seek-heading! this
+                 (vector-! (new 'stack-no-clear 'vector) point (-> this trans))
+                 yaw-rate
+                 response-time))
+
+(defmethod face-point! ((this trsqv) (point vector))
+  "Face point while keeping the current up direction."
+  (let ((rotation (get-quat this)))
+    (forward-up-nopitch->quaternion
+     rotation
+     (vector-normalize! (vector-! (new 'stack-no-clear 'vector) point (-> this trans)) 1.0)
+     (vector-y-quaternion! (new 'stack-no-clear 'vector) rotation))))
+
+(defmethod seek-y-angle! ((this trsqv) (yaw float) (yaw-rate float) (response-time time-frame))
+  "Turn toward yaw using yaw-rate and response-time."
+  (seek-heading! this
+                 (vector-set! (new 'stack-no-clear 'vector) (sin yaw) 0.0 (cos yaw) 1.0)
+                 yaw-rate
+                 response-time))
+
+(defmethod set-y-angle! ((this trsqv) (yaw float))
+  "Set yaw immediately with a horizontal forward direction and world +Y up."
+  (set-forward! this (vector-set! (new 'stack-no-clear 'vector) (sin yaw) 0.0 (cos yaw) 1.0)))
+
+(defmethod set-roll! ((this trsqv) (roll-offset float))
+  "Set roll about the current forward axis."
+  (set-gravity-roll! this roll-offset))
+
+(defmethod set-gravity-roll! ((this trsqv) (roll-offset float))
+  "Keep forward fixed and set roll relative to world up."
+  (let* ((rotation (get-quat this))
+         (world-up (-> *standard-dynamics* gravity-normal))
+         (basis (quaternion->matrix (new 'stack-no-clear 'matrix) rotation)))
+    ;; Rebuild the up and right rows in place.
+    (let* ((forward (-> basis vector 2))
+           ;; MATCH: The result is saved, but the cross product reloads the row.
+           (up (vector-normalize! (vector-flatten! (-> basis vector 1) world-up forward) 1.0)))
+      (vector-cross! (-> basis vector 0) (-> basis vector 1) forward))
+    (let ((tilt (matrix-rotate-z! (new 'stack-no-clear 'matrix) roll-offset)))
+      (matrix*! basis tilt basis)
+      (matrix->quaternion rotation basis))))
+
+(defmethod roll ((this trsqv))
+  "Return signed roll relative to world up."
+  (let* ((rotation (get-quat this))
+         (forward (vector-z-quaternion! (new 'stack-no-clear 'vector) rotation))
+         (up (vector-y-quaternion! (new 'stack-no-clear 'vector) rotation))
+         (world-up (-> *standard-dynamics* gravity-normal))
+         (projected-up (vector-normalize!
+                        (vector-flatten! (new 'stack-no-clear 'vector) world-up forward)
+                        1.0))
+         (roll-cosine (vector-dot projected-up up)))
+    ;; The cross product determines the sign of the angle about forward.
+    (if (< (vector-dot (vector-cross! (new 'stack-no-clear 'vector) projected-up up) forward) 0.0)
+        (- (acos roll-cosine))
+        (acos roll-cosine))))
+
+(defmethod seek-rotation! ((this trsqv) (target quaternion) (y-rate float) (z-rate float))
+  "Rotate the current local Y axis toward target's Y axis at z-rate, then the resulting local Z
+   axis toward target's Z axis at y-rate. Each rate is converted to a per-frame maximum."
+  ;; Opposite axes have no unique shortest rotation.
+  (let ((rotation (get-quat this)))
+    (let ((increment (new 'stack-no-clear 'quaternion)))
+      (when (< 0.0 z-rate)
+        (quaternion-from-two-vectors-max-angle!
+         increment
+         (vector-y-quaternion! (new 'stack-no-clear 'vector) rotation)
+         (vector-y-quaternion! (new 'stack-no-clear 'vector) target)
+         (* z-rate (seconds-per-frame)))
+        (quaternion-normalize! (quaternion*! rotation increment rotation)))
+      (when (< 0.0 y-rate)
+        (quaternion-from-two-vectors-max-angle!
+         increment
+         (vector-z-quaternion! (new 'stack-no-clear 'vector) rotation)
+         (vector-z-quaternion! (new 'stack-no-clear 'vector) target)
+         (* y-rate (seconds-per-frame)))
+        (quaternion-normalize! (quaternion*! rotation increment rotation))))
+    rotation))
+
+(defmethod set-forward! ((this trsqv) (heading vector))
+  "Align forward with heading and clear roll."
+  (forward-up->quaternion
+   (get-quat this)
+   (vector-normalize-copy! (new 'stack-no-clear 'vector) heading 1.0)
+   (static-vector 0.0 1.0 0.0 1.0)))
+
+(defmethod look-at! ((this trsqv) (point vector))
+  "Aim at point in 3D and clear roll."
+  (forward-up->quaternion
+   (get-quat this)
+   (vector-normalize! (vector-! (new 'stack-no-clear 'vector) point (-> this trans)) 1.0)
+   (static-vector 0.0 1.0 0.0 1.0)))
+
+(defun transformq-copy! ((dst transformq) (src transformq))
+  "Copy translation, quaternion rotation, and scale from src to dst."
+  (set! (-> dst trans quad) (-> src trans quad))
+  (set! (-> dst rot quad) (-> src rot quad))
+  (set! (-> dst scale quad) (-> src scale quad))
+  dst)
+
+(defmacro vu-scale-axes (mat x y z scale trans mask)
+  "Scale the rotation rows and reset the selected translation components from vf0."
+  `(begin
+     (l.q ,x ,mat)
+     (l.q ,y ,mat 16)
+     (l.q ,z ,mat 32)
+     (m ,trans ,mask vf0)
+     (mul ,x ,x ,scale :x)
+     (mul ,y ,y ,scale :y)
+     (mul ,z ,z ,scale :z)))
+
+(defmacro vu-store-transform! (mat x y z trans)
+  `(begin
+     (s.q ,trans ,mat 48)
+     (s.q ,x ,mat)
+     (s.q ,y ,mat 16)
+     (s.q ,z ,mat 32)))
+
+(defun matrix<-transformq! ((dst matrix) (src transformq))
+  "Build a matrix from the rotation, scale and translation of src."
+  (quaternion->matrix dst (-> src quat))
+  ;; The unscaled path is disabled.
+  (if #f
+      (set! (-> dst vector 3 quad) (-> src trans quad))
+      (rlet ((scale :reg vf1)
+             (trans :reg vf2)
+             (x-axis :reg vf3)
+             (y-axis :reg vf4)
+             (z-axis :reg vf5))
+        (l.q scale src 32)
+        (l.q trans src)
+        (vu-scale-axes dst x-axis y-axis z-axis scale trans :w)
+        (vu-store-transform! dst x-axis y-axis z-axis trans)
+        z-axis))
+  dst)
+
+(defun matrix<-no-trans-transformq! ((dst matrix) (src transformq))
+  "Apply rotation and scale with zero translation."
+  (quaternion->matrix dst (-> src quat))
+  (rlet ((scale :reg vf1)
+         (trans :reg vf2)
+         (x-axis :reg vf3)
+         (y-axis :reg vf4)
+         (z-axis :reg vf5))
+    (l.q scale src 32)
+    (vu-scale-axes dst x-axis y-axis z-axis scale trans :xyzw)
+    (vu-store-transform! dst x-axis y-axis z-axis trans))
+  dst)
+
+(defun matrix<-transformq+trans! ((dst matrix) (src transformq) (offset vector))
+  "Apply a local offset before scaling and rotating."
+  (quaternion->matrix dst (-> src quat))
+  (rlet ((scale :reg vf1)
+         (trans :reg vf2)
+         (x-axis :reg vf3)
+         (y-axis :reg vf4)
+         (z-axis :reg vf5)
+         (delta :reg vf6))
+    (l.q scale src 32)
+    (l.q trans src)
+    (l.q delta offset)
+    (vu-scale-axes dst x-axis y-axis z-axis scale trans :w)
+    (mul acc x-axis delta :x)
+    (madd acc acc y-axis delta :y)
+    (madd acc acc z-axis delta :z)
+    (madd trans :xyz acc trans vf0 :w)
+    (vu-store-transform! dst x-axis y-axis z-axis trans))
+  dst)
+
+(defun matrix<-transformq+world-trans! ((dst matrix) (src transformq) (offset vector))
+  "Add a world-space offset to the translation."
+  (quaternion->matrix dst (-> src quat))
+  (rlet ((scale :reg vf1)
+         (trans :reg vf2)
+         (x-axis :reg vf3)
+         (y-axis :reg vf4)
+         (z-axis :reg vf5)
+         (delta :reg vf6))
+    (l.q scale src 32)
+    (l.q trans src)
+    (l.q delta offset)
+    (vu-scale-axes dst x-axis y-axis z-axis scale trans :w)
+    (add trans :xyz trans delta)
+    (vu-store-transform! dst x-axis y-axis z-axis trans))
+  dst)
+
+(defun matrix<-parented-transformq! ((dst matrix) (src transformq) (parent-scale vector))
+  "Cancel the parent's scale on the rotation axes, leaving translation alone."
+  (quaternion->matrix dst (-> src quat))
+  (let ((inv (new 'stack-no-clear 'vector)))
+    (set! (-> inv x) (/ 1.0 (-> parent-scale x)))
+    (set! (-> inv y) (/ 1.0 (-> parent-scale y)))
+    (set! (-> inv z) (/ 1.0 (-> parent-scale z)))
+    (rlet ((scale :reg vf1)
+           (trans :reg vf2)
+           (inv-scale :reg vf3)
+           (x-axis :reg vf4)
+           (y-axis :reg vf5)
+           (z-axis :reg vf6))
+      (l.q scale src 32)
+      (l.q trans src)
+      (m trans :w vf0)
+      (l.q x-axis dst)
+      (l.q y-axis dst 16)
+      (l.q z-axis dst 32)
+      (mul x-axis x-axis scale :x)
+      (mul y-axis y-axis scale :y)
+      (mul z-axis z-axis scale :z)
+      (l.q inv-scale inv)
+      (mul x-axis x-axis inv-scale)
+      (mul y-axis y-axis inv-scale)
+      (mul z-axis z-axis inv-scale)
+      (vu-store-transform! dst x-axis y-axis z-axis trans)
+      z-axis))
+  dst)

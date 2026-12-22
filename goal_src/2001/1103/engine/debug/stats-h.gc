@@ -37,7 +37,7 @@
     code.")
   (:methods
     (defmethod perf-stat-method-9 ((this _type_)) none)
-    (defmethod print-to-stream ((this _type_) (name string) (stream basic)) none)
+    (defmethod print-to-stream ((this _type_) (name string) (stream basic)) _type_)
     (defmethod reset! ((this _type_)) none)
     (defmethod read! ((this _type_)) none)
     (defmethod update-wait-stats ((this _type_) (vu0-waits uint) (to-scratchpad-waits uint)
@@ -47,7 +47,7 @@
 
 (defmethod reset! ((this perf-stat))
   "Count the sample and restart the selected pair of EE counters."
-  (declare (segment debug))
+  (declare (segment debug) (inline))
   (let ((control (-> this ctrl)))
     (+! (-> this count) 1)
     (b.z control done) (nop)
@@ -67,7 +67,7 @@
 
 (defmethod read! ((this perf-stat))
   "Stop both counters and add their values to the totals."
-  (declare (segment debug))
+  (declare (segment debug) (inline))
   (b.z (-> this ctrl) done) (nop)
 
   (mtps r0)
