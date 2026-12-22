@@ -203,3 +203,5 @@
 (define *ocean-base-vram-word* 0)
 (define *ocean-base-block* 0)
 (define *ocean-base-page* 0)
+
+(define-extern *shadow-middot-texture* texture)

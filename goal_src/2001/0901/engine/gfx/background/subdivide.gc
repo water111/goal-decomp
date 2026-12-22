@@ -1,0 +1,275 @@
+(define *merc-global-stats* (new 'global 'merc-global-stats))
+
+(defun clear-tr-stat ((stat tr-stat))
+  "Clear the geometry counts for one rendering pass."
+  (set! (-> stat groups) 0)
+  (set! (-> stat fragments) 0)
+  (set! (-> stat tris) 0)
+  (set! (-> stat dverts) 0)
+  (set! (-> stat instances) 0)
+  (none))
+
+;; Keep these three rows for the on-screen statistics display.
+(define *stat-string-tfrag* (new 'global 'string 128 (the string #f)))
+(define *stat-string-tfrag-near* (new 'global 'string 128 (the string #f)))
+(define *stat-string-total* (new 'global 'string 128 (the string #f)))
+
+(defun-debug print-tr-stat ((stat tr-stat) (name string) (dest string))
+  "Print one nonempty row and add its counts to the terrain total."
+  (clear dest)
+  (when (nonzero? (+ (-> stat groups) (-> stat fragments) (-> stat tris)
+                     (-> stat dverts) (-> stat instances)))
+    (format dest "~0k~4d  ~5d   ~6d   ~6d"
+            (-> stat groups) (-> stat fragments) (-> stat tris) (-> stat dverts))
+    ;; Each strip uses two more vertices than triangles. The strip
+    ;; column is the average number of triangles per strip.
+    (format dest
+            "~0k   ~7f ~5d  ~s"
+            (/ (* 2.0 (the float (-> stat tris))) (the float (- (-> stat dverts) (-> stat tris))))
+            (-> stat instances)
+            name)
+    (format *stdcon* "~S~%" dest)
+    (+! (-> *terrain-stats* total groups) (-> stat groups))
+    (+! (-> *terrain-stats* total fragments) (-> stat fragments))
+    (+! (-> *terrain-stats* total tris) (-> stat tris))
+    (+! (-> *terrain-stats* total dverts) (-> stat dverts))
+    (+! (-> *terrain-stats* total instances) (-> stat instances))))
+
+(defun-debug print-terrain-stats ()
+  "Print memory use for active levels and geometry counts for each pass, then clear the counts."
+  ;; why do we profile this...
+  (add-ee-profile-frame 'draw :r #x40 :b #x40)
+  (dotimes (i (-> *level* length))
+    (let ((lev (-> *level* level i)))
+      (when (= (-> lev status) 'active)
+        (compute-memory-usage lev)
+        (format *stdcon*
+                "~0k~D ~A ~,,2fK + textures~%"
+                (-> lev index)
+                (-> lev name)
+                (* (/ 1.0 1024.0) (the float (-> lev mem-usage)))))))
+  (format *stdcon* "~0k~%grps  frags     tris   dverts    strip  insts~%")
+  (print-tr-stat (-> *terrain-stats* pris) "pris" *temp-string*)
+  (print-tr-stat (-> *merc-global-stats* merc) "merc" *temp-string*)
+  (print-tr-stat (-> *merc-global-stats* mercneric) "mercneric" *temp-string*)
+  (print-tr-stat (-> *terrain-stats* tie-near) "tie-near" *temp-string*)
+  (print-tr-stat (-> *terrain-stats* tie) "tie" *temp-string*)
+  (print-tr-stat (-> *terrain-stats* tie-generic) "tie-generic" *temp-string*)
+  (print-tr-stat (-> *terrain-stats* shrub-near) "shrub-near" *temp-string*)
+  (print-tr-stat (-> *terrain-stats* shrub) "shrub" *temp-string*)
+  (print-tr-stat (-> *terrain-stats* tfrag-near) "tfrag-near" *stat-string-tfrag-near*)
+  (print-tr-stat (-> *terrain-stats* tfrag) "tfrag" *stat-string-tfrag*)
+  (print-tr-stat (-> *terrain-stats* trans-tfrag) "trans-tfrag" *temp-string*)
+  (print-tr-stat (-> *terrain-stats* trans-tfrag-near) "trans-tfrag-near" *temp-string*)
+  (print-tr-stat (-> *terrain-stats* trans-pris) "trans-pris" *temp-string*)
+  (print-tr-stat (-> *terrain-stats* billboard) "billboard" *temp-string*)
+  (print-tr-stat (-> *terrain-stats* trans-shrub) "trans-shrub" *temp-string*)
+  (print-tr-stat (-> *terrain-stats* ocean-mid) "ocean-mid" *temp-string*)
+  (print-tr-stat (-> *terrain-stats* ocean-near) "ocean-near" *temp-string*)
+  (format *stdcon* "~0k---------------------------------------------------------------~%")
+  (print-tr-stat (-> *terrain-stats* total) "total" *stat-string-total*)
+  (clear-tr-stat (-> *terrain-stats* pris))
+  (clear-tr-stat (-> *merc-global-stats* merc))
+  (clear-tr-stat (-> *merc-global-stats* mercneric))
+  (clear-tr-stat (-> *terrain-stats* shrub-near))
+  (clear-tr-stat (-> *terrain-stats* tie-near))
+  (clear-tr-stat (-> *terrain-stats* tie))
+  (clear-tr-stat (-> *terrain-stats* tie-generic))
+  (clear-tr-stat (-> *terrain-stats* shrub))
+  (clear-tr-stat (-> *terrain-stats* tfrag-near))
+  (clear-tr-stat (-> *terrain-stats* tfrag))
+  (clear-tr-stat (-> *terrain-stats* trans-tfrag))
+  (clear-tr-stat (-> *terrain-stats* trans-tfrag-near))
+  (clear-tr-stat (-> *terrain-stats* trans-pris))
+  (clear-tr-stat (-> *terrain-stats* billboard))
+  (clear-tr-stat (-> *terrain-stats* trans-shrub))
+  (clear-tr-stat (-> *terrain-stats* ocean-mid))
+  (clear-tr-stat (-> *terrain-stats* ocean-near))
+  (clear-tr-stat (-> *terrain-stats* total))
+  (add-ee-profile-frame 'draw :b #xff)
+  (none))
+
+(defun update-subdivide-settings! ((settings subdivide-settings) (math-cam math-camera) (idx int))
+  "Set the terrain LOD distances for the selected level or artist menu profile."
+  ;; Store thresholds from far to near. Measured from the near end,
+  ;; the interior thresholds are 1/14, 3/14 and 1/2 of the way to far.
+  (set! (-> settings meters 0) (-> settings far idx))
+  (set! (-> settings meters 4) (-> settings close idx))
+  (let ((band-unit (* (/ 1.0 7.0) (- (-> settings meters 0) (-> settings meters 4)))))
+    (set! (-> settings meters 3) (+ (-> settings meters 4) (* 0.5 band-unit)))
+    (set! (-> settings meters 2) (+ (-> settings meters 3) band-unit))
+    (set! (-> settings meters 1) (+ (-> settings meters 2) (* 2.0 band-unit))))
+
+  ;; VU1 compares the projected w coordinate against the scaled distances.
+  (let ((camera-scale (/ (-> math-cam inv-hmge-scale w) (-> math-cam d))))
+    (dotimes (i 5)
+      (set! (-> settings dist i) (* camera-scale (-> settings meters i)))))
+  ;; The EE tests fragment bounds against negative world-space distances.
+  (set! (-> *tfrag-work* frag-dists x) (- (-> settings meters 0)))
+  (set! (-> *tfrag-work* frag-dists y) (- (-> settings meters 1)))
+  (set! (-> *tfrag-work* frag-dists z) (- (-> settings meters 2)))
+  (set! (-> *tfrag-work* frag-dists w) (- (-> settings meters 4)))
+  (none))
+
+(define *subdivide-settings* (new 'global 'subdivide-settings (meters 30) (meters 70)))
+
+(defun set-tfrag-dists! ((dists tfrag-dists))
+  "Set the vertex blend coefficients for both levels of tfrag subdivision."
+  ;; VU1 computes weights.xy = k0.xy * pos.w + k1.xy. As a vertex recedes,
+  ;; its weight (y) drops from 1 to 0 and each parent's weight (x) rises
+  ;; from 0 to 0.5. The vertex ends up halfway between its parents.
+  (let ((far-0 (-> *subdivide-settings* dist 0))
+        (boundary-1 (-> *subdivide-settings* dist 1))
+        (near-2 (-> *subdivide-settings* dist 2)))
+    ;; Collapse the edge once both parents pass the far end of the band.
+    (set! (-> dists k0s 0 w) far-0)
+    (set! (-> dists k0s 1 w) boundary-1)
+
+    (let ((inverse-span-0 (/ 1.0 (- far-0 boundary-1)))
+          (inverse-span-1 (/ 1.0 (- boundary-1 near-2))))
+      (set! (-> dists k0s 0 y) (- inverse-span-0))
+      (set! (-> dists k0s 1 y) (- inverse-span-1))
+      (set! (-> dists k0s 0 x) (* 0.5 inverse-span-0))
+      (set! (-> dists k0s 1 x) (* 0.5 inverse-span-1))
+      (let ((y-intercept-0 (* far-0 inverse-span-0))
+            (y-intercept-1 (* boundary-1 inverse-span-1)))
+        (set! (-> dists k1s 0 y) y-intercept-0)
+        (set! (-> dists k1s 1 y) y-intercept-1)
+        (set! (-> dists k1s 0 x) (* (* -0.5 inverse-span-0) boundary-1))
+        (set! (-> dists k1s 1 x) (* (* -0.5 inverse-span-1) near-2)))))
+  dists)
+
+(define *terrain-context* (new 'global 'terrain-context))
+
+;; The EE can count two events at a time. Sample one pair in one bucket
+;; per frame and retain the other buckets' most recent readings.
+(defenum perf-stat-bucket
+  (all-code
+   mercneric
+   tie-generic
+   background
+   drawable
+   tfrag
+   tfrag-near
+   inst-shrub
+   proto-shrub
+   inst-tie
+   proto-tie-g
+   proto-tie
+   proto-tie-n)
+  :type int32)
+
+(define *perf-stats* (new 'debug 'perf-stat-array (enum-size perf-stat-bucket)))
+
+(defmethod print-to-stream ((this perf-stat) (name string) (stream basic))
+  "Print one row of EE counters and DMA waits to the console. The stream argument is ignored."
+  (declare (segment debug))
+  (format *stdcon* "~3d  ~8d  ~8d  ~6d ~6d"
+          (-> this count) (-> this cycles) (-> this instructions)
+          (-> this icache) (-> this dcache))
+  (format *stdcon* "  ~2d ~2d ~2d"
+          (-> this to-vu0-waits) (-> this to-spr-waits) (-> this from-spr-waits))
+  (format *stdcon* "   ~s~%" name)
+  this)
+
+(defun-debug perf-stat-bucket->string ((bucket perf-stat-bucket))
+  "Return the name of a performance bucket."
+  (enum->string perf-stat-bucket bucket))
+
+;; Gomi stats hack. Lock the counters to one bucket and optionally
+;; print the peak values over the last GSH_TIME frames.
+(define GSH_ENABLE #f)
+(define GSH_BUCKET (perf-stat-bucket background))
+(define GSH_WHICH_STAT (perf-counter-pair icache-dcache))
+(define GSH_MAX_DISPLAY #f)
+(define GSH_TIME 64)
+
+;; The last element stores the maxima. GSH_TIME must be a power of two.
+(define *gomi-stats-hack*
+  (the (inline-array perf-stat) (malloc 'debug (* (size-of perf-stat) (1+ GSH_TIME)))))
+
+(defmacro gsh-record (field index bucket)
+  `(set! (-> *gomi-stats-hack* ,index ,field) (-> *perf-stats* data ,bucket ,field)))
+
+(defmacro gsh-update-max (field index)
+  `(if (< (-> *gomi-stats-hack* GSH_TIME ,field) (-> *gomi-stats-hack* ,index ,field))
+       (set! (-> *gomi-stats-hack* GSH_TIME ,field) (-> *gomi-stats-hack* ,index ,field))))
+
+(defun-debug start-perf-stat-collection ()
+  "Select the next bucket and counter pair, then start the whole-frame sample."
+  (let ((frame (1+ (-> *perf-stats* data (perf-stat-bucket all-code) frame-number))))
+    (set! (-> *perf-stats* data (perf-stat-bucket all-code) frame-number) frame)
+    (let ((selection (mod frame (* 2 (enum-size perf-stat-bucket)))))
+      (when GSH_ENABLE
+        (let ((bucket GSH_BUCKET)
+              (pair GSH_WHICH_STAT))
+          (set! selection (+ (* bucket 2) pair))
+          (when GSH_MAX_DISPLAY
+            (let ((index (logand (-> *perf-stats* data (perf-stat-bucket all-code) frame-number)
+                                 (1- GSH_TIME))))
+              (gsh-record cycles index bucket)
+              (gsh-record instructions index bucket)
+              (gsh-record icache index bucket)
+              (gsh-record dcache index bucket)
+              (when (zero? index)
+                (set! (-> *gomi-stats-hack* GSH_TIME cycles) 0)
+                (set! (-> *gomi-stats-hack* GSH_TIME instructions) 0)
+                (set! (-> *gomi-stats-hack* GSH_TIME icache) 0)
+                (set! (-> *gomi-stats-hack* GSH_TIME dcache) 0)
+                (dotimes (i GSH_TIME)
+                  (gsh-update-max cycles i)
+                  (gsh-update-max instructions i)
+                  (gsh-update-max icache i)
+                  (gsh-update-max dcache i))))
+            (format *stdcon* "~%")
+            (print-to-stream (-> *gomi-stats-hack* GSH_TIME) "max-value" *stdcon*))))
+      ;; The low bit selects the counter pair. Disable all other buckets.
+      (dotimes (i (enum-size perf-stat-bucket))
+        (set! (-> *perf-stats* data i count) 0)
+        (cond
+          ((!= i (/ selection 2))
+           (set! (-> *perf-stats* data i ctrl) 0))
+          (else
+           (let ((pair (the perf-counter-pair (logand selection 1)))
+                 (control #x80004010))
+             (cond
+               ((= pair (perf-counter-pair cycles-instructions))
+                (set! control (+ #x60020 control)))
+               ((= pair (perf-counter-pair icache-dcache))
+                (set! control (+ #x300c0 control))))
+             (set! (-> *perf-stats* data i select) pair)
+             (set! (-> *perf-stats* data i ctrl) control))
+           (set! (-> *perf-stats* data i accum0) 0)
+           (set! (-> *perf-stats* data i accum1) 0)
+           (set! (-> *perf-stats* data i to-vu0-waits) 0)
+           (set! (-> *perf-stats* data i to-spr-waits) 0)
+           (set! (-> *perf-stats* data i from-spr-waits) 0))))))
+  (reset! (-> *perf-stats* data (perf-stat-bucket all-code)))
+  (none))
+
+(defun-debug end-perf-stat-collection ()
+  "Stop the whole-frame sample and save the active pair of counters."
+  (read! (-> *perf-stats* data (perf-stat-bucket all-code)))
+  (dotimes (i (enum-size perf-stat-bucket))
+    (when (nonzero? (-> *perf-stats* data i ctrl))
+      (let ((pair (-> *perf-stats* data i select))
+            (accum0 (-> *perf-stats* data i accum0))
+            (accum1 (-> *perf-stats* data i accum1)))
+        (case pair
+          (((perf-counter-pair cycles-instructions))
+           (set! (-> *perf-stats* data i cycles) accum0)
+           (set! (-> *perf-stats* data i instructions) accum1))
+          (((perf-counter-pair icache-dcache))
+           (set! (-> *perf-stats* data i icache) accum0)
+           (set! (-> *perf-stats* data i dcache) accum1))))))
+  (none))
+
+(defun-debug print-perf-stats ()
+  "Print each bucket with at least one sample this frame."
+  (format *stdcon* "~0k~%count  cycles     instr  icache dcache  vu0/to/from~%")
+  (dotimes (i (enum-size perf-stat-bucket))
+    (if (nonzero? (-> *perf-stats* data i count))
+        (print-to-stream (-> *perf-stats* data i)
+                         (perf-stat-bucket->string (the perf-stat-bucket i))
+                         *stdcon*)))
+  (none))

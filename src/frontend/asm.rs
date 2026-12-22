@@ -1,4 +1,4 @@
-mod vu;
+pub(super) mod vu;
 
 use super::*;
 pub(super) use vu::vu_register;
@@ -95,6 +95,8 @@ impl Asm {
             sym!("add.w") => Self::RegOrImm { immediate: Opcode::Addiu, variable: Opcode::Addu },
             sym!("sub.w") => Self::Generic(Opcode::Subu),
             sym!("lui") => Self::Generic(Opcode::Lui),
+            sym!("and.q") => Self::Generic(Opcode::Pand),
+            sym!("nor.q") => Self::Generic(Opcode::Pnor),
             sym!("and.l") => Self::RegOrImm { immediate: Opcode::Andi, variable: Opcode::And },
             sym!("or.l") => Self::RegOrImm { immediate: Opcode::Ori, variable: Opcode::Or },
             sym!("sl.l") => Self::RegOrImm { immediate: Opcode::Dsll, variable: Opcode::Dsllv },

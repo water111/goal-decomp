@@ -21,7 +21,7 @@ pub(crate) fn vu_register(name: &str) -> Option<Register> {
     }
 }
 
-pub(super) fn fixed_conversion(op: Opcode, bits: i64, at: Object) -> Result<Opcode, Error> {
+pub(in crate::frontend) fn fixed_conversion(op: Opcode, bits: i64, at: Object) -> Result<Opcode, Error> {
     use Opcode::*;
     Ok(match (op, bits) {
         (Vitof0 | Vftoi0, 0) => op,
@@ -50,17 +50,46 @@ fn fixed(reg: FixedKind) -> AsmOperand {
 }
 
 pub(super) fn lane(selector: Object) -> Result<AsmOperand, Error> {
-    Ok(imm(Immediate::Lane(match selector.symi_e()? {
+    Ok(imm(Immediate::Lane(component(selector)?)))
+}
+
+pub(in crate::frontend) fn component(selector: Object) -> Result<Lane, Error> {
+    Ok(match selector.symi_e()? {
         sym!(":x") => Lane::X,
         sym!(":y") => Lane::Y,
         sym!(":z") => Lane::Z,
         sym!(":w") => Lane::W,
         _ => return Err(selector.err("expected a single component (:x, :y, :z or :w)")),
-    })))
+    })
+}
+
+impl AsmMath {
+    pub(in crate::frontend) fn vu_opcodes(
+        self,
+        acc: bool,
+        form: Object,
+    ) -> Result<(Opcode, Opcode, Option<Opcode>), Error> {
+        use AsmMath::*;
+        Ok(match (self, acc) {
+            (Add, false) => (Opcode::Vadd, Opcode::Vaddbc, Some(Opcode::Vaddq)),
+            (Sub, false) => (Opcode::Vsub, Opcode::Vsubbc, Some(Opcode::Vsubq)),
+            (Mul, false) => (Opcode::Vmul, Opcode::Vmulbc, Some(Opcode::Vmulq)),
+            (Madd, false) => (Opcode::Vmadd, Opcode::Vmaddbc, Some(Opcode::Vmaddq)),
+            (Msub, false) => (Opcode::Vmsub, Opcode::Vmsubbc, Some(Opcode::Vmsubq)),
+            (Min, false) => (Opcode::Vmini, Opcode::Vminibc, None),
+            (Max, false) => (Opcode::Vmax, Opcode::Vmaxbc, None),
+            (Add, true) => (Opcode::Vadda, Opcode::Vaddabc, Some(Opcode::Vaddaq)),
+            (Sub, true) => (Opcode::Vsuba, Opcode::Vsubabc, Some(Opcode::Vsubaq)),
+            (Mul, true) => (Opcode::Vmula, Opcode::Vmulabc, Some(Opcode::Vmulaq)),
+            (Madd, true) => (Opcode::Vmadda, Opcode::Vmaddabc, Some(Opcode::Vmaddaq)),
+            (Msub, true) => (Opcode::Vmsuba, Opcode::Vmsubabc, Some(Opcode::Vmsubaq)),
+            (Min | Max, true) => return Err(form.err("min.vf and max.vf cannot write acc")),
+        })
+    }
 }
 
 impl FileCompiler<'_> {
-    pub(super) fn vu_mask(&self, args: &mut ListIterator) -> Result<Immediate, Error> {
+    pub(in crate::frontend) fn vu_mask(&self, args: &mut ListIterator) -> Result<Immediate, Error> {
         let mut components = "xyzw";
         if let Value::Pair(id) = args.p.value
             && let arg = self.goos.heap.pairs.get(id).car
@@ -148,21 +177,7 @@ impl FileCompiler<'_> {
         use AsmMath::*;
         use Destination::*;
 
-        let (vector, broadcast, scalar_q) = match (op, &dst) {
-            (Add, Vf(_)) => (Opcode::Vadd, Opcode::Vaddbc, Some(Opcode::Vaddq)),
-            (Sub, Vf(_)) => (Opcode::Vsub, Opcode::Vsubbc, Some(Opcode::Vsubq)),
-            (Mul, Vf(_)) => (Opcode::Vmul, Opcode::Vmulbc, Some(Opcode::Vmulq)),
-            (Madd, Vf(_)) => (Opcode::Vmadd, Opcode::Vmaddbc, Some(Opcode::Vmaddq)),
-            (Msub, Vf(_)) => (Opcode::Vmsub, Opcode::Vmsubbc, Some(Opcode::Vmsubq)),
-            (Min, Vf(_)) => (Opcode::Vmini, Opcode::Vminibc, None),
-            (Max, Vf(_)) => (Opcode::Vmax, Opcode::Vmaxbc, None),
-            (Add, Acc) => (Opcode::Vadda, Opcode::Vaddabc, Some(Opcode::Vaddaq)),
-            (Sub, Acc) => (Opcode::Vsuba, Opcode::Vsubabc, Some(Opcode::Vsubaq)),
-            (Mul, Acc) => (Opcode::Vmula, Opcode::Vmulabc, Some(Opcode::Vmulaq)),
-            (Madd, Acc) => (Opcode::Vmadda, Opcode::Vmaddabc, Some(Opcode::Vmaddaq)),
-            (Msub, Acc) => (Opcode::Vmsuba, Opcode::Vmsubabc, Some(Opcode::Vmsubaq)),
-            (Min | Max, Acc) => return Err(form.err("min.vf and max.vf cannot write acc")),
-        };
+        let (vector, broadcast, scalar_q) = op.vu_opcodes(matches!(dst, Acc), form)?;
         let dst = match dst {
             Vf(reg) => vf(reg),
             Acc => fixed(FixedKind::Acc),

@@ -222,3 +222,5 @@
   (:documentation
    "Double-buffered fragment headers and output packets in scratchpad memory.
     Both banks share the current time-of-day palette."))
+
+(define-extern *tfrag-work* tfrag-work)

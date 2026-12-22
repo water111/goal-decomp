@@ -357,7 +357,7 @@ impl FileCompiler<'_> {
         Ok(data)
     }
 
-    fn add_static(&mut self, ty: TypeSpecId, data: StaticData) -> Val {
+    pub(super) fn add_static(&mut self, ty: TypeSpecId, data: StaticData) -> Val {
         let id = self.objects.len();
         self.objects.push(data);
         Val::new(ty, ValKind::Static(id))
@@ -700,7 +700,7 @@ impl FileCompiler<'_> {
                 return self.gpr_op(Opcode::Ori, [VReg(reg), imm(Immediate::U16(n))], form);
             }
         }
-        let constant = self.new_integer(bits as i64, form)?;
+        let constant = self.new_integer(bits as i64, LoadKind::Direct, form)?;
         self.merge_bits(reg, constant, form)
     }
 

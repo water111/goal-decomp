@@ -1,7 +1,7 @@
 //! Values produced by the GOAL frontend.
 use crate::ee::Register;
 use crate::intern::SymId;
-use crate::ir::{IrReg, StackSlot, VRegId};
+use crate::ir::{Constant, IrReg, StackSlot, VRegId};
 use crate::scheme_object::{KeywordParam, Object, StringId, Symbol};
 use crate::type_system::{BitField, TypeSpecId};
 
@@ -40,13 +40,6 @@ pub enum ValKind {
     Bits { base: Box<Val>, field: BitField },
     Static(usize),
     Quadword(u128),
-}
-
-/// A compile-time number. Integers are 64-bit patterns: the type says if they are signed.
-#[derive(Clone, Copy)]
-pub enum Constant {
-    Int(i64),
-    Float(f32),
 }
 
 #[derive(Default)]

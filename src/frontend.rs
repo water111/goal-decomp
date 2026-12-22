@@ -6,6 +6,7 @@ mod constant;
 mod inline;
 mod registers;
 mod static_data;
+mod vu_micromode;
 
 use crate::codegen::Codegen;
 use crate::definition::{DefKey, DefinitionContext};
@@ -14,7 +15,7 @@ use crate::goos::Goos;
 use crate::intern::{SymId, sym};
 use crate::ir::AsmOperand::{self, Ee, VReg};
 use crate::ir::{
-    Address, BranchCondition, FloatLoad, Function, Ir, IrReg, LabelId, MemoryLayout, MovePolicy,
+    Address, BranchCondition, Constant, Function, Ir, IrReg, LabelId, LoadKind, MemoryLayout, MovePolicy,
     MoveWidth, RegKind, StackSlot, StaticData, VRegDef, VRegId, gpr, imm,
 };
 use crate::objectfile::{MAIN_SEGMENT, TOP_LEVEL_SEGMENT, segment_idx_from_nickname};
@@ -27,7 +28,7 @@ use crate::type_system::{
     Array, BitField, POINTER_SIZE, STRUCTURE_ALIGNMENT, Type, TypeKind, TypeSpecId, TypeSpecTable, ValueType,
 };
 use crate::val::{
-    Constant, InlineFunction, InlineMode, Lambda, LambdaDeclarations, LambdaParameters, Val, ValKind,
+    InlineFunction, InlineMode, Lambda, LambdaDeclarations, LambdaParameters, Val, ValKind,
 };
 use constant::Arithmetic;
 use registers::Access;
@@ -559,6 +560,7 @@ impl<'a> FileCompiler<'a> {
             sym!("deftype") => self.deftype(args).map(|()| self.none()),
             sym!("deftype-extern") => self.deftype_extern(args).map(|()| self.none()),
             sym!("defun-extern") => self.defun_extern(args).map(|()| self.none()),
+            sym!("defvu") => self.defvu(args, form, statement_position),
             sym!("defmethod") => self.defmethod(args, form, self.default_segment, statement_position),
             sym!("defenum") => self.defenum(args).map(|()| self.none()),
             sym!("define-extern") | sym!("defconstant") | sym!("defmacro") => {
@@ -852,12 +854,17 @@ impl<'a> FileCompiler<'a> {
         self.field_value(Val::reg(pair, base), op, None, form)
     }
 
-    // CPU label offsets count instructions from the function entry. Only
-    // unqualified references to exported labels in this file are supported.
+    // VU labels are absolute micro PCs, visible across files.
+    // CPU labels are relative to a function defined earlier in this file.
     fn label_offset(&mut self, mut args: ListIterator, form: Object) -> Result<Val, Error> {
         let [function, label] = args.collect_exact(&self.goos.heap)?;
         let name = function.symi_e()?;
         let id = label.symi_e()?;
+        if let Some(labels) = self.defs.vu_labels(name, form.span_e()?) {
+            let &address = labels.get(&id).ok_or_else(|| label.err("unknown VU label"))?;
+            let reg = self.new_integer(i64::from(address), LoadKind::Direct, form)?;
+            return Ok(Val::reg(self.ty("int"), reg));
+        }
         let target = self.functions.iter().rev()
             .find(|f| f.name == Some(name))
             .ok_or_else(|| function.err("expected a function defined earlier in this file"))?;
@@ -1520,7 +1527,7 @@ impl<'a> FileCompiler<'a> {
         }
         for i in moves {
             match &mut self.current.function.code[i] {
-                Ir::Move { dst: target, .. } | Ir::Float(target, ..) => *target = IrReg::VReg(dst),
+                Ir::Move { dst: target, .. } | Ir::MoveFloat(target, ..) => *target = IrReg::VReg(dst),
                 _ => unreachable!(),
             }
         }
@@ -1588,7 +1595,7 @@ impl<'a> FileCompiler<'a> {
             original
         };
         let mask = (u64::MAX >> (64 - field.size)) << field.offset;
-        let clear = self.new_integer(!mask as i64, form)?;
+        let clear = self.new_integer(!mask as i64, LoadKind::Operand, form)?;
         let kept = self.gpr_op(Opcode::And, [VReg(old), VReg(clear)], form)?;
         let value = self.assignment_value(field.ty, expr)?;
         let updated = match value.integer() {
@@ -1815,7 +1822,7 @@ impl<'a> FileCompiler<'a> {
         // For a computed index, load the multiplier before evaluating the
         // expression. Power-of-two strides use an immediate shift instead.
         let factor = if constant.is_none() && matches!(expr.value, Value::Pair(_)) && !stride.is_power_of_two() {
-            Some(self.new_integer(stride.into(), arg)?)
+            Some(self.new_integer(stride.into(), LoadKind::Operand, arg)?)
         } else {
             None
         };
@@ -2638,16 +2645,6 @@ impl<'a> FileCompiler<'a> {
         let dest = Val::new(ty, ValKind::Stack { slot, element: ty });
         self.store_place(dest, value, form)?;
         Ok(slot)
-    }
-
-    fn copy_parameter(&mut self, value: Val, arg: Object) -> Result<(VRegId, TypeSpecId), Error> {
-        if self.value_type(value.ty)?.is_some_and(|v| v.fpr) {
-            let dst = self.new_reg(RegKind::Fpr);
-            self.move_to(IrReg::VReg(dst), &value, MovePolicy::Coalesce, arg)?;
-            Ok((dst, value.ty))
-        } else {
-            self.copy_to_gpr(&value, arg)
-        }
     }
 
     fn apply_lambda(

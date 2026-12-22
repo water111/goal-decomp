@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DefKey {
     Constant(SymId),
+    VuLabels(SymId),
     Macro(SymId),
     Global(SymId),
     TypeParent(SymId),
@@ -27,6 +28,7 @@ impl DefKey {
     fn name(self) -> SymId {
         match self {
             Self::Constant(name)
+            | Self::VuLabels(name)
             | Self::Macro(name)
             | Self::Global(name)
             | Self::TypeParent(name)
@@ -39,6 +41,7 @@ impl DefKey {
     fn kind(self) -> &'static str {
         match self {
             Self::Constant(_) => "constant",
+            Self::VuLabels(_) => "VU labels",
             Self::Macro(_) => "macro",
             Self::Global(_) => "global",
             Self::TypeParent(_) => "type parent",
@@ -58,6 +61,7 @@ pub struct FunctionDef {
 /// The value contained in a definition.
 enum DefValue {
     Constant(Object),
+    VuLabels(BTreeMap<SymId, u32>),
     Macro(ClosureId),
     Global(TypeSpecId),
     TypeParent(Option<SymId>),
@@ -70,6 +74,7 @@ impl DefValue {
     fn key(&self, name: SymId) -> DefKey {
         match self {
             Self::Constant(_) => DefKey::Constant(name),
+            Self::VuLabels(_) => DefKey::VuLabels(name),
             Self::Macro(_) => DefKey::Macro(name),
             Self::Global(_) => DefKey::Global(name),
             Self::TypeParent(_) => DefKey::TypeParent(name),
@@ -99,6 +104,7 @@ impl DefValue {
     /// Is the current value equivalent to other?
     fn equivalent(&self, other: &Self, heap: &Heap) -> bool {
         match (self, other) {
+            (Self::VuLabels(a), Self::VuLabels(b)) => a == b,
             (Self::Constant(a), Self::Constant(b)) => a.value.scheme_equal(&b.value, heap),
             (Self::Macro(a), Self::Macro(b)) => {
                 let a = heap.closures.get(*a);
@@ -267,6 +273,22 @@ impl DefinitionContext<'_> {
             },
         );
         Ok(())
+    }
+
+    pub fn define_vu_labels(
+        &mut self,
+        name: SymId,
+        labels: BTreeMap<SymId, u32>,
+        at: SpanRef,
+    ) -> Result<(), Error> {
+        self.define(name, DefValue::VuLabels(labels), at)
+    }
+
+    pub fn vu_labels(&mut self, name: SymId, at: SpanRef) -> Option<&BTreeMap<SymId, u32>> {
+        match self.try_lookup(DefKey::VuLabels(name), Some(at))? {
+            DefValue::VuLabels(labels) => Some(labels),
+            _ => unreachable!(),
+        }
     }
 
     pub fn try_lookup_constant(&mut self, name: SymId, at: SpanRef) -> Option<Object> {
@@ -733,7 +755,7 @@ impl CompilerDefs {
                         defaults(&method.keywords, &mut roots);
                     }
                 }
-                DefValue::Global(_) | DefValue::TypeParent(_) => (),
+                DefValue::Global(_) | DefValue::TypeParent(_) | DefValue::VuLabels(_) => (),
             }
         }
         roots

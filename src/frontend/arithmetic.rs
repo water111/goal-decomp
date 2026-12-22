@@ -255,8 +255,8 @@ impl FileCompiler<'_> {
         };
 
         if let Some(n) = result.integer() {
-            match (op, i32::try_from(n)) {
-                (MathOp::Add, Ok(_)) => {
+            match op {
+                MathOp::Add if i32::try_from(n).is_ok() => {
                     let rhs = right(self)?;
                     let ty = rhs.ty;
                     // &+ extends the address. Integer + starts a new sum.
@@ -267,15 +267,16 @@ impl FileCompiler<'_> {
                     };
                     return Ok(Val::new(ty, sum));
                 }
-                (MathOp::Mul, Ok(scale)) => {
+                MathOp::Mul if (n as u64).is_power_of_two() => {
                     let rhs = right(self)?;
-                    return Ok(Val::reg(ty, self.scaled_index(&rhs, scale, form)?));
-                }
-                (MathOp::Mul, _) if (n as u64).is_power_of_two() => {
-                    let rhs = right(self)?;
-                    let mut shifted = self.fixed_ash(rhs, mode, i64::from(n.trailing_zeros()), form)?;
-                    shifted.ty = ty;
-                    return Ok(shifted);
+                    let src = self.to_vreg(&rhs, RegKind::Gpr, arg)?;
+                    let shift = n.trailing_zeros() as u8;
+                    let dst = if shift == 0 {
+                        src
+                    } else {
+                        self.shift_gpr(src, Opcode::Dsll, shift, form)?
+                    };
+                    return Ok(Val::reg(ty, dst));
                 }
                 _ => (),
             }

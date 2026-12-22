@@ -272,7 +272,7 @@ b0 -> b2 b1
   call2  ra <- t9 => ra <- t9
   op     v0 <- ra => v0 <- ra
   move   %91 <- v0 => v0 <- v0
-  move   %92 <- %91 => %92 <- v0 store %92@3
+  move   %92 <- %91 => %92 <- v0 store %92@5
   op     %94 <- s7 => t9 <- s7
   move   %93 <- %94 => t9 <- t9
   op     %95 <- r0 => a0 <- r0
@@ -284,20 +284,20 @@ b0 -> b2 b1
   op     v0 <- ra => v0 <- ra
   move   %97 <- v0 => v0 <- v0
   move   %98 <- %97 => %98 <- v0
-  op     %99 <- %92 => %100 <- %92 load %92@3
+  op     %99 <- %92 => %100 <- %92 load %92@5
   move   %100 <- %99 => %100 <- %100
   op     %101 <- %98 => %102 <- %98
   move   %102 <- %101 => %102 <- %102
   op     %103 <- r0 => %103 <- r0
   op     %103 <- %103 => %103 <- %103
   op     %104 <- %100 => %104 <- %100
-  op     %105 <- %103 %104 => %85 <- %103 %104 store %85@4
-  move   %85 <- %105 => %85 <- %85 load %85@4 store %85@4 eliminate
+  op     %105 <- %103 %104 => %85 <- %103 %104 store %85@3
+  move   %85 <- %105 => %85 <- %85 load %85@3 store %85@3 eliminate
   op     %106 <- r0 => %106 <- r0
   op     %106 <- %106 => %106 <- %106
   op     %107 <- %102 => %107 <- %102
-  op     %108 <- %106 %107 => %86 <- %106 %107 store %86@5
-  move   %86 <- %108 => %86 <- %86 load %86@5 store %86@5 eliminate
+  op     %108 <- %106 %107 => %86 <- %106 %107 store %86@4
+  move   %86 <- %108 => %86 <- %86 load %86@4 store %86@4 eliminate
   op     %110 <- s7 => t9 <- s7
   move   %109 <- %110 => t9 <- t9
   op     %111 <- r0 => a0 <- r0
@@ -385,7 +385,7 @@ b0 -> b2 b1
   op     %152 <- r0 => a0 <- r0
   op     %154 <- fp => a1 <- fp
   move   %153 <- %154 => a1 <- a1
-  move   %155 <- %85 => a2 <- %85 load %85@4
+  move   %155 <- %85 => a2 <- %85 load %85@3
   move   t9 <- %150 => t9 <- t9
   move   a0 <- %152 => a0 <- a0
   move   a1 <- %153 => a1 <- a1
@@ -397,7 +397,7 @@ b0 -> b2 b1
   op     %158 <- r0 => a0 <- r0
   op     %160 <- fp => a1 <- fp
   move   %159 <- %160 => a1 <- a1
-  move   %161 <- %86 => a2 <- %86 load %86@5
+  move   %161 <- %86 => a2 <- %86 load %86@4
   move   t9 <- %156 => t9 <- t9
   move   a0 <- %158 => a0 <- a0
   move   a1 <- %159 => a1 <- a1
@@ -496,7 +496,7 @@ b11 -> b12
 b12 -> b14 b13
   op     %204 <- fp => %204 <- fp
   op     %205 <- fp => %205 <- fp
-  op     %206 <- %205 %85 => %206 <- %205 %85 load %85@4
+  op     %206 <- %205 %85 => %206 <- %205 %85 load %85@3
   op     - <- %206 %204 => - <- %206 %204
   keep   %207 <- s7 => %207 <- s7
 b13 -> b14
@@ -505,7 +505,7 @@ b13 -> b14
 b14 -> b16 b15
   op     %208 <- fp => %208 <- fp
   op     %209 <- fp => %209 <- fp
-  op     %210 <- %209 %86 => %210 <- %209 %86 load %86@5
+  op     %210 <- %209 %86 => %210 <- %209 %86 load %86@4
   op     - <- %210 %208 => - <- %210 %208
   keep   %211 <- s7 => %211 <- s7
 b15 -> b16
@@ -1313,7 +1313,7 @@ saved => s0 s1 s2 s3 s4 s5 gp
     );
 }
 
-/// gstate: unreached code that defines a value flowing into a merge.
+/// gstate: the block continues past JR and its delay slot.
 #[test]
 fn enter_state() {
     check(
@@ -1337,7 +1337,7 @@ b0 -> b2 b1
   op     %12 <- s6 => a0 <- s6
   op     - <- %12 %11 => - <- a0 v1
   op     r0 <- r0 => r0 <- r0
-b1 -> b25
+b1 -> b24
   op     - <- s7 s6 => - <- s7 s6
   op     %14 <- s7 => t9 <- s7
   move   %13 <- %14 => t9 <- t9 eliminated
@@ -1384,7 +1384,7 @@ b2 -> b4 b3
   op     %33 <- %34 => v1 <- v1
   op     - <- %33 s6 => - <- v1 s6
   op     r0 <- r0 => r0 <- r0
-b3 -> b25
+b3 -> b24
   op     %36 <- s6 => s0 <- s6
   move   %35 <- %36 => s0 <- s0 eliminated
   op     - <- s7 s6 => - <- s7 s6
@@ -1417,7 +1417,7 @@ b3 -> b25
   move   %121 <- %49 => v0 <- v0 eliminated
   op     - <- => - <-
   op     r0 <- r0 => r0 <- r0
-b4 -> b22 b5
+b4 -> b21 b5
   op     %51 <- s6 => v1 <- s6
   op     %52 <- s6 => a0 <- s6
   op     - <- %52 %51 => - <- a0 v1
@@ -1527,7 +1527,7 @@ b19 -> b20
   op     v0 <- ra => v0 <- ra
   move   %99 <- v0 => v0 <- v0 eliminated
   move   %100 <- %99 => v1 <- v0
-b20 ->
+b20 -> b24
   move   %101 <- %100 => v1 <- v1 eliminated
   op     %102 <- s6 => v1 <- s6
   op     sp <- %102 => sp <- v1
@@ -1539,12 +1539,11 @@ b20 ->
   op     ra <- s7 => ra <- s7
   op     - <- t9 => - <- t9
   keep   t0 <- %4 => t0 <- s2
-b21 -> b25
   move   %103 <- t0 => t0 <- t0 eliminated
   move   %121 <- %103 => v0 <- t0
   op     - <- => - <-
   op     r0 <- r0 => r0 <- r0
-b22 -> b24 b23
+b21 -> b23 b22
   op     - <- s7 s6 => - <- s7 s6
   op     %105 <- s7 => t9 <- s7
   move   %104 <- %105 => t9 <- t9 eliminated
@@ -1574,13 +1573,13 @@ b22 -> b24 b23
   op     %117 <- %118 => a0 <- a0
   op     - <- %117 %116 => - <- a0 v1
   keep   %120 <- s7 => v0 <- s7
-b23 -> b24
+b22 -> b23
   op     %119 <- s7 => v0 <- s7
   op     - <- %119 sp => - <- v0 sp
   move   %120 <- %119 => v0 <- v0 eliminated
-b24 -> b25
+b23 -> b24
   move   %121 <- %120 => v0 <- v0 eliminated
-b25 ->
+b24 ->
   move   %122 <- %121 => v0 <- v0 eliminated
   move   v0 <- %122 => v0 <- v0 eliminated
 saved => s0 s1 s2 s3 s4 s5 gp

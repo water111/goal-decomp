@@ -229,15 +229,16 @@
   `(when ,mode
      (disasm-vif-tag (&-> ,packet vif0) (+ (* ,qwc 4) 2) ,output (= ,mode 'details))))
 
-(defun disasm-dma-list ((packet dma-packet) (vif-mode symbol) (verbose? symbol)
+(defun disasm-dma-list ((start dma-packet) (vif-mode symbol) (verbose? symbol)
                         (output symbol) (tag-limit int))
   "Walk a source chain. Use 'details for VIF data, #t for commands only.
  A negative tag limit dumps the whole chain."
-  (if verbose? (format output "~%--- ~X -----------------------------~%" packet))
+  (if verbose? (format output "~%--- ~X -----------------------------~%" start))
   (let ((done #f)
         (total-qwc 0)
         (total-tags 0)
         (data (the-as uint 0))
+        (packet start)
         (qwc 0)
         ;; The DMA controller only has two return addresses.
         (return-address-0 (the-as pointer 0))

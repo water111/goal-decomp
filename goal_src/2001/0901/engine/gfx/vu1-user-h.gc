@@ -82,7 +82,7 @@
    (unknown-48          48)
    (unknown-49          49)
    (common-page-tex     50)
-   (unknown-51          51)
+   (debug               51)
    (debug-no-zbuf       52))
   :type int32)
 

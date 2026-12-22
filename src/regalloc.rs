@@ -572,15 +572,12 @@ fn find_values(
         let flow = &flows[i];
         let live_out = flow.output.iter_ones().filter(|r| r.virt().is_some());
         values.exits[i] = live_out.map(|reg| (reg, current[reg.index()])).collect();
-        for &s in flow.successors.iter().filter(|&&s| flows[s].preds == 1) {
-            let live = flows[s].input.iter_ones().filter(track);
-            entries[s] = live.map(|reg| (reg, current[reg.index()])).collect();
-        }
-        // Every edge into a merge carries values, even from unreached code. That
-        // code only knows the registers it reads or writes.
-        for &s in block.successors.iter().filter(|&&s| flows[s].preds > 1) {
-            for &(reg, merge) in &entries[s] {
-                if flow.input.get(reg) || flow.defs.get(reg) {
+        for &s in flow.successors.iter() {
+            if flows[s].preds == 1 {
+                let live = flows[s].input.iter_ones().filter(track);
+                entries[s] = live.map(|reg| (reg, current[reg.index()])).collect();
+            } else {
+                for &(reg, merge) in &entries[s] {
                     let value = current[reg.index()];
                     values.regs[reg.index()][merge].sources.push(value);
                 }
@@ -973,17 +970,21 @@ pub struct Spill {
 }
 
 fn plan_spills(input: &RegisterAllocationInput, nodes: &NodeInfo, merges: &[Node]) -> SpillPlan {
-    // Assign slots to uncolored webs in order of first use.
+    // Webs are ordered by virtual register, then by first definition.
     let mut plan = SpillPlan::default();
     let mut slots = vec![None; nodes.web_regs.len()];
+    for (web, reg) in nodes.web_regs.iter().enumerate() {
+        if active_web(Node::from_web(web), merges) {
+            slots[web] = Some(plan.slots.len());
+            plan.slots.push(input.vregs[reg.index()]);
+        }
+    }
+
     let mut access = |reg: &IrReg, node: Option<Node>| {
         let IrReg::VReg(reg) = reg else { return None };
         let web = node?.representative(merges).web()?;
         let def = input.vregs[reg.index()];
-        let slot = *slots[web].get_or_insert_with(|| {
-            plan.slots.push(def);
-            plan.slots.len() - 1
-        });
+        let slot = slots[web]?;
         // A slot must preserve every value in the coalesced web.
         let shared = &mut plan.slots[slot];
         shared.single_web |= def.single_web;

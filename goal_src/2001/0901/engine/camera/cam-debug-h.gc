@@ -1,5 +1,8 @@
 (declare (segment debug) (debug-load #f))
 
+(defun-extern debug-set-camera-pos-rot! ((position vector) (inverse-rotation matrix)) vector)
+(defun-extern camera-line ((start vector) (end vector) (color vector4w)) none)
+
 (defconstant CAMERA_PLOT_SAMPLES 400)
 
 (defmacro define-camera-plot (name)

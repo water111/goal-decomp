@@ -6,14 +6,14 @@ use crate::ee::{
     fprr, gprr,
 };
 use crate::intern::{SymId, SymbolTable};
-use std::collections::BTreeMap;
 use crate::ir::{
-    Address, AsmOperand, BranchCondition, DataLink, FloatLoad, Function, Ir, IrReg, MemoryLayout,
+    Address, AsmOperand, BranchCondition, Constant, DataLink, Function, Ir, IrReg, MemoryLayout,
     MovePolicy, MoveWidth, RegKind, STACK_ALIGNMENT, STACK_HEADER_SIZE, StaticData, VRegDef,
 };
 use crate::objectfile::*;
 use crate::regalloc::*;
 use crate::type_system::{BASIC_ALIGNMENT, BASIC_TAG_OFFSET, OBJECT_METHOD_COUNT, PAIR_TAG_OFFSET};
+use std::collections::BTreeMap;
 
 impl Ir {
     fn reg_info(&self, ops: &OpcodeTable, in_delay_slot: bool) -> Result<RaInstruction, String> {
@@ -86,7 +86,8 @@ impl Ir {
                 src.push(IrReg::Hreg(gprr(Gpr::S7)));
                 Some(dst.clone())
             }
-            Ir::Float(dst, ..) | Ir::Integer(dst, _) => {
+            Ir::MoveFloat(..) => unreachable!("unlowered float move"),
+            Ir::LoadConstant(dst, _) => {
                 src.push(IrReg::Hreg(gprr(Gpr::FP)));
                 Some(dst.clone())
             }
@@ -147,8 +148,9 @@ fn find_basic_blocks(function: &Function) -> Vec<BasicBlock> {
             if *likely {
                 starts.push(i + 1);
             }
-        } else if ir.is_jump() {
-            // The delay slot executes in this block. The next instruction is unreachable by fallthrough.
+        } else if matches!(ir, Ir::Asm(Opcode::J, _)) {
+            // Only direct jumps end a block. GOAL appears to allocate through
+            // an inline JR and its delay slot as straight-line code.
             starts.push(i + 2);
         }
     }
@@ -180,7 +182,7 @@ fn find_basic_blocks(function: &Function) -> Vec<BasicBlock> {
                     successors.push(i + 1);
                 }
             }
-            [.., jump, _] if jump.is_jump() => (),
+            [.., Ir::Asm(Opcode::J, _), _] => (),
             _ if i + 1 < starts.len() => successors.push(i + 1),
             _ => (),
         }
@@ -466,7 +468,7 @@ impl StackFrame {
         let save_fp = function
             .code
             .iter()
-            .any(|ir| matches!(ir, Ir::Float(..) | Ir::Integer(..) | Ir::Static(..)));
+            .any(|ir| matches!(ir, Ir::LoadConstant(..) | Ir::Static(..)));
         let mut gpr_base = if function.local_bytes > 0 || save_ra || save_fp || saved != 0 {
             (STACK_HEADER_SIZE + function.local_bytes).next_multiple_of(STACK_ALIGNMENT)
         } else {
@@ -721,7 +723,12 @@ impl Codegen {
                 MemoryLayout::Float => MemoryLayout::Float,
             };
             let slot = function.new_stack_slot(layout);
-            function.place_stack_slot(slot)?;
+            // A spilled GPR occupies a full quadword even for a float stored with SWC1.
+            let storage = match reg.kind {
+                RegKind::Gpr => MemoryLayout::QUADWORD,
+                RegKind::Fpr => layout,
+            };
+            function.place_stack_slot_as(slot, storage)?;
             slots.push(slot);
         }
         let mut positions = Vec::with_capacity(function.code.len() + 1);
@@ -752,9 +759,15 @@ impl Codegen {
                 return Err("cannot spill a read-write instruction".into());
             }
             for (src, slot) in spill.loads {
-                let place = slots[slot];
-                // A move can load straight into its destination. Other operands
-                // come through a GPR, even when the instruction needs a float.
+                let def = spills.slots[slot];
+                let mut place = slots[slot];
+                // A direct move to a hardware GPR reloads the whole spill slot.
+                // A typed temporary keeps its width even if coalesced with that GPR.
+                if def.kind == RegKind::Gpr
+                    && matches!(ir, Ir::Move { dst: IrReg::Hreg(Register::Gpr(_)), .. })
+                {
+                    place.layout = MemoryLayout::QUADWORD;
+                }
                 if matches!(ir, Ir::Move { .. })
                     && let Some(dst) = &info.dst
                     && let Some(load) = place.load_into(dst, function)
@@ -764,7 +777,7 @@ impl Codegen {
                     continue;
                 }
 
-                let def = spills.slots[slot];
+                // Other operands come through a GPR even for float instructions.
                 let mut reg = function.new_reg(VRegDef { kind: RegKind::Gpr, ..def });
                 let load = place.access(place.layout.load_op(RegKind::Gpr)?, IrReg::VReg(reg));
                 emit(function, &mut instructions, load)?;
@@ -780,10 +793,22 @@ impl Codegen {
                     }
                 }
             }
+
+            // A copy into a spilled register can store its source directly
+            // when neither the move nor the store changes register class.
+            let output = spill.store.map(|(reg, slot)| (reg, slots[slot]));
+            if let Some((dst, place)) = output
+                && matches!(info.kind, RaInstructionKind::Move(MovePolicy::Coalesce))
+                && function.regs[dst.index()].kind == place.layout.reg_kind()
+                && function.reg_kind(&info.src[0]) == Some(place.layout.reg_kind())
+            {
+                let store = place.access(place.layout.store_op()?, info.src[0].clone());
+                emit(function, &mut instructions, store)?;
+                continue;
+            }
             function.code.push(ir);
             instructions.push(info);
-            if let Some((mut src, slot)) = spill.store {
-                let place = slots[slot];
+            if let Some((mut src, place)) = output {
                 let kind = place.layout.reg_kind();
                 if function.regs[src.index()].kind != kind {
                     let tmp = function.new_reg(VRegDef::new(kind));
@@ -921,24 +946,24 @@ impl Codegen {
                     }
                 }
                 Ir::Call(_) => self.emit(seg, Opcode::Jalr, &[inst.dst(), inst.src(0)])?,
-                Ir::Float(..) | Ir::Integer(..) => {
+                Ir::MoveFloat(..) => unreachable!("unlowered float move"),
+                Ir::LoadConstant(_, constant) => {
                     let load = ConstantLoad {
                         instruction: seg.offset(),
                         function: entry,
                     };
-                    let op = match ir {
-                        Ir::Float(_, value, _) => {
+                    let op = match constant {
+                        Constant::Float(value) => {
                             load.record(&mut seg.floats, value);
                             match inst.dst {
                                 Some(Register::Gpr(_)) => Opcode::Lw,
                                 _ => Opcode::Lwc1,
                             }
                         }
-                        Ir::Integer(_, value) => {
+                        Constant::Int(value) => {
                             load.record(&mut seg.integers, value);
                             Opcode::Ld
                         }
-                        _ => unreachable!(),
                     };
                     self.emit(
                         seg,
@@ -1020,15 +1045,14 @@ impl Codegen {
             .iter_mut()
             .map(|s| SegmentBuilder::new(s, st))
             .collect();
-        // Pool direct loads in source order. Float operands enter the pool
-        // during emission, in reverse function order. Hash collisions make this visible.
-        for function in functions.iter() {
+        // MATCH: this isn't 100% proven and is quite odd.
+        for function in functions.iter_mut() {
+            function.lower_float_moves();
             let segment = &mut segments[function.segment];
-            for ir in &function.code {
-                match ir {
-                    Ir::Integer(_, value) => segment.integers.insert(value, Vec::new()),
-                    Ir::Float(_, value, FloatLoad::Direct) => segment.floats.insert(value, Vec::new()),
-                    _ => continue,
+            for constant in &function.constants {
+                match constant {
+                    Constant::Int(value) => segment.integers.insert(value, Vec::new()),
+                    Constant::Float(value) => segment.floats.insert(value, Vec::new()),
                 };
             }
         }
@@ -1052,7 +1076,7 @@ impl Codegen {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::gpr;
+    use crate::ir::imm;
     use IrReg::{Hreg, VReg};
 
     #[test]
@@ -1064,19 +1088,19 @@ mod tests {
                 let result = f.new_reg(VRegDef::new(RegKind::Gpr));
                 let end = f.new_label();
                 for n in 0..paths {
-                    f.code.push(Ir::Integer(VReg(result), n));
+                    f.code.push(Ir::LoadConstant(VReg(result), Constant::Int(n)));
                     let arg = if n == 0 { Gpr::A0 } else { Gpr::A1 };
                     let test = BranchCondition::Zero(Hreg(gprr(arg)));
                     f.code.push(Ir::branch(test, end, false));
                     f.code.push(Ir::nop());
                 }
-                f.code.push(Ir::Asm(Opcode::Jr, [gpr(Gpr::T9)].into()));
+                f.code.push(Ir::Asm(Opcode::J, [imm(Immediate::JumpAddress(0))].into()));
                 f.code.push(Ir::nop());
 
                 // This definition has an edge to the return, but the jump
                 // above has no edge to this definition.
                 let dead = f.code.len();
-                f.code.push(Ir::Integer(VReg(result), 3));
+                f.code.push(Ir::LoadConstant(VReg(result), Constant::Int(3)));
                 if explicit_branch {
                     f.code.push(Ir::branch(BranchCondition::Always, end, false));
                     f.code.push(Ir::nop());
@@ -1088,10 +1112,8 @@ mod tests {
                 let jump = blocks.iter().find(|b| b.instructions.end == dead).unwrap();
                 assert_eq!(jump.successors.iter().len(), 0);
                 let alloc = codegen.allocate(&mut f, false).unwrap();
-                // A single path supplies its value directly. At a join all
-                // incoming definitions participate in the result web.
-                let expected = if paths == 1 { Gpr::V1 } else { Gpr::V0 };
-                assert_eq!(alloc.instructions[dead].dst, Some(gprr(expected)));
+                // The unreachable definition never joins the return value.
+                assert_eq!(alloc.instructions[dead].dst, Some(gprr(Gpr::V1)));
             }
         }
     }

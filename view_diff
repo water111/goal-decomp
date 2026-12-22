@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+import os
+import sys
+from pathlib import Path
+
+root = Path(__file__).resolve().parent / "goal_src/2001"
+trees = sorted(path for path in root.iterdir() if any(path.glob("*.gp")))
+pairs = list(zip(trees, trees[1:]))
+
+if len(sys.argv) != 2 or sys.argv[1] not in map(str, range(len(pairs))):
+    print("Usage: view_diff N", file=sys.stderr)
+    for index, (left, right) in enumerate(pairs):
+        print(f"  {index}  {left.name} -> {right.name}", file=sys.stderr)
+    sys.exit(2)
+
+left, right = pairs[int(sys.argv[1])]
+os.execlp("meld", "meld", left, right)

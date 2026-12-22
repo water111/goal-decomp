@@ -1,0 +1,332 @@
+(defun-recursive mem-usage-bsp-tree bsp-header ((header bsp-header) (node bsp-node)
+                                                (mem-use memory-usage-block) (flags mem-usage-flags))
+  "Count the internal nodes below node. Negative children are leaf indices."
+  (declare (segment debug))
+  (cond
+    ((zero? node))
+    (else
+     (+! (-> mem-use data (mem-usage-id bsp-node) count) 1)
+     (let ((node-bytes (size-of bsp-node)))
+       (+! (-> mem-use data (mem-usage-id bsp-node) used) node-bytes)
+       (+! (-> mem-use data (mem-usage-id bsp-node) total) (align16 node-bytes)))
+     (if (> (-> node front) 0)
+         (mem-usage-bsp-tree header (the bsp-node (-> node front)) mem-use flags))
+     (if (> (-> node back) 0)
+         (mem-usage-bsp-tree header (the bsp-node (-> node back)) mem-use flags))))
+  header)
+
+(defmethod mem-usage ((this bsp-header) (mem-use memory-usage-block) (flags mem-usage-flags))
+  "Count level data, including the drawable trees, cameras and BSP nodes."
+  (declare (segment debug))
+  (set! (-> mem-use work-bsp) this)
+  ;; The file header is charged to the array category.
+  (when (nonzero? (-> this info))
+    (mem-usage-add! mem-use array 1 (asize-of (-> this info))))
+  (if (nonzero? (-> this drawable-trees))
+      (mem-usage (-> this drawable-trees) mem-use flags))
+  ;; These categories are counted without mem-usage-add!.
+  (set! (-> mem-use length) (max (1+ (the int (mem-usage-id pat))) (-> mem-use length)))
+  (set! (-> mem-use data (mem-usage-id entity) name) "entity")
+  (set! (-> mem-use data (mem-usage-id camera) name) "camera")
+  (set! (-> mem-use data (mem-usage-id pat) name) "pat")
+  (set! (-> mem-use data (mem-usage-id bsp-node) name) "bsp-node")
+  (mem-usage-add! mem-use bsp-main 1 (size-of bsp-header))
+  (mem-usage-add! mem-use bsp-leaf-vis-self 1 (-> this visible-list-length))
+  (mem-usage-add! mem-use bsp-misc 1 (* (-> this texture-remap-table-len) 8))
+  (mem-usage-add! mem-use bsp-misc 1 (* (-> this texture-page-count) 4))
+  (when (nonzero? (-> this unk-zero-0))
+    (mem-usage-add! mem-use bsp-misc 1 (asize-of (-> this unk-zero-0))))
+  (when (nonzero? (-> this adgifs))
+    (mem-usage-add! mem-use bsp-misc 1 (asize-of (-> this adgifs))))
+  (when (nonzero? (-> this boxes))
+    (mem-usage-add! mem-use bsp-misc 1 (asize-of (-> this boxes)))
+    (when (nonzero? (-> this split-box-indices))
+      (mem-usage-add! mem-use bsp-misc 1 (* (-> this boxes length) 2))))
+  (when (nonzero? (-> this actor-birth-order))
+    (mem-usage-add! mem-use bsp-misc 1 (* (-> this actors length) 4)))
+  (+! (-> mem-use data (mem-usage-id pat) count) (-> this pat-length))
+  (let ((pat-bytes (* (-> this pat-length) 4)))
+    (+! (-> mem-use data (mem-usage-id pat) used) pat-bytes)
+    (+! (-> mem-use data (mem-usage-id pat) total) (align16 pat-bytes)))
+  (let ((cameras (-> this cameras)))
+    (when (nonzero? cameras)
+      (dotimes (i (-> cameras length))
+        (mem-usage (-> cameras i) mem-use (logior flags (mem-usage-flags resource-camera))))))
+  (mem-usage-bsp-tree this (the bsp-node (-> this nodes)) mem-use flags)
+  this)
+
+(defmethod login ((this bsp-header))
+  "Log in the drawable trees and shaders. Background texture IDs are already level-relative,
+   it's only the foreground textures that need remapping."
+  (if (nonzero? (-> this drawable-trees))
+      (login (-> this drawable-trees)))
+  (when (nonzero? (-> this adgifs))
+    (let ((shaders (-> this adgifs)))
+      (dotimes (i (-> shaders length))
+        (adgif-shader-login-no-remap (-> shaders data i)))))
+  this)
+
+(define *test-shrub* 0)
+
+;; The background renderers share the visibility mask in scratchpad and
+;; the camera planes and matrices in vf16 through vf31.
+(defconstant *terrain-spr* (the terrain-context SPR_BASE))
+
+(defmacro bsp-vis-list ()
+  '(let ((offset (offset-of terrain-context work background vis-list))
+         (base SPR_BASE))
+     (+ offset base)))
+
+(defmacro load-bsp-visibility (header lev)
+  (with-gensyms (qwc)
+    `(let ((,qwc (div-up (-> ,header visible-list-length) 16)))
+       (dma-send-to-spr-no-flush (bsp-vis-list) (the uint (-> ,lev vis-bits)) ,qwc #f))))
+
+(defmacro setup-drawing-registers ()
+  '(rlet ((camera :reg at))
+     (m camera *math-camera*)
+     (l.q BACKGROUND_REGS_PLANE_0 camera (offset-of math-camera plane 0))
+     (l.q BACKGROUND_REGS_PLANE_1 camera (offset-of math-camera plane 1))
+     (l.q BACKGROUND_REGS_PLANE_2 camera (offset-of math-camera plane 2))
+     (l.q BACKGROUND_REGS_PLANE_3 camera (offset-of math-camera plane 3))
+     (l.q BACKGROUND_REGS_SHRUB_0 camera (offset-of math-camera shrub-mat vector 0))
+     (l.q BACKGROUND_REGS_SHRUB_1 camera (offset-of math-camera shrub-mat vector 1))
+     (l.q BACKGROUND_REGS_SHRUB_2 camera (offset-of math-camera shrub-mat vector 2))
+     (l.q BACKGROUND_REGS_SHRUB_3 camera (offset-of math-camera shrub-mat vector 3))
+     (l.q BACKGROUND_REGS_CAMERA_ROT_0 camera (offset-of math-camera camera-rot vector 0))
+     (l.q BACKGROUND_REGS_CAMERA_ROT_1 camera (offset-of math-camera camera-rot vector 1))
+     (l.q BACKGROUND_REGS_CAMERA_ROT_2 camera (offset-of math-camera camera-rot vector 2))
+     (l.q BACKGROUND_REGS_CAMERA_ROT_3 camera (offset-of math-camera camera-rot vector 3))
+     (l.q BACKGROUND_REGS_PROJECT_0 camera (offset-of math-camera camera-temp vector 0))
+     (l.q BACKGROUND_REGS_PROJECT_1 camera (offset-of math-camera camera-temp vector 1))
+     (l.q BACKGROUND_REGS_PROJECT_2 camera (offset-of math-camera camera-temp vector 2))
+     (l.q BACKGROUND_REGS_PROJECT_3 camera (offset-of math-camera camera-temp vector 3))))
+
+(defconstant *merc-test*
+  (new 'static 'gs-test :ate 1 :atst (gs-atest gequal) :aref #x26
+                        :zte 1 :ztst (gs-ztest gequal)))
+
+(defconstant *merc-water-test*
+  (new 'static 'gs-test :ate 1 :atst (gs-atest gequal) :aref #x80 :afail 1
+                        :zte 1 :ztst (gs-ztest gequal)))
+
+(defmethod draw ((this bsp-header) (parent bsp-header) (frame display-frame))
+  "Draw the background trees, then draw the actors registered with this level's
+   foreground engines."
+  (let ((lev (-> this level)))
+    (set! (-> *terrain-spr* bsp lev-index) (-> lev index))
+    (set! (-> *terrain-spr* bsp mood) (-> lev mood))
+    (if *artist-use-menu-subdiv*
+        (update-subdivide-settings! *subdivide-settings* *math-camera* 3)
+        (update-subdivide-settings! *subdivide-settings* *math-camera* (-> lev index)))
+    (add-irq-to-tex-buckets! lev)
+    (load-bsp-visibility this lev))
+  ;; Show the culled regions. Mask off unused bits in the last quadword.
+  (when *artist-flip-visible*
+    (let ((qwc (div-up (-> this visible-list-length) 16))
+          (vis (the (pointer uint128) (bsp-vis-list)))
+          (mask (the (pointer uint128) (-> this all-visible-list))))
+      (dotimes (i qwc)
+        (rlet ((bits :type uint128))
+          (nor.q bits (-> vis i) r0)
+          (and.q bits bits (-> mask i))
+          (set! (-> vis i) bits)))))
+  (setup-drawing-registers)
+  (when (nonzero? (-> this drawable-trees))
+    (add-ee-profile-frame 'draw :r #x40 :b #x40) ;; TODO color constants?
+    ;; this mostly does nothing, other than registering data with
+    ;; other renderers.
+    (let ((trees (-> this drawable-trees)))
+      (draw trees trees frame))
+    (add-ee-profile-frame 'draw :r #x80 :g #xc0)) ;; TODO color constants
+  (when (logtest? *vu1-enable-user* (vu1-user merc))
+    (merc-vu1-init-buffer (vu1-bucket merc-tfrag-tex0) *merc-test* 0)
+    (merc-vu1-init-buffer (vu1-bucket merc-pris0) *merc-test* 0)
+    (merc-vu1-init-buffer (vu1-bucket merc-tfrag-tex1) *merc-test* 0)
+    (merc-vu1-init-buffer (vu1-bucket merc-pris1) *merc-test* 0)
+    (merc-vu1-init-buffer (vu1-bucket merc-alpha-tex) *merc-test* 0)
+    (merc-vu1-init-buffer (vu1-bucket merc-pris-common) *merc-test* 0)
+    (merc-vu1-init-buffer (vu1-bucket merc-water0) *merc-water-test* 0)
+    (merc-vu1-init-buffer (vu1-bucket merc-water1) *merc-water-test* 0))
+  ;; Each actor connects to the engine for its foreground texture page.
+  ;; Actors without an entity draw separately with the default level.
+  (let ((frame (calc-frame *display*)))
+    (foreground-engine-execute (-> this level foreground-draw-engine 0) frame
+                               (-> *terrain-spr* bsp lev-index) 0)
+    (foreground-engine-execute (-> this level foreground-draw-engine 1) frame
+                               (-> *terrain-spr* bsp lev-index) 1)
+    (foreground-engine-execute (-> this level foreground-draw-engine 2) frame
+                               (-> *terrain-spr* bsp lev-index) 2)))
+
+(defmethod debug-draw ((this bsp-header) (parent drawable) (frame display-frame))
+  "Draw the debug overlays for this level's drawable trees."
+  (declare (segment debug))
+  (let ((lev (-> this level)))
+    (set! (-> *terrain-spr* bsp lev-index) (-> lev index))
+    (set! (-> *terrain-spr* bsp mood) (-> lev mood))
+    (add-irq-to-tex-buckets! lev)
+    (load-bsp-visibility this lev))
+  (setup-drawing-registers)
+  (when (nonzero? (-> this drawable-trees))
+    (add-ee-profile-frame 'draw :r #x40 :b #x40)
+    (let ((trees (-> this drawable-trees)))
+      (debug-draw trees trees frame))
+    (add-ee-profile-frame 'draw :r #x80 :g #xc0)))
+
+(defmethod collect-stats ((this bsp-header))
+  "Use the same visibility data as draw when counting visible geometry."
+  (declare (segment debug))
+  (let ((lev (-> this level)))
+    (load-bsp-visibility this lev))
+  (setup-drawing-registers)
+  (if (nonzero? (-> this drawable-trees))
+      (collect-stats (-> this drawable-trees))))
+
+(defun bsp-camera-asm ((header bsp-header) (pos vector))
+  "Find the leaf containing pos and save its index and flags in the header."
+  (declare (asm-func))
+  (rlet ((node) (next) (flags :reg a2) ;; MATCH: compiler currently won't color flags to due use-before-def.
+         (camera :reg vf1) (plane :reg vf2))
+    (aop-align 64)
+    (l.w next header (offset-of bsp-header nodes))
+    (l.q camera pos)
+    (label descend)
+    (b.lt next 0 leaf)
+    (m node next)
+
+    ;; The sign bit of y is bit 63 after the transfer to the EE.
+    ;; Test dot(plane.xyz, pos) - plane.w and follow the corresponding child.
+    (l.q plane node (offset-of bsp-node plane))
+    (mul plane :xyz plane camera)
+    (add plane :y plane plane :x)
+    (add plane :y plane plane :z)
+    (sub plane :y plane plane :w)
+    (m next plane)
+    (l.wu flags node (offset-of bsp-node front-flags))
+    (b.ge next 0 descend)
+    (l.w next node (offset-of bsp-node front))
+
+    (l.wu flags node (offset-of bsp-node back-flags))
+    (b descend)
+    (l.w next node (offset-of bsp-node back))
+
+    (label leaf)
+    (s.h next header (offset-of bsp-header current-leaf-idx))
+    (s.w flags header (offset-of bsp-header current-bsp-flags))
+    (m v0 r0)))
+
+(defmacro query-bsp-trees (header query &rest args)
+  (with-gensyms (trees i)
+    `(let ((,trees (-> ,header drawable-trees)))
+       (dotimes (,i (-> ,trees length))
+         (,query (-> ,trees trees ,i) ,@args)))))
+
+(defmethod collide-with-box ((this bsp-header) (count int) (hits collide-list))
+  "Collect box hits from all drawable trees."
+  (+! (-> *collide-stats* calls) 1)
+  (query-bsp-trees this collide-with-box count hits))
+
+(defmethod collide-y-probe ((this bsp-header) (count int) (hits collide-list))
+  "Collect vertical probe hits from all drawable trees."
+  (+! (-> *collide-stats* calls) 1)
+  (query-bsp-trees this collide-y-probe count hits))
+
+(defmethod collide-ray ((this bsp-header) (count int) (hits collide-list))
+  "Collect ray hits from all drawable trees."
+  (+! (-> *collide-stats* calls) 1)
+  (query-bsp-trees this collide-ray count hits))
+
+(defmethod collect-ambients ((this bsp-header) (bounds sphere) (count int) (hits ambient-list))
+  "Collect ambient sources within bounds."
+  (query-bsp-trees this collect-ambients bounds count hits))
+
+(defun clear-cl-stat ((stat cl-stat))
+  "Zero a collision statistic's fragment, triangle, and output counters."
+  (set! (-> stat fragments) 0)
+  (set! (-> stat tris) 0)
+  (set! (-> stat output) 0)
+  (none))
+
+(defun print-cl-stat ((stat cl-stat) (label string))
+  "Print counts and per-call averages, then add the counts to the frame total."
+  (when (nonzero? (+ (-> stat fragments) (-> stat tris)))
+    (format *stdcon*
+            "~0k~5d/~d   ~6d/~d   ~6d/~d      "
+            (-> stat fragments)
+            (/ (-> stat fragments) (-> *collide-stats* calls))
+            (-> stat tris)
+            (/ (-> stat tris) (-> *collide-stats* calls))
+            (-> stat output)
+            (/ (-> stat output) (-> *collide-stats* calls)))
+    (format *stdcon* "~0k~s~%" label)
+    (+! (-> *collide-stats* total fragments) (-> stat fragments))
+    (+! (-> *collide-stats* total tris) (-> stat tris))
+    (+! (-> *collide-stats* total output) (-> stat output))))
+
+(defun print-collide-stats ()
+  "Print collision counts and timings, then reset the counters and stopwatches."
+  (add-ee-profile-frame 'draw :r #x40 :b #x40)
+  (format *stdcon* "~0k  frags       tris      output~%")
+  (print-cl-stat (-> *collide-stats* other) "other")
+  (format *stdcon* "~0k---------------------------------------------------------------~%")
+  (print-cl-stat (-> *collide-stats* total) "total")
+  (format *stdcon* "~0kcalls = ~d~%" (-> *collide-stats* calls))
+  (let ((total-ticks (stopwatch-elapsed-ticks (-> *collide-stats* total-target)))
+        (cache-fill-ticks (stopwatch-elapsed-ticks (-> *collide-stats* target-cache-fill)))
+        (ray-poly-ticks (stopwatch-elapsed-ticks (-> *collide-stats* target-ray-poly))))
+    (format *stdcon* "~0ktotal-target      ~D~%" total-ticks)
+    ;; Both percentages divide by zero if the target timer never ran.
+    (format *stdcon*
+            "~0ktarget-cache-fill ~D ~0,,2f%~%"
+            cache-fill-ticks
+            (/ (* 100.0 (the float cache-fill-ticks)) (the float total-ticks)))
+    (format *stdcon*
+            "~0ktarget-ray-poly   ~D ~0,,2f%~%"
+            ray-poly-ticks
+            (/ (* 100.0 (the float ray-poly-ticks)) (the float total-ticks))))
+  (clear-cl-stat (-> *collide-stats* other))
+  (clear-cl-stat (-> *collide-stats* total))
+  (set! *collide-nodes* 0)
+  (set! (-> *collide-stats* calls) 0)
+  (stopwatch-init (-> *collide-stats* total-target))
+  (stopwatch-init (-> *collide-stats* target-cache-fill))
+  (stopwatch-init (-> *collide-stats* target-ray-poly))
+  (add-ee-profile-frame 'draw :b #xff)
+  (none))
+
+(defun level-remap-texture ((tex-id texture-id))
+  "Look up an actor texture in the level's combined texture page.
+   Keep the original ID if the level has no entry for it."
+  (let ((bsp (-> *level* log-in-level-bsp)))
+    (when bsp
+      ;; Each entry contains the old and new IDs. The low byte of an
+      ;; adgif ID selects the GS register and isn't part of the key.
+      (let* ((count (-> bsp texture-remap-table-len))
+             (lo (-> bsp texture-remap-table))
+             (base lo)
+             (entry-mask #xfffffff8)
+             (key (logand #xffffff00 tex-id))
+             (hi (&+ base (* count 8))))
+        (label search)
+        (b (= lo hi) done)
+        (nop)
+
+        (let ((mid (the (pointer int32) (logand (/ (+ (the int lo) (the int hi)) 2) entry-mask))))
+          (let ((diff (- (-> mid 0) key)))
+            (b.z diff found)
+            (nop)
+
+            (b.lt diff 0 upper)
+            (nop))
+
+          (b search)
+          (m hi mid)
+
+          (label upper)
+          (b search)
+          (add lo mid 8)
+
+          (label found)
+          (or.l tex-id (-> mid 1) (gs-reg tex1-1)))
+        (label done)))
+    tex-id))

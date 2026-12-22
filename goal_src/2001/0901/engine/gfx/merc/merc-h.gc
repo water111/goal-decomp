@@ -271,4 +271,5 @@
     (set! (-> this query) #f)
     this))
 
+(defun-extern merc-vu1-init-buffer ((bucket vu1-bucket) (test gs-test) (unused int)) none)
 (defun-extern ripple-find-height ((drawable process-drawable) (unused int) (point vector)) float)

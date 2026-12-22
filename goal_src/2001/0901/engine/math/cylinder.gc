@@ -1,0 +1,130 @@
+;; Both shapes have a centerline from origin to origin + axis * length.
+;; cylinder has spherical ends and cylinder-flat has flat ends. The ray
+;; tests return the first hit as a fraction of the displacement, or
+;; COLLISION_MISS if the segment misses.
+
+(defmacro earlier-hit? (time best)
+  `(and (>= ,time 0.0) (or (< ,best 0.0) (< ,time ,best))))
+
+(defmethod ray-intersect ((this cylinder) (origin vector) (dir vector))
+  "Test the wall and the two spheres at the ends of the capsule."
+  (let ((axis-point (new 'stack-no-clear 'vector))
+        (end (new 'stack-no-clear 'vector))
+        (best 0.0)
+        (time 0.0))
+    (set! best (ray-cylinder-intersect origin dir (-> this origin) (-> this axis)
+                                       (-> this radius) (-> this length) axis-point))
+    (set! time (ray-sphere-intersect origin dir (-> this origin) (-> this radius)))
+    (when (earlier-hit? time best)
+      (set! best time))
+    (vector+float*! end (-> this origin) (-> this axis) (-> this length))
+    (set! time (ray-sphere-intersect origin dir end (-> this radius)))
+    (when (earlier-hit? time best)
+      (set! best time))
+    best))
+
+(deftype cylinder-verts (structure)
+  ((vert vector 24 :inline #t))
+  (:documentation "One strip of the capsule wireframe, with eight points on each cap and eight on the wall."))
+
+(defconstant CYLINDER_SIDES 16)
+(defconstant CYLINDER_CAP_STEP (/ (deg 90) 8.0))
+
+;; Build one strip along the cylinder, then rotate it around the axis.
+;; Each step draws the old strip and connects it to the new one.
+(defmacro draw-cylinder (type count wall-start steps &rest caps)
+  `(let ((radial (new 'stack-no-clear 'vector))
+         (step (new 'stack-no-clear 'vector)))
+     ;; Use Z instead of Y when the axis is nearly vertical.
+     (if (< 0.999 (abs (-> this axis y)))
+         (vector-cross! radial (-> this axis) (new 'static 'vector :z 1.0))
+         (vector-cross! radial (-> this axis) (new 'static 'vector :y 1.0)))
+     (vector-normalize! radial (-> this radius))
+     (vector-float*! step (-> this axis) (* (/ 1.0 ,steps) (-> this length)))
+     (let ((strip (new 'stack-no-clear ',type))
+           (next (new 'stack-no-clear ',type))
+           (rotation (new 'stack-no-clear 'matrix)))
+       (matrix-axis-angle! rotation (-> this axis) (/ ANGLE_UNITS_PER_TURN (the float CYLINDER_SIDES)))
+       ;; Translate by origin - rotated origin so the axis stays fixed.
+       (let ((rotated (new 'stack-no-clear 'vector)))
+         (vector-matrix*! rotated (-> this origin) rotation)
+         (vector-! (-> rotation vector 3) (-> this origin) rotated))
+       (dotimes (i 8)
+         (vector+! (-> strip vert (+ i ,wall-start)) (-> this origin) radial)
+         (vector+float*! (-> strip vert (+ i ,wall-start)) (-> strip vert (+ i ,wall-start))
+                         step (the float i)))
+       ,@caps
+       (dotimes (side CYLINDER_SIDES)
+         (dotimes (i ,count)
+           (vector-matrix*! (-> next vert i) (-> strip vert i) rotation)
+           (camera-line (-> strip vert i) (-> next vert i) color)
+           (when (nonzero? i)
+             (camera-line (-> strip vert i) (-> strip vert (1- i)) color)))
+         (let ((swap strip))
+           (set! strip next)
+           (set! next swap))))))
+
+(defmethod debug-draw ((this cylinder) (color vector4w))
+  "Draw a wireframe capsule."
+  (declare (segment debug))
+  (draw-cylinder cylinder-verts 24 8 8.0
+    ;; Walk the two quarter circles in opposite directions. The cosine
+    ;; scales the radial vector and the sine offsets the point along the axis.
+    (dotimes (i 8)
+      (vector+float*! (-> strip vert i) (-> this origin) radial
+                      (cos (* CYLINDER_CAP_STEP (the float (- 7 i)))))
+      (vector+float*! (-> strip vert i) (-> strip vert i) (-> this axis)
+                      (* (- (-> this radius)) (sin (* CYLINDER_CAP_STEP (the float (- 7 i))))))
+      (vector+float*! (-> strip vert (+ i 16)) (-> this origin) radial
+                      (cos (* CYLINDER_CAP_STEP (the float i))))
+      (vector+float*! (-> strip vert (+ i 16)) (-> strip vert (+ i 16)) (-> this axis)
+                      (+ (-> this length) (* (-> this radius) (sin (* CYLINDER_CAP_STEP (the float i))))))))
+  (none))
+
+(defun ray-arbitrary-circle-intersect ((origin vector) (dir vector) (center vector)
+                                       (normal vector) (radius float))
+  "Intersect the segment with the plane of the disk, then check that
+   the hit lies strictly inside the rim."
+  (let* ((offset (vector-! (new 'stack-no-clear 'vector) center origin))
+         (time (/ (vector-dot offset normal) (vector-dot dir normal))))
+    (if (or (> time 1.0) (< time 0.0))
+        COLLISION_MISS
+        (let ((radial (new 'stack-no-clear 'vector)))
+          (vector-float*! radial dir time)
+          (vector-! radial radial offset)
+          (if (< (vector-dot radial radial) (* radius radius))
+              time
+              COLLISION_MISS)))))
+
+(defmethod ray-intersect ((this cylinder-flat) (origin vector) (dir vector))
+  "Test the wall and both end disks. Keep the earliest hit."
+  (let ((axis-point (new 'stack-no-clear 'vector))
+        (end (new 'stack-no-clear 'vector))
+        (best 0.0)
+        (time 0.0))
+    (set! best (ray-cylinder-intersect origin dir (-> this origin) (-> this axis)
+                                       (-> this radius) (-> this length) axis-point))
+    (set! time (ray-arbitrary-circle-intersect origin dir (-> this origin)
+                                               (-> this axis) (-> this radius)))
+    (when (earlier-hit? time best)
+      (set! best time)
+      (vector-copy! axis-point (-> this origin)))
+    (vector+float*! end (-> this origin) (-> this axis) (-> this length))
+    (set! time (ray-arbitrary-circle-intersect origin dir end (-> this axis) (-> this radius)))
+    (when (earlier-hit? time best)
+      (set! best time)
+      (vector-copy! axis-point end))
+    best))
+
+(deftype cylinder-flat-verts (structure)
+  ((vert vector 10 :inline #t))
+  (:documentation "One strip of the cylinder wireframe, from one cap center to the other along the wall."))
+
+(defmethod debug-draw ((this cylinder-flat) (color vector4w))
+  "Draw a wireframe cylinder with spokes on the end disks."
+  (declare (segment debug))
+  ;; Seven steps between eight wall points put both rims on their caps.
+  (draw-cylinder cylinder-flat-verts 10 1 7.0
+    (vector-copy! (-> strip vert 0) (-> this origin))
+    (vector+float*! (-> strip vert 9) (-> this origin) (-> this axis) (-> this length)))
+  (none))

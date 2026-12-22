@@ -57,6 +57,14 @@ impl MemoryLayout {
         }
     }
 
+    pub fn load_into(self, reg: &ee::Register) -> Option<Opcode> {
+        match reg {
+            ee::Register::Vf(_) if self.size() == 16 => Some(Opcode::Lqc2),
+            _ if self.reg_kind().matches(reg) => self.load_op(self.reg_kind()).ok(),
+            _ => None,
+        }
+    }
+
     pub fn load_op(self, dst: RegKind) -> Result<Opcode, &'static str> {
         let signed = match self {
             Self::Integer { sign_extend, .. } => sign_extend,
@@ -197,6 +205,8 @@ pub struct Function {
     pub name: Option<SymId>,
     pub regs: Vec<VRegDef>,
     pub code: Vec<Ir>,
+    /// Constants requested before machine code emission, in allocation order.
+    pub constants: Vec<Constant>,
     /// Registers reserved by rlet over a range of IR instructions.
     pub reservations: Vec<(IrReg, std::ops::Range<usize>)>,
     labels: Vec<Option<usize>>,
@@ -204,6 +214,29 @@ pub struct Function {
 }
 
 impl Function {
+    /// Resolve the moves left by parameter binding and cond once all destinations are known.
+    pub fn lower_float_moves(&mut self) {
+        for i in 0..self.code.len() {
+            if let Ir::MoveFloat(dst, n) = &self.code[i] {
+                self.code[i] = self.load_constant(dst.clone(), Constant::Float(*n), LoadKind::Direct);
+            }
+        }
+    }
+
+    pub fn load_constant(&mut self, dst: IrReg, value: Constant, kind: LoadKind) -> Ir {
+        if let Constant::Float(n) = value
+            && n.to_bits() == 0
+            && self.reg_kind(&dst) == Some(RegKind::Fpr)
+        {
+            return Ir::copy(dst, IrReg::Hreg(ee::gprr(Gpr::R0)));
+        }
+        // Operand constants enter the pool when their instruction is emitted.
+        if kind == LoadKind::Direct {
+            self.constants.push(value);
+        }
+        Ir::LoadConstant(dst, value)
+    }
+
     pub fn reg_kind(&self, reg: &IrReg) -> Option<RegKind> {
         match reg {
             IrReg::VReg(id) => Some(self.regs[id.index()].kind),
@@ -240,7 +273,15 @@ impl Function {
     }
 
     pub fn place_stack_slot(&mut self, slot: StackSlot) -> Result<(), &'static str> {
-        let size = u32::from(slot.layout.size());
+        self.place_stack_slot_as(slot, slot.layout)
+    }
+
+    pub fn place_stack_slot_as(
+        &mut self,
+        slot: StackSlot,
+        storage: MemoryLayout,
+    ) -> Result<(), &'static str> {
+        let size = u32::from(storage.size());
         let offset = self.reserve_stack(size, size)?;
         self.stack_offsets[slot.index] = Some(offset);
         Ok(())
@@ -335,7 +376,15 @@ pub enum MovePolicy {
     Keep, // also disables coalescing
 }
 
-pub enum FloatLoad {
+/// A compile-time number. Integers are 64-bit patterns: the type says if they are signed.
+#[derive(Clone, Copy)]
+pub enum Constant {
+    Int(i64),
+    Float(f32),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum LoadKind {
     Direct,
     Operand,
 }
@@ -355,8 +404,8 @@ pub enum Ir {
         likely: bool,
     },
     Call(u8),
-    Integer(IrReg, i64),
-    Float(IrReg, f32, FloatLoad),
+    MoveFloat(IrReg, f32),
+    LoadConstant(IrReg, Constant),
     Symbol(VRegId, SymId),
     Static(VRegId, Address),
     LoadGlobal(IrReg, SymId),

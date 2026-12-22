@@ -72,6 +72,27 @@ impl FileCompiler<'_> {
         self.current.function.new_reg(VRegDef::new(kind))
     }
 
+    pub(super) fn copy_parameter(
+        &mut self,
+        value: Val,
+        arg: Object,
+    ) -> Result<(VRegId, TypeSpecId), Error> {
+        if matches!(value.kind, ValKind::None) {
+            return Err(arg.err("expected a value"));
+        }
+        let dst = if self.value_type(value.ty)?.is_some_and(|v| v.fpr) {
+            self.new_reg(RegKind::Fpr)
+        } else {
+            self.new_gpr_for_type(value.ty)?
+        };
+        if let ValKind::Constant(Constant::Float(n)) = value.kind {
+            self.emit(Ir::MoveFloat(IrReg::VReg(dst), n), arg)?;
+        } else {
+            self.move_to(IrReg::VReg(dst), &value, MovePolicy::Coalesce, arg)?;
+        }
+        Ok((dst, value.ty))
+    }
+
     /// Write directly to the destination when possible. A load in a delay slot
     /// cannot rely on a later move into a hardware register.
     pub(super) fn move_to(
@@ -91,20 +112,22 @@ impl FileCompiler<'_> {
                 return self.emit(Ir::LoadGlobal(dst, *name), form);
             }
             (IrReg::Hreg(reg), ValKind::Deref { addr, element })
-                if let layout = self.memory_layout(*element)?
-                    && layout.reg_kind().matches(reg) =>
+                if let Some(op) = self.memory_layout(*element)?.load_into(reg) =>
             {
-                return self.load_memory(dst, layout, addr, form);
+                return self.load_memory(dst, op, addr, form);
             }
             (_, ValKind::Constant(Constant::Int(n)))
                 if self.current.function.reg_kind(&dst) == Some(RegKind::Gpr) =>
             {
-                return self.load_integer(dst, *n, form);
+                return self.load_integer(dst, *n, LoadKind::Direct, form);
             }
-            (_, ValKind::Constant(Constant::Float(n)))
-                if dst == IrReg::None || self.current.function.reg_kind(&dst).is_some() =>
+            (IrReg::None, ValKind::Constant(Constant::Float(n))) => {
+                return self.emit(Ir::MoveFloat(dst, *n), form);
+            }
+            (_, ValKind::Constant(c @ Constant::Float(_)))
+                if self.current.function.reg_kind(&dst).is_some() =>
             {
-                return self.load_float(dst, *n, FloatLoad::Direct, form);
+                return self.load_constant(dst, *c, LoadKind::Direct, form);
             }
             (_, ValKind::None) => IrReg::Hreg(gprr(Gpr::R0)),
             (_, ValKind::Symbol(sym!("#f"))) => IrReg::Hreg(gprr(Gpr::S7)),
@@ -139,21 +162,24 @@ impl FileCompiler<'_> {
         Ok(dst)
     }
 
-    fn load_float(
+    fn load_constant(
         &mut self,
         dst: IrReg,
-        n: f32,
-        kind: FloatLoad,
+        value: Constant,
+        kind: LoadKind,
         form: Object,
     ) -> Result<(), Error> {
-        if n.to_bits() == 0 && self.current.function.reg_kind(&dst) == Some(RegKind::Fpr) {
-            self.emit(Ir::copy(dst, IrReg::Hreg(gprr(Gpr::R0))), form)
-        } else {
-            self.emit(Ir::Float(dst, n, kind), form)
-        }
+        let ir = self.current.function.load_constant(dst, value, kind);
+        self.emit(ir, form)
     }
 
-    fn load_integer(&mut self, dst: IrReg, n: i64, form: Object) -> Result<(), Error> {
+    fn load_integer(
+        &mut self,
+        dst: IrReg,
+        n: i64,
+        kind: LoadKind,
+        form: Object,
+    ) -> Result<(), Error> {
         use Immediate::{I16, ShiftAmount, U16};
         let out = || dst.clone().operand();
         if let Ok(x) = i16::try_from(n) {
@@ -167,7 +193,7 @@ impl FileCompiler<'_> {
             if hi <= i16::MAX as u16 || (n < 0 && self.settings.bugfix_negative_constant) {
                 self.asm(Opcode::Lui, [out(), imm(I16(hi as i16))], form)?;
             } else {
-                let upper = self.new_integer(i64::from(hi), form)?;
+                let upper = self.new_integer(i64::from(hi), kind, form)?;
                 self.asm(Opcode::Dsll, [out(), VReg(upper), imm(ShiftAmount(16))], form)?;
             }
             if lo == 0 {
@@ -175,10 +201,10 @@ impl FileCompiler<'_> {
             }
             self.asm(Opcode::Ori, [out(), out(), imm(U16(lo))], form)
         } else if n as u32 == 0 {
-            self.load_integer(dst.clone(), (n as u64 >> 32) as i64, form)?;
+            self.load_integer(dst.clone(), (n as u64 >> 32) as i64, kind, form)?;
             self.asm(Opcode::Dsll32, [out(), out(), imm(ShiftAmount(0))], form)
         } else {
-            self.emit(Ir::Integer(dst, n), form)
+            self.load_constant(dst, Constant::Int(n), kind, form)
         }
     }
 
@@ -199,7 +225,7 @@ impl FileCompiler<'_> {
             let reg = self.to_vreg(index, RegKind::Gpr, form)?;
             return self.shift_gpr(reg, Opcode::Dsll, scale.trailing_zeros() as u8, form);
         }
-        let factor = self.new_integer(scale.into(), form)?;
+        let factor = self.new_integer(scale.into(), LoadKind::Operand, form)?;
         self.multiply_index(index, factor, form)
     }
 
@@ -221,11 +247,10 @@ impl FileCompiler<'_> {
     fn load_memory(
         &mut self,
         dst: IrReg,
-        layout: MemoryLayout,
+        op: Opcode,
         addr: &Val,
         form: Object,
     ) -> Result<(), Error> {
-        let op = layout.load_op(layout.reg_kind()).map_err(|e| form.err(e))?;
         let (base, offset) = self.memory_address(addr, Access::Load, form)?;
         let offset = imm(Immediate::AddrOffsetI16(offset));
         self.asm(op, [dst.operand(), offset, base.operand()], form)
@@ -250,7 +275,7 @@ impl FileCompiler<'_> {
                 IrReg::VReg(self.gpr_op(Opcode::Daddiu, args, form)?)
             }
             Some(n) => {
-                let reg = self.new_integer(n, form)?;
+                let reg = self.new_integer(n, LoadKind::Operand, form)?;
                 let base = self.to_gpr(first, form)?;
                 IrReg::VReg(self.add_gpr(VReg(reg), base.operand(), form)?)
             }
@@ -300,9 +325,14 @@ impl FileCompiler<'_> {
         Ok(dst)
     }
 
-    pub(super) fn new_integer(&mut self, n: i64, form: Object) -> Result<VRegId, Error> {
+    pub(super) fn new_integer(
+        &mut self,
+        n: i64,
+        kind: LoadKind,
+        form: Object,
+    ) -> Result<VRegId, Error> {
         let dst = self.new_gpr();
-        self.load_integer(IrReg::VReg(dst), n, form)?;
+        self.load_integer(IrReg::VReg(dst), n, kind, form)?;
         Ok(dst)
     }
 
@@ -326,10 +356,10 @@ impl FileCompiler<'_> {
                 self.emit(Ir::copy(IrReg::VReg(dst), IrReg::Hreg(reg.clone())), form)?;
                 dst
             }
-            ValKind::Constant(Constant::Int(n)) => self.new_integer(n, form)?,
+            ValKind::Constant(Constant::Int(n)) => self.new_integer(n, LoadKind::Operand, form)?,
             ValKind::Constant(Constant::Float(n)) => {
                 let dst = self.new_reg(RegKind::Fpr);
-                self.load_float(IrReg::VReg(dst), n, FloatLoad::Operand, form)?;
+                self.load_constant(IrReg::VReg(dst), Constant::Float(n), LoadKind::Operand, form)?;
                 dst
             }
             ValKind::Static(id) => self.load_address(Address::Data(id), form)?,
@@ -360,7 +390,8 @@ impl FileCompiler<'_> {
                     layout,
                     ..VRegDef::new(layout.reg_kind())
                 });
-                self.load_memory(IrReg::VReg(dst), layout, addr, form)?;
+                let op = layout.load_op(layout.reg_kind()).map_err(|e| form.err(e))?;
+                self.load_memory(IrReg::VReg(dst), op, addr, form)?;
                 dst
             }
             ValKind::Method(ref value, _) => self.to_reg(value, form)?,

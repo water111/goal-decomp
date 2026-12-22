@@ -307,8 +307,8 @@
 
 ;; Optional hooks see the four corners before and after the matrix multiply.
 (defun-extern draw-string ((str string) (buf dma-buffer) (ctxt font-context)
-                           &key (pre-transform (function font-work none) #f)
-                                (post-transform (function font-work none) #f))
+                           &key (pre-transform (function font-work none) (the (function font-work none) #f))
+                                (post-transform (function font-work none) (the (function font-work none) #f)))
   float)
 
 (defun-extern draw-string-xy ((str string) (buf dma-buffer) (x int) (y int)

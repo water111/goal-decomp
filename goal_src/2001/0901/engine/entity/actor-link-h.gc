@@ -97,20 +97,24 @@
                           (callback (function entity-actor object object))
                           (context object))
   "Visit each following actor until the callback returns true."
-  (let ((actor (get-next this)))
+  (let ((actor (get-next this))
+        (result #f))
     (while actor
       (if (callback actor context) (return #f))
-      (set! actor (next-actor actor))))
+      (set! actor (next-actor actor)))
+    result)
   (none))
 
 (defmethod apply-reverse ((this actor-link-info)
                           (callback (function entity-actor object object))
                           (context object))
   "Visit preceding actors in reverse order until the callback returns true."
-  (let ((actor (get-prev this)))
+  (let ((actor (get-prev this))
+        (result #f))
     (while actor
       (if (callback actor context) (return #f))
-      (set! actor (prev-actor actor))))
+      (set! actor (prev-actor actor)))
+    result)
   (none))
 
 (defmethod apply-all ((this actor-link-info)

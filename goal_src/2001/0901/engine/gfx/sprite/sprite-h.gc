@@ -79,3 +79,6 @@
     is used. (doing screen-space 3d sprites was never needed)")
   (:methods
     (defmethod new ((allocation symbol) (type-to-make type) (group-0-size int) (group-1-size int)) _type_)))
+
+(defun-extern sprite-init-distorter ((buf dma-buffer) (frame-base-pointer uint)) none)
+(defun-extern sprite-draw-distorters ((buf dma-buffer)) none)

@@ -140,54 +140,52 @@
                 (lower (logand lo #xffff)))
             (set! syscall-102-data (+ (ash upper 16) lower))))
 
-        ;; read out the address to jump to in the handler.
-        (let ((level2-vector-1 0)
-              (level2-vector-2 0))
-          (let ((jump1 (kernel-read 0 #x80000088))
-                (jump2 (kernel-read 0 #x80000108)))
-            (let ((offset1 (logand jump1 #xffff))
-                  (offset2 (logand jump2 #xffff)))
-              (set! level2-vector-1 (+ #x80000000 (ash offset1 2)))
-              (set! level2-vector-2 (+ #x80000000 (ash offset2 2)))
-              (none)))
+        ;; Decode the two level 2 exception jump targets.
+        (let ((jump1 0)
+              (jump2 0))
+          (set! jump1 (kernel-read 0 #x80000088))
+          (set! jump2 (kernel-read 0 #x80000108))
+          (let* ((offset1 (logand jump1 #xffff))
+                 (offset2 (logand jump2 #xffff))
+                 (level2-vector-1 (+ #x80000000 (ash offset1 2)))
+                 (level2-vector-2 (+ #x80000000 (ash offset2 2))))
+            (format 0 "Read data from kernel~%")
+            (format 0 "IRQ table at       ~8X~%" irq-table)
+            (format 0 "  Handler 2        ~8X~%" handler-2)
+            (format 0 "  Handler 3        ~8X~%" handler-3)
+            (format 0 "  Handler 7        ~8X~%" handler-7)
+            (format 0 "Exception table at ~8X~%" exception-table)
+            (format 0 "  Handler          ~8X~%" exception-handler)
+            (format 0 "L2 exception #1    ~8X~%" level2-vector-1)
+            (format 0 "L2 exception #2    ~8X~%" level2-vector-2)
+            (format 0 "SYSCALL table at   ~8X~%" syscall-table)
+            (format 0 "  SYSCALL 102      ~8X~%" syscall-102-handler)
+            (format 0 "  SYSCALL 102 data ~8X~%" syscall-102-data)
 
-          (format 0 "Read data from kernel~%")
-          (format 0 "IRQ table at       ~8X~%" irq-table)
-          (format 0 "  Handler 2        ~8X~%" handler-2)
-          (format 0 "  Handler 3        ~8X~%" handler-3)
-          (format 0 "  Handler 7        ~8X~%" handler-7)
-          (format 0 "Exception table at ~8X~%" exception-table)
-          (format 0 "  Handler          ~8X~%" exception-handler)
-          (format 0 "L2 exception #1    ~8X~%" level2-vector-1)
-          (format 0 "L2 exception #2    ~8X~%" level2-vector-2)
-          (format 0 "SYSCALL table at   ~8X~%" syscall-table)
-          (format 0 "  SYSCALL 102      ~8X~%" syscall-102-handler)
-          (format 0 "  SYSCALL 102 data ~8X~%" syscall-102-data)
+            ;; verify all data matches what we expect.
+            (check-kernel-address valid? irq-table #x80014180)
+            (check-kernel-address valid? handler-2 #x80000380)
+            (check-kernel-address valid? handler-3 #x800004c0)
+            (check-kernel-address valid? handler-7 #x80000600)
+            (check-kernel-address valid? exception-table #x80014140)
+            (check-kernel-address valid? exception-handler #x80012ec8)
+            (check-kernel-address valid? level2-vector-1 #x80012f64)
+            (check-kernel-address valid? level2-vector-2 #x80012f64)
+            (check-kernel-address valid? syscall-table #x80013d40)
+            (check-kernel-address valid? syscall-102-handler #x80000a80)
+            (check-kernel-address valid? syscall-102-data #x80000aa0)
+            (unless valid?
+              (kernel-version-error))
 
-          ;; verify all data matches what we expect.
-          (check-kernel-address valid? irq-table #x80014180)
-          (check-kernel-address valid? handler-2 #x80000380)
-          (check-kernel-address valid? handler-3 #x800004c0)
-          (check-kernel-address valid? handler-7 #x80000600)
-          (check-kernel-address valid? exception-table #x80014140)
-          (check-kernel-address valid? exception-handler #x80012ec8)
-          (check-kernel-address valid? level2-vector-1 #x80012f64)
-          (check-kernel-address valid? level2-vector-2 #x80012f64)
-          (check-kernel-address valid? syscall-table #x80013d40)
-          (check-kernel-address valid? syscall-102-handler #x80000a80)
-          (check-kernel-address valid? syscall-102-data #x80000aa0)
-          (unless valid?
-            (kernel-version-error))
-
-          ;; Also check that the area used by the debug code is still free.
-          (dotimes (i 128)
-            (let ((word (kernel-read 0 (+ #x80030000 (ash i 2)))))
-              (unless (zero? (logand word #xffffffff))
-                (set! valid? #f))))
-          (unless valid?
-            (kernel-version-error
-             (format 0 "                (Previously unused area now has data)                 ~%")))
-          (format 0 "Unused area OK~%")))))
+            ;; Also check that the area used by the debug code is still free.
+            (dotimes (i 128)
+              (let ((word (kernel-read 0 (+ #x80030000 (ash i 2)))))
+                (unless (zero? (logand word #xffffffff))
+                  (set! valid? #f))))
+            (unless valid?
+              (kernel-version-error
+               (format 0 "                (Previously unused area now has data)                 ~%")))
+            (format 0 "Unused area OK~%"))))))
   (none))
 
 ;;;;; Exception handlers
