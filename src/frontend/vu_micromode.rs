@@ -20,13 +20,19 @@ impl Unit {
     }
 }
 
+enum LabelRef {
+    Branch,
+    Address,
+}
+
 struct Program {
     origin: u32,
     unit: Unit,
     words: Vec<u32>,
     registers: BTreeMap<Symbol, Register>,
     labels: BTreeMap<Symbol, u32>,
-    branches: Vec<(usize, Object)>,
+    fixups: Vec<(usize, Object, LabelRef)>,
+    immediate: bool,
 }
 
 impl FileCompiler<'_> {
@@ -61,7 +67,8 @@ impl FileCompiler<'_> {
             words: Vec::new(),
             registers: BTreeMap::new(),
             labels: BTreeMap::new(),
-            branches: Vec::new(),
+            fixups: Vec::new(),
+            immediate: false,
         };
         program.body(self, args)?;
         let bytes = program.finish(form)?;
@@ -115,7 +122,9 @@ impl Program {
                         let word = if self.words.len() % 2 == 0 {
                             self.lower(c, op, args)?
                         } else {
-                            self.upper(c, op, args)?
+                            let upper = self.upper(c, op, args)?;
+                            // Loading I occupies the lower slot and sets bit 31 of the upper word.
+                            upper | (u32::from(std::mem::take(&mut self.immediate)) << 31)
                         };
                         self.words.push(word);
                         Ok(())
@@ -151,14 +160,20 @@ impl Program {
         if length == 0 || self.origin + qlength * 2 > self.unit.capacity() {
             return Err(form.err("invalid VU program size or origin"));
         }
-        for &(index, target) in &self.branches {
+        for (index, target, kind) in &self.fixups {
+            let index = *index;
             let pc = self
                 .labels
                 .get(&target.sym_e()?)
                 .ok_or_else(|| target.err("unknown VU label"))?;
-            let next = self.origin + index as u32 / 2 + 1;
-            // Branch offsets are relative to the next pair. The micro PC wraps.
-            self.words[index] |= pc.wrapping_sub(next) & 0x7ff;
+            self.words[index] |= match kind {
+                LabelRef::Address => *pc,
+                LabelRef::Branch => {
+                    // Branch offsets are relative to the next pair. The micro PC wraps.
+                    let next = self.origin + index as u32 / 2 + 1;
+                    pc.wrapping_sub(next) & 0x7ff
+                }
+            };
         }
         // Only the DMA count rounds up. Constants can follow an odd number of pairs.
         let mut bytes = Vec::new();
@@ -192,7 +207,8 @@ impl Program {
 
     fn branch(&mut self, target: Object, bits: u32) -> Result<u32, Error> {
         target.sym_e()?;
-        self.branches.push((self.words.len(), target));
+        self.fixups
+            .push((self.words.len(), target, LabelRef::Branch));
         Ok(bits)
     }
 
@@ -232,6 +248,14 @@ impl Program {
                 if name == sym!("iaddi") {
                     Ok(0x80000032 | regs | signed(c, value, 5)? << 6)
                 } else {
+                    if let Value::Pair(p) = value.value
+                        && heap.pairs.get(p).car.symi_e().ok() == Some(sym!("label&"))
+                    {
+                        let [_, target] = it(value).collect_exact(heap)?;
+                        self.fixups
+                            .push((self.words.len(), target, LabelRef::Address));
+                        return Ok(0x10000000 | regs);
+                    }
                     let n = unsigned(c, value, 15)?;
                     Ok(0x10000000 | regs | (n & 0x7800) << 10 | (n & 0x7ff))
                 }
@@ -256,9 +280,20 @@ impl Program {
                 let code = match test.symi_e()? {
                     sym!("=") => 0x50000000,
                     sym!("!=") => 0x52000000,
-                    _ => return Err(test.err("expected = or != in VU branch")),
+                    sym!("<") => 0x58000000,
+                    sym!(">") => 0x5a000000,
+                    sym!("<=") => 0x5c000000,
+                    sym!(">=") => 0x5e000000,
+                    _ => return Err(test.err("invalid VU branch condition")),
                 };
-                self.branch(target, code | vi(a)? << 16 | vi(b)? << 11)
+                if matches!(test.symi_e()?, sym!("=") | sym!("!=")) {
+                    return self.branch(target, code | vi(a)? << 16 | vi(b)? << 11);
+                }
+                let src = vi(a)?;
+                if c.constant_i64(b)? != 0 {
+                    return Err(b.err("VU ordered branches compare against zero"));
+                }
+                self.branch(target, code | src << 11)
             }
             sym!("bal") => {
                 let [link, target] = args.collect_exact(heap)?;
@@ -283,6 +318,13 @@ impl Program {
             sym!("fmand") => {
                 let [dst, mask] = args.collect_exact(heap)?;
                 Ok(0x34000000 | vi(dst)? << 16 | vi(mask)? << 11)
+            }
+            sym!("erleng") => {
+                let [p, src] = args.collect_exact(heap)?;
+                if self.unit != Unit::Vu1 || p.symi_e()? != sym!("P") {
+                    return Err(op.err("erleng requires VU1 and writes P"));
+                }
+                Ok(0x81c0073f | vf(src)? << 11)
             }
             sym!("sqrt") | sym!("div") => {
                 let q = args.next_e(heap)?;
@@ -321,25 +363,22 @@ impl Program {
                 };
                 Ok(code | regs | signed(c, offset, 11)?)
             }
+            sym!("m") => self.move_reg(c, args),
+            sym!("mr32") => {
+                let dst = vf(args.next_e(heap)?)?;
+                let mask = lower_mask(c, &mut args)?;
+                let [src] = args.collect_exact(heap)?;
+                Ok(0x8000033d | mask | dst << 16 | vf(src)? << 11)
+            }
             sym!("l.q")
             | sym!("s.q")
             | sym!("l.q.post-inc")
             | sym!("s.q.post-inc")
             | sym!("l.q.pre-dec")
-            | sym!("s.q.pre-dec")
-            | sym!("m") => {
+            | sym!("s.q.pre-dec") => {
                 let reg = vf(args.next_e(heap)?)?;
-                let Immediate::LaneMask { x, y, z, w } = c.vu_mask(&mut args)? else {
-                    unreachable!()
-                };
-                let mask =
-                    (u32::from(x) << 3 | u32::from(y) << 2 | u32::from(z) << 1 | u32::from(w))
-                        << 21;
+                let mask = lower_mask(c, &mut args)?;
                 let base = args.next_e(heap)?;
-                if name == sym!("m") {
-                    args.ended_e()?;
-                    return Ok(0x8000033c | mask | reg << 16 | vf(base)? << 11);
-                }
                 let base = vi(base)?;
                 let regs =
                     if matches!(name, sym!("l.q") | sym!("l.q.post-inc") | sym!("l.q.pre-dec")) {
@@ -370,6 +409,40 @@ impl Program {
             }
             _ => Err(op.err("expected a lower VU instruction")),
         }
+    }
+
+    fn move_reg(&mut self, c: &mut FileCompiler, mut args: ListIterator) -> Result<u32, Error> {
+        let heap = &c.goos.heap;
+        let dst = args.next_e(heap)?;
+        if dst.symi_e()? == sym!("I") {
+            let [arg] = args.collect_exact(heap)?;
+            let Some(Constant::Float(n)) = c.fold(arg)?.1.map(|v| v.value) else {
+                return Err(arg.err("expected a float constant for I"));
+            };
+            self.immediate = true;
+            return Ok(n.to_bits());
+        }
+
+        if let Register::Vi(_) = self.register(c, dst)? {
+            let [src, lane] = args.collect_exact(heap)?;
+            let field = vu::component(lane)? as u32;
+            return Ok(0x800003fc | field << 21 | self.vi(c, dst)? << 16 | self.vf(c, src)? << 11);
+        }
+
+        let mask = lower_mask(c, &mut args)?;
+        let [src] = args.collect_exact(heap)?;
+        let code = if src.symi_e()? == sym!("P") {
+            if self.unit != Unit::Vu1 {
+                return Err(src.err("reading P requires VU1"));
+            }
+            0x8000067c
+        } else {
+            match self.register(c, src)? {
+                Register::Vi(_) => 0x800003fd | self.vi(c, src)? << 11,
+                _ => 0x8000033c | self.vf(c, src)? << 11,
+            }
+        };
+        Ok(code | mask | self.vf(c, dst)? << 16)
     }
 
     fn upper(
@@ -438,23 +511,25 @@ impl Program {
                 let d = args.next_e(heap)?;
                 let to_acc = d.symi_e().ok() == Some(sym!("acc"));
                 let dst = if to_acc { acc } else { reg(d)? };
-                let (vector, broadcast, scalar) = math.vu_opcodes(to_acc, op)?;
+                let (vector, broadcast, scalar, immediate) = math.vu_opcodes(to_acc, op)?;
                 let mask = Imm(c.vu_mask(&mut args)?);
                 if matches!(math, AsmMath::Madd | AsmMath::Msub) {
                     expect_acc(args.next_e(heap)?)?;
                 }
                 let lhs = reg(args.next_e(heap)?)?;
-                let rhs = reg(args.next_e(heap)?)?;
-                if matches!(rhs, Operand::Register(Register::Vi(ViReg::Q))) {
+                let rhs = args.next_e(heap)?;
+                if rhs.symi_e()? == sym!("I") {
+                    encode(immediate, &[mask, dst, lhs, Operand::Fixed(FixedKind::I)])?
+                } else if self.register(c, rhs)? == Register::Vi(ViReg::Q) {
                     let code = scalar.ok_or_else(|| op.err("instruction cannot use Q"))?;
                     encode(code, &[mask, dst, lhs, Operand::Fixed(FixedKind::Q)])?
                 } else if let Value::Pair(p) = args.p.value
                     && let Ok(lane) = vu::component(heap.pairs.get(p).car)
                 {
                     args.next_e(heap)?;
-                    encode(broadcast, &[Imm(Immediate::Lane(lane)), mask, dst, lhs, rhs])?
+                    encode(broadcast, &[Imm(Immediate::Lane(lane)), mask, dst, lhs, reg(rhs)?])?
                 } else {
-                    encode(vector, &[mask, dst, lhs, rhs])?
+                    encode(vector, &[mask, dst, lhs, reg(rhs)?])?
                 }
             }
         };
@@ -475,6 +550,14 @@ impl Program {
         }
         Ok(word | flags)
     }
+}
+
+fn lower_mask(c: &FileCompiler, args: &mut ListIterator) -> Result<u32, Error> {
+    let Immediate::LaneMask { x, y, z, w } = c.vu_mask(args)? else {
+        unreachable!()
+    };
+    let mask = u32::from(x) << 3 | u32::from(y) << 2 | u32::from(z) << 1 | u32::from(w);
+    Ok(mask << 21)
 }
 
 fn expect_acc(arg: Object) -> Result<(), Error> {

@@ -1,0 +1,245 @@
+;; MERC draws skinned meshes. Each mesh contains one or more effects.
+;; Fragments in an effect draw in order because they can reuse matrices,
+;; shaders and vertices from earlier fragments.
+;;
+;; Each effect has two parallel streams of variable-length records. The EE
+;; reads the control records to build the DMA chain. VU1 receives the packed
+;; geometry and the joint matrices requested by each record.
+
+;; Mesh whose texture masks we're accumulating during login.
+(define *merc-ctrl-header* (the merc-ctrl-header #f))
+
+(defmethod asize-of ((this merc-fragment))
+  "Size in bytes of the packed geometry, including the fragment header."
+  (* (-> this header mm-quadword-size) (size-of qword)))
+
+(defmacro merc-login-shader (shader)
+  "Accumulate the texture page masks used by this mesh during login."
+  (with-gensyms (texture segment)
+    `(let ((,texture (adgif-shader-login ,shader)))
+       (when ,texture
+         (dotimes (,segment 3)
+           (logior! (-> *merc-ctrl-header* masks ,segment) (-> ,texture masks ,segment)))))))
+
+(defmethod login-adgifs ((this merc-fragment))
+  "Log in the shaders immediately following the floating-point header."
+  (let* ((fp-data (merc-fragment-fp-data this))
+         (shader (the adgif-shader (&+ fp-data (size-of merc-fp-header)))))
+    (dotimes (i (-> fp-data shader-cnt))
+      (merc-login-shader shader)
+      (&+! shader (size-of adgif-shader))))
+  this)
+
+(defmethod asize-of ((this merc-fragment-control))
+  "Size of the control record, including one destination per matrix transfer."
+  (+ (* (-> this mat-xfer-count) (size-of merc-mat-dest))
+     (size-of merc-fragment-control)))
+
+(defmethod inspect ((this merc-fragment-control))
+  "Print the packed section sizes and matrix destinations."
+  (declare (segment debug))
+  (format #t "[~8x] ~A~%" this 'merc-fragment-control)
+  (format #t "~Tunsigned-four-count: ~D~%" (-> this unsigned-four-count))
+  (format #t "~Tlump-four-count: ~D~%" (-> this lump-four-count))
+  (format #t "~Tfp-qwc: ~D~%" (-> this fp-qwc))
+  (format #t "~Tmat-xfer-count: ~D~%" (-> this mat-xfer-count))
+  (dotimes (i (-> this mat-xfer-count))
+    (format #t "~Tmat-dest-data[~d]:~%" i)
+    (format #t "~T~Tmatrix-number: ~D~%" (-> this mat-dest-data i matrix-number))
+    (format #t "~T~Tmatrix-dest: ~D~%" (-> this mat-dest-data i matrix-dest)))
+  this)
+
+(defmethod login-adgifs ((this merc-effect))
+  "Log in the optional attached shader and the shaders in each fragment."
+  (let ((extra (-> this extra-info)))
+    (when (nonzero? extra)
+      (when (nonzero? (-> extra shader-offset))
+        (merc-login-shader
+         (the adgif-shader (&+ extra (* (-> extra shader-offset) (size-of qword))))))))
+
+  (let ((control (-> this frag-ctrl))
+        (geometry (-> this frag-geo)))
+    (dotimes (i (-> this frag-count))
+      (let ((control-size (asize-of control))
+            (geometry-size (asize-of geometry)))
+        (login-adgifs geometry)
+        (&+! geometry geometry-size)
+        (&+! control control-size))))
+  this)
+
+(defmethod inspect ((this merc-ctrl))
+  "Print the mesh header and each effect."
+  (declare (segment debug))
+  (format #t "[~8x] ~A~%" this (-> this type))
+  (format #t "~Tname: ~A~%" (-> this name))
+  (format #t "~Tlength: ~D~%" (-> this length))
+  (format #t "~Tnum-joints: ~D~%" (-> this num-joints))
+  (format #t "~Textra: ~A~%" (-> this extra))
+  (inspect (-> this header))
+  (dotimes (i (-> this header effect-count))
+    (inspect (-> this effect i)))
+  this)
+
+(defmethod mem-usage ((this merc-ctrl) (usage memory-usage-block) (flags mem-usage-flags))
+  "Account for the mesh, fragment streams and optional blend shapes."
+  (declare (segment debug))
+  (when (-> this extra)
+    (mem-usage (-> this extra) usage flags))
+
+  ;; Round the unsigned and lump sections up to whole quadwords separately.
+  ;; Both counts are in words. The floating-point section is already in quadwords.
+  (let* ((base-size (size-of art-element))
+         (mesh-size (+ (* (-> this header effect-count) (size-of merc-effect))
+                       (size-of merc-ctrl-header)
+                       base-size)))
+    (dotimes (i (-> this header effect-count))
+      (let ((control (-> this effect i frag-ctrl)))
+        (dotimes (j (-> this effect i frag-count))
+          (set! mesh-size
+                (+ mesh-size
+                   (* (div-up (-> control unsigned-four-count) 4) (size-of qword))
+                   (* (div-up (-> control lump-four-count) 4) (size-of qword))
+                   (* (-> control fp-qwc) (size-of qword))
+                   (asize-of control)))
+          (&+! control (asize-of control)))))
+    (mem-usage-add! usage merc-ctrl 1 mesh-size))
+
+  ;; Each blend fragment stores one base shape plus the nonzero targets.
+  (let ((blend-size 0))
+    (dotimes (i (-> this header effect-count))
+      (when (nonzero? (-> this effect i blend-frag-count))
+        (let ((control (-> this effect i blend-ctrl)))
+          (dotimes (j (-> this effect i blend-frag-count))
+            (+! blend-size (* (+ (-> control nonzero-index-count) 1) (merc-blend-row-size control)))
+            ;; Two counts followed by one index byte per target.
+            (set! blend-size
+                  (+ blend-size (size-of merc-blend-ctrl) (-> this header blend-target-count)))
+            (&+! control (+ (-> this header blend-target-count) (size-of merc-blend-ctrl)))))))
+    (when (nonzero? blend-size)
+      (mem-usage-add! usage blend-shape 1 blend-size)))
+  this)
+
+(defmethod login ((this merc-ctrl))
+  "Rebuild the texture masks for all effects in this mesh."
+  (set! *merc-ctrl-header* (-> this header))
+  (dotimes (seg 3)
+    (set! (-> *merc-ctrl-header* masks seg) 0))
+  (dotimes (i (-> this header effect-count))
+    (login-adgifs (-> this effect i)))
+  this)
+
+(defun-debug merc-stats-display ((ctrl merc-ctrl))
+  "Print the texture coordinate range and geometry statistics for each effect."
+  (format #t "~30s:" (-> ctrl name))
+  (let ((st-int-scale (-> ctrl header st-int-scale))
+        (st-scale (ash 1 (- 12 (-> ctrl header st-int-scale)))))
+    (format #t " ST ~3D, " st-scale)
+    (cond
+      ((>= st-int-scale 5) (format #t "RANGE ~D+," (/ 128 st-scale)))
+      ((= st-int-scale 4) (format #t "RANGE 0.5+,"))))
+
+  (dotimes (i (-> ctrl header effect-count))
+    (let ((effect (-> ctrl effect i)))
+      (if (nonzero? i) (format #t "~48s " " "))
+      (let ((frag-count (-> effect frag-count))
+            (tri-count (-> effect tri-count))
+            (frags (the float (-> effect frag-count)))
+            (dverts (the float (-> effect dvert-count)))
+            (tris (the float (-> effect tri-count))))
+        (format #t "~3D frags, ~2,,1f dverts/frag "
+                frag-count (/ dverts frags))
+        ;; Each strip has two more draw vertices than triangles.
+        (format #t "(~4D tris, striplen ~2,,2f, ~2,,1f tris/frag)~%"
+                tri-count
+                (/ (* 2.0 tris) (- dverts tris))
+                (/ tris frags))))))
+
+(defun-debug merc-stats ()
+  "Print geometry statistics for all loaded MERC meshes."
+  (dotimes (slot 3)
+    (let* ((level (-> *level* level slot))
+           (groups (-> level art-group)))
+      (when (nonzero? groups)
+        (dotimes (i (-> groups art-group-array length))
+          (let ((group (-> groups art-group-array i)))
+            (dotimes (j (-> group length))
+              (let* ((art (-> group data j))
+                     (merc (if (and (nonzero? art) (type-type? (-> art type) merc-ctrl)) art)))
+                (if merc (merc-stats-display (the merc-ctrl merc))))))))))
+  (none))
+
+(defun merc-vu1-add-vu-function ((packet dma-packet) (program vu-function) (flush-path-3? int))
+  "Append the microprogram upload to the chain and return the next free packet."
+  (let ((src (-> program data))
+        (left (-> program qlength))
+        (origin (-> program origin)))
+    (while (> left 0)
+      ;; MPG counts instructions in a byte. Each quadword holds two.
+      (let ((qwc (min 127 left)))
+        (set! (-> packet dma)
+              (new 'static 'dma-tag :id (dma-tag-id ref) :addr (the uint src) :qwc qwc))
+        (set! (-> packet vif0)
+              (new 'static 'vif-tag :cmd (if (zero? flush-path-3?)
+                                             (vif-tag-type flushe)
+                                             (vif-tag-type flusha))))
+        (set! (-> packet vif1)
+              (new 'static 'vif-tag :cmd (vif-tag-type mpg) :imm origin :num (* qwc 2)))
+        (&+! packet (size-of dma-packet))
+        (&+! src (* qwc (size-of qword)))
+        (set! left (- left qwc))
+        (+! origin (* qwc 2))))
+    packet))
+
+(defmacro merc-strip-tag (blend)
+  `(new 'static 'gif-tag :pre 1 :nreg 3
+     :prim (new 'static 'gs-prim :prim (gs-prim-type tri-strip) :iip 1 :tme 1 :fge 1 :abe ,blend)))
+
+;; The CNT payload includes a quadword of VIF commands before the low-memory
+;; data and a final quadword containing MSCAL.
+(defconstant MERC_LOW_QWC (/ (size-of merc-vu1-low-mem) (size-of qword)))
+(defconstant MERC_INIT_QWC (+ MERC_LOW_QWC 2))
+
+(defun merc-vu1-initialize-chain ((packet dma-packet))
+  "Upload MERC, set up the VIF double buffers and run the VU1 initialization entry."
+  (let ((upload (merc-vu1-add-vu-function packet merc-vu1-block 1)))
+    (set! (-> upload dma) (new 'static 'dma-tag :id (dma-tag-id cnt) :qwc MERC_INIT_QWC))
+    (set! (-> upload vif0)
+          (new 'static 'vif-tag :cmd (vif-tag-type stcycl)
+               :imm (new 'static 'vif-stcycl-imm :cl 4 :wl 4)))
+    (set! (-> upload vif1) (new 'static 'vif-tag :cmd (vif-tag-type stmod)))
+
+    ;; Alternate between the buffers at MERC_BUFFER_SIZE and zero.
+    (set! (-> (the (pointer vif-tag) upload) 4)
+          (new 'static 'vif-tag :cmd (vif-tag-type base) :imm MERC_BUFFER_SIZE))
+    (set! (-> (the (pointer vif-tag) upload) 5)
+          (new 'static 'vif-tag :cmd (vif-tag-type offset) :imm (logand #xffff (- MERC_BUFFER_SIZE))))
+    (set! (-> (the (pointer vif-tag) upload) 6) 0)
+    (set! (-> (the (pointer vif-tag) upload) 7)
+          (new 'static 'vif-tag :cmd (vif-tag-type unpack-v4-32) :num MERC_LOW_QWC))
+
+    (let ((low (the merc-vu1-low-mem (&+ upload (* 2 (size-of qword))))))
+      (set! (-> low tri-strip-gif dword 0) (merc-strip-tag 0))
+      (set! (-> low tri-strip-gif dword 1) (gs-reg-list st rgbaq xyzf2))
+      ;; The unused end of the register list holds the alpha-blended version of PRIM.
+      (set! (-> low tri-strip-gif word 3) (ash (the uint (merc-strip-tag 1)) -32))
+      (set! (-> low ad-gif dword 0) (new 'static 'gif-tag :nloop 5 :nreg 1))
+      (set! (-> low ad-gif dword 1) (gs-reg-list ad))
+
+      (vector-copy! (-> low hvdf-offset) (-> *math-camera* hvdf-off))
+      (quad-copy! (the pointer (-> low perspective)) (the pointer (-> *math-camera* perspective)) 4)
+      (vector-set! (-> low fog)
+                   (-> *math-camera* pfog0) (-> *math-camera* fog-min) (-> *math-camera* fog-max) 0.0))
+
+    (let ((start (-> (the (inline-array dma-packet) upload) MERC_INIT_QWC)))
+      (set! (-> start dma) (new 'static 'dma-tag :id (dma-tag-id cnt)))
+      (set! (-> start vif0) 0)
+      (set! (-> start vif1)
+            (new 'static 'vif-tag :cmd (vif-tag-type mscal) :imm (label& merc-vu1-block init)))
+      (&+ start (size-of dma-packet)))))
+
+(defun merc-vu1-init-buffer ((bucket vu1-bucket) (test gs-test) (unused int))
+  "Insert the MERC initialization chain and GS test settings into the given bucket."
+  (with-dma-buffer-add-bucket ((buf (-> (calc-frame *display*) global-buf)) bucket)
+    (set! (-> buf base) (the pointer (merc-vu1-initialize-chain (the dma-packet (-> buf base)))))
+    (dma-buffer-add-gs-set buf :test-1 test))
+  (none))

@@ -17,9 +17,9 @@ mod tests;
 
 /// User-provided register allocation preference order.
 pub struct RegBank {
-    gpr_temp: Vec<ee::Register>,
+    gpr_order: Vec<ee::Register>,
     gpr_saved: Vec<ee::Register>,
-    fpr_temp: Vec<ee::Register>,
+    fpr_order: Vec<ee::Register>,
     fpr_saved: Vec<ee::Register>,
 }
 
@@ -51,6 +51,14 @@ pub struct RaInstructionOut {
 pub struct RegisterAllocation {
     pub instructions: Vec<RaInstructionOut>,
     pub saved: u64,
+}
+
+impl RegisterAllocation {
+    pub fn writes(&self, reg: ee::Register) -> bool {
+        self.instructions
+            .iter()
+            .any(|inst| !inst.eliminated && inst.dst.as_ref() == Some(&reg))
+    }
 }
 
 /// Basic block of instructions - a "straight line" of instructions without
@@ -134,21 +142,14 @@ impl RegisterAllocator {
             a.iter().map(|x| hw(x).unwrap()).collect()
         }
 
-        let gpr_temp = to_hw(&bank.gpr_temp);
-        let gpr_saved = to_hw(&bank.gpr_saved);
-        let fpr_temp = to_hw(&bank.fpr_temp);
-        let fpr_saved = to_hw(&bank.fpr_saved);
-
-        // allocate temps before saved always
-        let gpr_alloc_order = [gpr_temp.as_slice(), gpr_saved.as_slice()].concat();
-        let fpr_alloc_order = [fpr_temp.as_slice(), fpr_saved.as_slice()].concat();
+        let gpr_alloc_order = to_hw(&bank.gpr_order);
+        let fpr_alloc_order = to_hw(&bank.fpr_order);
         let gpr_pool = regs_mask(gpr_alloc_order.as_slice());
         let fpr_pool = regs_mask(fpr_alloc_order.as_slice());
 
-        // The epilogue is emitted after allocation. Conservatively keep ra
-        // and fp live even for frames that will restore them from the stack.
+        // The prologue saves ra if allocation assigns it to a temporary.
         use ee::Gpr as G;
-        let exit_live = regs_mask(&[G::S6, G::S7, G::SP, G::FP, G::RA].map(hwgpr));
+        let exit_live = regs_mask(&[G::S6, G::S7, G::SP, G::FP].map(hwgpr));
         let call_clobbers = default_call_clobbers();
         let mut inputs = exit_live & !call_clobbers;
         let mut call_inputs = vec![inputs];
@@ -163,7 +164,7 @@ impl RegisterAllocator {
             gpr_pool,
             fpr_pool,
             call_clobbers,
-            saved: regs_mask(&gpr_saved) | regs_mask(&fpr_saved),
+            saved: regs_mask(&to_hw(&bank.gpr_saved)) | regs_mask(&to_hw(&bank.fpr_saved)),
             exit_live,
             call_inputs,
         }
@@ -196,12 +197,12 @@ fn gpr_temps() -> impl Iterator<Item = ee::Gpr> {
     [G::V1]
         .into_iter()
         .chain(ir::ARG_REGS)
-        .chain([G::T4, G::T5, G::T6, G::T7, G::T8, G::T9, G::V0])
+        .chain([G::T4, G::T5, G::T6, G::T7, G::T8, G::T9, G::RA])
 }
 
 fn default_call_clobbers() -> u64 {
     let gprs = gpr_temps()
-        .chain([ee::Gpr::RA])
+        .chain([ee::Gpr::V0])
         .fold(0u64, |mask, reg| mask | hwgpr(reg).mask());
     let saved = ir::SAVED_FPRS
         .into_iter()
@@ -215,9 +216,10 @@ pub fn default_regmap() -> RegBank {
     const GPR_SAVED: [G; 7] = [G::GP, G::S5, G::S4, G::S3, G::S2, G::S1, G::S0];
 
     RegBank {
-        gpr_temp: gpr_temps().map(gprr).collect(),
+        // Use the return register last. Calls clobber both ra and v0.
+        gpr_order: gpr_temps().chain(GPR_SAVED).chain([G::V0]).map(gprr).collect(),
         gpr_saved: GPR_SAVED.map(gprr).to_vec(),
-        fpr_temp: (0..20).map(|x| fprr(x as u8)).collect(),
+        fpr_order: (0..20).chain(ir::SAVED_FPRS.into_iter().rev()).map(fprr).collect(),
         fpr_saved: ir::SAVED_FPRS.into_iter().rev().map(fprr).collect(),
     }
 }

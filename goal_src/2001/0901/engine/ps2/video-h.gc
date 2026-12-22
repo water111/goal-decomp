@@ -21,6 +21,7 @@
 (defconstant SCREEN_PAGES_WIDE (/ SCREEN_SX PSMCT32_PAGE_WIDTH))
 
 (defconstant NTSC_FRAMES_PER_SECOND 60.0)
+(defconstant PAL_FRAMES_PER_SECOND 50.0)
 
 ;; Height of the screen (in half-height frames) for NTSC and PAL.
 (defconstant NTSC_SCREEN_SY 224)

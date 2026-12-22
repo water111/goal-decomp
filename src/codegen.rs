@@ -460,11 +460,12 @@ impl StackFrame {
     const GPR_SIZE: u32 = 16;
     const FPR_SIZE: u32 = 4;
 
-    fn new(function: &Function, saved: u64) -> Result<Self, String> {
+    fn new(function: &Function, allocated: &RegisterAllocation) -> Result<Self, String> {
         if function.asm {
             return Ok(Self::default());
         }
-        let save_ra = function.interrupt || function.code.iter().any(Ir::is_call);
+        let saved = allocated.saved;
+        let save_ra = function.interrupt || allocated.writes(gprr(Gpr::RA));
         let save_fp = function
             .code
             .iter()
@@ -723,12 +724,8 @@ impl Codegen {
                 MemoryLayout::Float => MemoryLayout::Float,
             };
             let slot = function.new_stack_slot(layout);
-            // A spilled GPR occupies a full quadword even for a float stored with SWC1.
-            let storage = match reg.kind {
-                RegKind::Gpr => MemoryLayout::QUADWORD,
-                RegKind::Fpr => layout,
-            };
-            function.place_stack_slot_as(slot, storage)?;
+            // Each spill occupies a quadword, even when SWC1 only writes one word.
+            function.place_stack_slot_as(slot, MemoryLayout::QUADWORD)?;
             slots.push(slot);
         }
         let mut positions = Vec::with_capacity(function.code.len() + 1);
@@ -777,16 +774,9 @@ impl Codegen {
                     continue;
                 }
 
-                // Other operands come through a GPR even for float instructions.
-                let mut reg = function.new_reg(VRegDef { kind: RegKind::Gpr, ..def });
-                let load = place.access(place.layout.load_op(RegKind::Gpr)?, IrReg::VReg(reg));
+                let reg = function.new_reg(def);
+                let load = place.access(place.layout.load_op(def.kind)?, IrReg::VReg(reg));
                 emit(function, &mut instructions, load)?;
-                if def.kind == RegKind::Fpr {
-                    let tmp = function.new_reg(def);
-                    let copy = Ir::copy(IrReg::VReg(tmp), IrReg::VReg(reg));
-                    emit(function, &mut instructions, copy)?;
-                    reg = tmp;
-                }
                 for operand in info.src.iter_mut() {
                     if *operand == IrReg::VReg(src) {
                         *operand = IrReg::VReg(reg);
@@ -841,14 +831,11 @@ impl Codegen {
             eprintln!("; {}", function.name.map_or("(top level)", |name| seg.st.lookup(name)));
         }
         let allocated = self.allocate(function, dump)?;
-        let frame = StackFrame::new(function, allocated.saved)?;
+        let frame = StackFrame::new(function, &allocated)?;
 
         // GOAL gp is the MIPS fp register.
         if function.no_gp {
-            let writes_gp = allocated
-                .instructions
-                .iter()
-                .any(|inst| !inst.eliminated && matches!(inst.dst, Some(Register::Gpr(Gpr::FP))));
+            let writes_gp = allocated.writes(gprr(Gpr::FP));
             if frame.save_fp || frame.s7_slot.is_some() || writes_gp {
                 return Err("function declared no-gp would overwrite gp".into());
             }

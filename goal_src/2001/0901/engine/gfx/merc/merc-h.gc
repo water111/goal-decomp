@@ -45,9 +45,9 @@
 (deftype merc-fragment (structure)
   ((header merc-byte-header :inline #t)
    (rest   uint8 1))
-  (:documentation "A MERC VU fragment.")
+  (:documentation "Packed geometry and shaders for one VU1 upload.")
   (:methods
-    (defmethod login-adgifs ((this _type_)) none)))
+    (defmethod login-adgifs ((this _type_)) _type_)))
 
 (deftype merc-vtx (structure)
   ((mat-0 uint8)
@@ -76,19 +76,19 @@
    (kick-info-step   uint8)
    (hword-cnt        uint8))
   (:documentation
-   "header for fp data within a fragment. Is included in fp data. adgifs come right after
-    the header"))
+   "Position offsets and draw parameters for one fragment. The shader-cnt ADGIF
+    records follow this header immediately."))
 
 (defun merc-fragment-fp-data ((fragment merc-fragment))
   "Return the floating-point header inside fragment."
   (the merc-fp-header
-       (+ (the uint fragment) (* (-> fragment header mm-quadword-fp-off) (size-of qword)))))
+       (&+ fragment (* (-> fragment header mm-quadword-fp-off) (size-of qword)))))
 
 (deftype merc-mat-dest (structure)
   ((matrix-number uint8)
    (matrix-dest   uint8))
   (:pad-inline-arrays #f)
-  (:documentation "a description of a matrix upload to merc"))
+  (:documentation "Joint matrix index and destination slot in VU1 memory."))
 
 (deftype merc-fragment-control (structure)
   ((unsigned-four-count uint8)
@@ -97,19 +97,22 @@
    (mat-xfer-count      uint8)
    (mat-dest-data       merc-mat-dest :inline #t 0))
   (:documentation
-   "some info about a merc fragment that will stay on the EE. the merc-effect contains a
-    ref to one of these this is all the information needed to generate merc upload dma
-    (counts/sizes)"))
+   "The EE uses the three section sizes and the matrix transfer list to build the DMA
+    chain for one fragment. The control record stays in main memory."))
 
 (deftype merc-blend-data (structure)
   ((int8-data int8 0))
-  (:documentation "packed blend shape data"))
+  (:documentation "Base positions and normals followed by signed deltas for each stored target."))
 
 (deftype merc-blend-ctrl (structure)
   ((blend-vtx-count     uint8)
    (nonzero-index-count uint8)
    (bt-index            uint8 0))
-  (:documentation "info needed to set up blend shapes"))
+  (:documentation "Vertex count and target index table for one blend fragment."))
+
+(defmacro merc-blend-row-size (control)
+  "Bytes per shape, including padding. Each vertex has three normal and three position bytes."
+  `(logand (+ (* (the uint 6) (-> ,control blend-vtx-count)) 15) #xfff0))
 
 (deftype mei-envmap-tint (structure)
   ((fade0 float)
@@ -128,14 +131,14 @@
    (cached-time  uint8)
    (time-delta   uint8)
    (dummy        uint8 7))
-  (:documentation "info for texture scrolling \"extra\""))
+  (:documentation "Texture scroll direction, rate and distance limit."))
 
 (deftype mei-ripple (structure)
   ((x-base    float)
    (z-base    float)
    (grid-size float)
    (angle     float))
-  (:documentation "info for ripple effect \"extra\""))
+  (:documentation "Origin, spacing and orientation of the ripple grid."))
 
 (deftype merc-extra-info (structure)
   ((envmap-tint-offset    uint8)
@@ -143,7 +146,7 @@
    (texture-scroll-offset uint8)
    (ripple-offset         uint8)
    (dummy                 uint8 12))
-  (:documentation "locations of the \"extra\"s."))
+  (:documentation "Quadword offsets from this header to optional effect data. Zero means absent."))
 
 (deftype merc-effect (structure)
   ((frag-geo         merc-fragment)
@@ -160,9 +163,9 @@
    (envmap-usage     uint8)
    (extra-info       merc-extra-info))
   (:documentation
-   "a collection of fragments that must be sent all together. and their extra effects.")
+   "An ordered group of fragments sharing VU1 state, with optional blend shapes and shaders.")
   (:methods
-    (defmethod login-adgifs ((this _type_)) none)))
+    (defmethod login-adgifs ((this _type_)) _type_)))
 
 (deftype merc-ctrl-header (structure)
   ((xyz-scale              float :print-as hex)
@@ -214,7 +217,8 @@
 (deftype merc-ctrl (art-element)
   ((num-joints int32 :overlay-at (-> pad 0))
    (header     merc-ctrl-header :inline #t)
-   (effect     merc-effect 0 :inline #t)))
+   (effect     merc-effect 0 :inline #t))
+  (:documentation "A skinned mesh, with one entry per effect following the shared header."))
 
 (deftype merc-vu1-low-mem (structure)
   ((tri-strip-gif qword :inline #t)

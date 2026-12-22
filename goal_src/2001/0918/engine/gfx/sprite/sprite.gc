@@ -1,3 +1,117 @@
+;; A VIF upload contains up to 48 sprites. VU1 builds a separate GIF packet
+;; for each sprite it draws. Each packet sets up the shader with five A+D
+;; writes, then draws one textured triangle fan. A quad makes two triangles.
+;; Rejected sprites consume input but never kick a packet.
+;;
+;; VU1 data memory, in quadwords
+;;
+;;      0..399    input batch A
+;;    400..799    input batch B
+;;    800..849    GIF packet A
+;;    850..899    GIF packet B
+;;    900..903    camera or HUD matrix
+;;    904..979    screen offsets (HVDF)
+;;    980..1020   corners, texture coordinates, GIF tags and frame constants
+;;
+;; TOP alternates between 0 and 400 per batch. The two GIF buffers alternate
+;; independently, once per xgkick, so VU1 can assemble the next fan while
+;; the GIF reads the last one. The shader array always starts at TOP+145,
+;; even when the batch contains fewer than 48 sprites.
+;;
+;; Clipping uses the math camera's guard band. At the default settings the
+;; X and Y limits are four times the visible half-width and half-height.
+;; The GS scissor handles the visible screen edges. Multiplying by hmge-scale
+;; puts the guard planes and depth planes at +/-w for the VU clip test.
+;;
+;; Both 2D paths test just the center against all six planes, then build
+;; the quad in screen space. A large sprite can disappear all at once when
+;; its center crosses a plane. The 3D path tests all four corners and clips
+;; partially visible fans in place in the vertex area of the GIF packet.
+;;
+;; One batch without the pipeline overlap. World sprites use the camera
+;; matrix and screen sprites use the HUD matrix. Both use texture corners
+;; (0,0), (1,0), (1,1), (0,1) in fan order.
+;;
+;; count = mem[TOP].x
+;; for sprite in 0..count-1:
+;;   first, second, rgba = read 3 quadwords at TOP + 1 + 3*sprite
+;;   shader = read 5 quadwords at TOP + 145 + 5*sprite
+;;   center, sx = first.xyz, first.w
+;;   if rgba.a == 0: continue
+;;
+;;   if world-2d or screen-2d:
+;;     flag, matrix-index, angle, sy = second
+;;     p = (center, 1) * matrix
+;;     h = p * hmge-scale
+;;     if max(abs(h.x), abs(h.y), abs(h.z)) > abs(h.w): continue
+;;
+;;     q = pfog0 / p.w
+;;     offset = hvdf[0] if world-2d else hvdf[matrix-index]
+;;     origin = p.xyz * q + offset.xyz
+;;     fog = clamp(p.w + offset.w, fog-min, fog-max)
+;;     use-fog = world-2d and matrix-index == 0 and fog != fog-max
+;;
+;;     # Fade small sprites according to their projected area before
+;;     # rounding either dimension up to the minimum size.
+;;     width, height = sx * q, sy * q
+;;     rgba.a *= min(1, width * height * inv-area)
+;;     width  = max(width,  min-scale)
+;;     height = max(height, min-scale)
+;;     if world-2d:
+;;       width  = min(width,  max-scale)
+;;       height = min(height, max-scale)
+;;
+;;     s, c = sincos(angle * DEG_TO_RAD)
+;;     right = width  * (c * basis-x - s * basis-y)
+;;     down  = height * (s * basis-x + c * basis-y)
+;;
+;;     # flag selects the centered corners (0) or the left edge pivot (4).
+;;     write shader and a four-vertex fan tag to gif-base, fog = use-fog
+;;     emit truncate(rgba) once for all four corners
+;;     for i in 0..3:
+;;       x, y = xy-array[flag + i].xy
+;;       xyz = origin + x * right + y * down
+;;       emit st-array[i], truncate(16 * (xyz, fog))
+;;
+;;   if oriented-3d:
+;;     qx, qy, qz, sy = second
+;;     v = (qx, qy, qz)
+;;     rotation = quaternion(v, sqrt(abs(1 - dot(v, v))))
+;;     polygon = []
+;;     for i in 0..3:
+;;       x, _, z = xyz-array[i].xyz
+;;       world = center + rotate(rotation, (x * sx, 0, z * sy))
+;;       p = (world, 1) * matrix
+;;       append (p * hmge-scale, st-array[i], truncate(rgba)) to polygon
+;;
+;;     # Reject on any +Z violation. Otherwise a fully visible quad can
+;;     # go straight to the GS conversion below. Only a partial fan needs
+;;     # the edge loop. Its new vertices share the same fan and shader.
+;;     if any corner has z > abs(w): continue
+;;     for plane in -Z, -Y, +Y, -X, +X:
+;;       if all vertices are outside: discard this sprite
+;;       for each edge from a to b, including the closing edge:
+;;         if a is inside: keep a
+;;         if the edge crosses the plane:
+;;           da, db = signed distances of a and b from the plane
+;;           t = da / (da - db)
+;;           keep lerp(a, b, t) for position, ST and color
+;;       replace polygon with the vertices kept on this pass
+;;
+;;     if polygon is empty: continue
+;;     write shader and a fogged fan tag to gif-base
+;;     # The fixed tag describes four vertices in one loop. The clipped
+;;     # tag describes one ST/RGBAQ/XYZF2 triple and loops once per vertex.
+;;     for clip, st, color in polygon:
+;;       q = 1 / clip.w                 # same as pfog0 / p.w
+;;       p = clip * inv-hmge-scale
+;;       xyz = p.xyz * q + hvdf[0].xyz
+;;       fog = clamp(p.w + hvdf[0].w, fog-min, fog-max)
+;;       emit st * q, truncate(color), truncate(16 * (xyz, fog))
+;;
+;;   xgkick(gif-base)
+;;   gif-base = 850 if gif-base == 800 else 800
+
 ;; Each batch has one header, three quadwords of vertex data per sprite
 ;; and five quadwords of shader data per sprite.
 (defconstant SPRITE_CHUNK_COUNT 48)

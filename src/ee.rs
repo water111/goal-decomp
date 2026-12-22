@@ -2707,6 +2707,7 @@ impl OperandInfo {
             (Kind(K::LaneMask), Imm(Immediate::LaneMask { x, y, z, w })) => {
                 (u32::from(*x) << 3) | (u32::from(*y) << 2) | (u32::from(*z) << 1) | u32::from(*w)
             }
+            (Kind(K::I5), Imm(Immediate::I5(n))) if (-16..16).contains(n) => (*n as u32) & 31,
             (Kind(K::U20), Imm(Immediate::U20(n))) if *n < 1 << 20 => *n,
             (Kind(K::I16), Imm(Immediate::I16(n)))
             | (Kind(K::BranchTarget), Imm(Immediate::BranchTarget(n)))
@@ -2760,7 +2761,7 @@ impl OpcodeTable {
 
     fn decode_immediate(&self, value: u32, info: &ImmediateKind) -> Result<Immediate, String> {
         match info {
-            ImmediateKind::I5 => Ok(Immediate::I5(value as i8)),
+            ImmediateKind::I5 => Ok(Immediate::I5((value as i8) << 3 >> 3)),
             ImmediateKind::I16 => Ok(Immediate::I16(value as i16)),
             ImmediateKind::AddrOffsetI16 => Ok(Immediate::AddrOffsetI16(value as i16)),
             ImmediateKind::U16 => Ok(Immediate::U16(value as u16)),

@@ -186,4 +186,8 @@
   ("sprite-distort" "sprite")
   ("debug-sphere" "debug-h" "trigonometry" "vector-h")
   ("debug" "debug-sphere" "display" "math-camera" "geometry" "matrix" "vector" "lights-h"
-           "drawable-group-h" "bsp-h" "cam-debug-h" "main-h"))
+           "drawable-group-h" "bsp-h" "cam-debug-h" "main-h")
+  ("merc-vu1" "merc-h" "lights-h" "gs")
+  ("merc-blend-shape" "merc-h" "generic-merc-h" "process-drawable-h" "display-h")
+  ("merc" "merc-vu1" "res-h" "texture" "math-camera" "memory-usage-h")
+  ("ripple" "generic-merc-h" "process-drawable-h" "settings-h" "quaternion" "trigonometry" "debug-h"))

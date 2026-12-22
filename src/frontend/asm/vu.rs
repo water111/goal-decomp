@@ -68,21 +68,23 @@ impl AsmMath {
         self,
         acc: bool,
         form: Object,
-    ) -> Result<(Opcode, Opcode, Option<Opcode>), Error> {
-        use AsmMath::*;
+    ) -> Result<(Opcode, Opcode, Option<Opcode>, Opcode), Error> {
+        use AsmMath::{Add, Madd, Max, Min, Msub, Mul, Sub};
+        use Opcode::*;
+        // Vector, broadcast, Q and I forms.
         Ok(match (self, acc) {
-            (Add, false) => (Opcode::Vadd, Opcode::Vaddbc, Some(Opcode::Vaddq)),
-            (Sub, false) => (Opcode::Vsub, Opcode::Vsubbc, Some(Opcode::Vsubq)),
-            (Mul, false) => (Opcode::Vmul, Opcode::Vmulbc, Some(Opcode::Vmulq)),
-            (Madd, false) => (Opcode::Vmadd, Opcode::Vmaddbc, Some(Opcode::Vmaddq)),
-            (Msub, false) => (Opcode::Vmsub, Opcode::Vmsubbc, Some(Opcode::Vmsubq)),
-            (Min, false) => (Opcode::Vmini, Opcode::Vminibc, None),
-            (Max, false) => (Opcode::Vmax, Opcode::Vmaxbc, None),
-            (Add, true) => (Opcode::Vadda, Opcode::Vaddabc, Some(Opcode::Vaddaq)),
-            (Sub, true) => (Opcode::Vsuba, Opcode::Vsubabc, Some(Opcode::Vsubaq)),
-            (Mul, true) => (Opcode::Vmula, Opcode::Vmulabc, Some(Opcode::Vmulaq)),
-            (Madd, true) => (Opcode::Vmadda, Opcode::Vmaddabc, Some(Opcode::Vmaddaq)),
-            (Msub, true) => (Opcode::Vmsuba, Opcode::Vmsubabc, Some(Opcode::Vmsubaq)),
+            (Add, false) => (Vadd, Vaddbc, Some(Vaddq), Vaddi),
+            (Sub, false) => (Vsub, Vsubbc, Some(Vsubq), Vsubi),
+            (Mul, false) => (Vmul, Vmulbc, Some(Vmulq), Vmuli),
+            (Madd, false) => (Vmadd, Vmaddbc, Some(Vmaddq), Vmaddi),
+            (Msub, false) => (Vmsub, Vmsubbc, Some(Vmsubq), Vmsubi),
+            (Min, false) => (Vmini, Vminibc, None, Vminii),
+            (Max, false) => (Vmax, Vmaxbc, None, Vmaxi),
+            (Add, true) => (Vadda, Vaddabc, Some(Vaddaq), Vaddai),
+            (Sub, true) => (Vsuba, Vsubabc, Some(Vsubaq), Vsubai),
+            (Mul, true) => (Vmula, Vmulabc, Some(Vmulaq), Vmulai),
+            (Madd, true) => (Vmadda, Vmaddabc, Some(Vmaddaq), Vmaddai),
+            (Msub, true) => (Vmsuba, Vmsubabc, Some(Vmsubaq), Vmsubai),
             (Min | Max, true) => return Err(form.err("min.vf and max.vf cannot write acc")),
         })
     }
@@ -177,7 +179,7 @@ impl FileCompiler<'_> {
         use AsmMath::*;
         use Destination::*;
 
-        let (vector, broadcast, scalar_q) = op.vu_opcodes(matches!(dst, Acc), form)?;
+        let (vector, broadcast, scalar_q, _) = op.vu_opcodes(matches!(dst, Acc), form)?;
         let dst = match dst {
             Vf(reg) => vf(reg),
             Acc => fixed(FixedKind::Acc),
