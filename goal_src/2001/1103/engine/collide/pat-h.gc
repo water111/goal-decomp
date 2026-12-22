@@ -1,0 +1,118 @@
+(defenum pat-material
+  (stone
+   ice
+   quicksand
+   waterbottom
+   tar
+   sand
+   wood
+   grass
+   pcmetal
+   snow
+   deepsnow
+   hotcoals
+   lava
+   crwood
+   gravel
+   dirt
+   metal
+   straw
+   tube
+   swamp
+   stopproj
+   rotate
+   neutral)
+  :type uint8)
+
+(defenum pat-mode
+  (ground
+   wall
+   obstacle)
+  :type uint8)
+
+(defenum pat-event
+  (none
+   deadly
+   endlessfall
+   burn
+   deadlyup
+   burnup
+   melt)
+  :type uint8)
+
+(deftype pat-surface (uint32)
+  ((skip          uint8 :offset 0 :size 3) ;; combined collision-query skip mask
+   (mode          pat-mode :offset 3 :size 3)
+   (material      pat-material :offset 6 :size 6)
+   (camera        uint8 :offset 12 :size 2) ;; combined camera-query flags
+   (event         pat-event :offset 14 :size 6)
+   (noentity      uint8 :offset 0 :size 1) ;; exclude from entity collision queries
+   (nocamera      uint8 :offset 1 :size 1) ;; exclude from camera collision queries
+   (noedge        uint8 :offset 2 :size 1) ;; exclude from edge queries
+   (nolineofsight uint8 :offset 12 :size 1))
+  (:inspector #t)
+  (:documentation "Collision response, material, and query flags for a mesh triangle."))
+
+(defun-debug pat-material->string ((pat pat-surface))
+  "Return pat's material name, or *unknown* when its packed value is outside
+   pat-material."
+  (enum->string pat-material (-> pat material)))
+
+(defun-debug pat-mode->string ((pat pat-surface))
+  "Return pat's collision-mode name, or *unknown* when its packed value is outside
+   pat-mode."
+  (enum->string pat-mode (-> pat mode)))
+
+(defun-debug pat-event->string ((pat pat-surface))
+  "Return pat's contact-event name, or *unknown* when its packed value is outside
+   pat-event."
+  (enum->string pat-event (-> pat event)))
+
+;; Debug names, wall thresholds, and colors indexed by the raw PAT mode. Entry 3
+;; is pole even though pat-mode itself declares only values 0 through 2.
+(deftype pat-mode-info (structure)
+  ((name         string)
+   (wall-angle   float)
+   (color        rgba)
+   (hilite-color rgba))
+  (:documentation "Display name, wall angle and debug colors for a polygon mode."))
+
+(define *pat-mode-info*
+  (new 'static
+        'inline-array
+        pat-mode-info
+        4
+        (new 'static
+              'pat-mode-info
+              :name "ground"
+              :wall-angle 0.2
+              :color
+              (new 'static 'rgba :r #x7f :a #x40)
+              :hilite-color
+              (new 'static 'rgba :r #xff :a #x80))
+        (new 'static
+              'pat-mode-info
+              :name "wall"
+              :wall-angle 2.0
+              :color
+              (new 'static 'rgba :b #x7f :a #x40)
+              :hilite-color
+              (new 'static 'rgba :b #xff :a #x80))
+        (new 'static
+              'pat-mode-info
+              :name "obstacle"
+              :wall-angle 0.82
+              :color
+              (new 'static 'rgba :r #x7f :b #x7f :a #x40)
+              :hilite-color
+              (new 'static 'rgba :r #xff :b #xff :a #x80))
+        (new 'static
+              'pat-mode-info
+              :name "pole"
+              :wall-angle 2.0
+              :color
+              (new 'static 'rgba :r #x7f :g #x7f :a #x40)
+              :hilite-color
+              (new 'static 'rgba :r #xff :g #xff :a #x80))))
+
+(none)

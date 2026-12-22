@@ -1,0 +1,199 @@
+;; The shadow renderer constructs shadow volume meshes on the CPU before rendering
+;; them on the VU1.
+;; The bones system builds DMA chains that gather the data needed to
+;; compute shadow volumes from a mesh. This renderer receives that,
+;; builds the shadow volumes, and adds to the VU1 rendering chain
+;; for the extruded shadow mesh drawing.
+
+(defenum shadow-flags
+  (camera-cull        ;; cull when the camera is behind the bottom plane
+   disable-fade       ;; ignore fade distance
+   world-space-planes ;; otherwise plane heights are relative to center.y
+   scissor-top        ;; clip the volume against top-plane
+   shdf04             ;; TODO: name
+   disable-draw)      ;; skip this shadow
+  :bit-list #t
+  :type int32)
+
+(deftype shadow-settings (structure)
+  ((center        vector :inline #t)
+   (flags         shadow-flags :overlay-at (-> center w))
+   (shadow-dir    vector :inline #t)
+   (dist-to-locus float :overlay-at (-> shadow-dir w))
+   (bot-plane     plane :inline #t)
+   (top-plane     plane :inline #t)
+   (fade-dist     float)
+   (fade-start    float)
+   (dummy-2       int32)
+   (dummy-3       int32))
+  (:documentation "Projection direction, clipping planes and fade distances for one shadow."))
+
+(deftype shadow-control (basic)
+  ((settings shadow-settings :inline #t))
+  (:documentation "Settings for a shadow cast by an animated mesh.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (bottom float) (top float)
+                    (distance float) (flags shadow-flags) (fade-dist float)) _type_)
+    (defmethod enable! ((this _type_)) none)
+    (defmethod disable! ((this _type_)) none)
+    (defmethod set-top-plane ((this _type_) (y float)) none)
+    (defmethod set-bottom-plane ((this _type_) (y float)) none)
+    (defmethod initialize! ((this _type_) (bottom float) (top float) (distance float)) none)
+    (defmethod update-direction-from-time-of-day ((this _type_)) none)
+    (defmethod collide-to-find-planes ((this _type_) (pos vector) (radius float)
+                                       (bottom float) (top float)) none)))
+
+(defmethod enable! ((this shadow-control))
+  (declare (inline))
+  (logclear! (-> this settings flags) (shadow-flags disable-draw))
+  (none))
+
+(defmethod disable! ((this shadow-control))
+  (declare (inline))
+  (logior! (-> this settings flags) (shadow-flags disable-draw))
+  (none))
+
+(defmethod set-bottom-plane ((this shadow-control) (y float))
+  "Set the horizontal bottom clipping plane to the given Y coordinate."
+  (declare (inline))
+  (set! (-> this settings bot-plane d) (- y))
+  (none))
+
+(defmethod set-top-plane ((this shadow-control) (y float))
+  "Set the horizontal top clipping plane to the given Y coordinate."
+  (declare (inline))
+  (set! (-> this settings top-plane d) (- y))
+  (none))
+
+(deftype shadow-data (structure)
+  ((texoffset           vector :inline #t)
+   (texscale            vector :inline #t)
+   (clrs                vector 2 :inline #t)
+   (dma-unpack-template dma-packet :inline #t)
+   (dma-cnt             dma-tag)
+   (vif-nop             vif-tag)
+   (vif-unpack-v4-8     vif-tag)
+   (pdc                 basic)
+   (dist                float)
+   (oddeven             uint8)
+   (waits               uint32))
+  (:documentation "shadow renderer state."))
+
+(deftype shadow-work (structure)
+  ((shadow-data shadow-data :inline #t)
+   (inbuf       uint128 600))
+  (:documentation
+   "Input buffer for shadow settings, geometry and bone matrices."))
+
+(deftype shadow-run (structure)
+  ((first dma-packet :print-as hex)
+   (next  (pointer dma-packet) :print-as hex))
+  (:documentation
+   "linked list of bones DMA data for all the shadows to draw in a
+    foreground engine.")
+  (:align-inline #f))
+
+(deftype shadow-queue (structure)
+  ((num-runs uint32)
+   (cur-run  uint32)
+   (run      shadow-run 15 :inline #t))
+  (:documentation "queue of things to draw shadows for."))
+
+(defun shadow-queue-append ((queue shadow-queue))
+  "Advance to the next shadow run and return its index."
+  (let ((next-index (+ (-> queue cur-run) 1)))
+    (set! (-> queue cur-run) next-index)
+    next-index))
+
+(defun shadow-queue-reset ((queue shadow-queue))
+  "Select the first shadow run."
+  (set! (-> queue cur-run) 0)
+  (none))
+
+(define *shadow-queue* (new 'global 'shadow-queue))
+
+;; shadow mesh data format
+
+(deftype shadow-vertex (structure)
+  ((x      float)
+   (y      float)
+   (z      float)
+   (weight float))
+  (:documentation "position and skinning weight of a shadow mesh vertex."))
+
+(deftype shadow-matrix-ref (structure)
+  ((joint-0 uint8)
+   (joint-1 uint8))
+  (:documentation "reference to the two bones/joints affecting a vertex."))
+
+;; The original defines shadow-edge twice, first with 16-bit indices.
+(deftype shadow-edge (structure)
+  ((ind-0 uint16)
+   (ind-1 uint16)
+   (tri-0 uint16)
+   (tri-1 uint16)))
+
+(deftype shadow-tri (structure)
+  ((ind-0 uint8)
+   (ind-1 uint8)
+   (ind-2 uint8)
+   (faces uint8))
+  (:documentation
+   "Triangle's three face vertex indices. The CPU writes
+    the result of the facing test to faces."))
+
+;; The second definition uses byte indices.
+(deftype shadow-edge (structure)
+  ((ind-0 uint8)
+   (ind-1 uint8)
+   (tri-0 uint8)
+   (tri-1 uint8))
+  (:documentation
+   "An edge in the shadow mesh. Vertex and triangle index.
+    For a non-shared edge, tri-1 is #xff."))
+
+(deftype shadow-header (structure)
+  ((qwc-data         uint32)
+   (num-joints       uint32)
+   (num-verts        uint16)
+   (num-twos         uint16)
+   (num-single-tris  uint16)
+   (num-single-edges uint16)
+   (num-double-tris  uint16)
+   (num-double-edges uint16)
+   (ofs-verts        uint32)
+   (ofs-refs         uint32)
+   (ofs-single-tris  uint32)
+   (ofs-single-edges uint32)
+   (ofs-double-tris  uint32)
+   (ofs-double-edges uint32))
+  (:documentation
+   "The packed shadow mesh. Every offset is measured from this header.
+    This has single-weight vertices separated.
+    The single-tris are single sided and the doubles are double-sided.
+    The renderer is able to handle this case."))
+
+(deftype shadow-geo (art-element)
+  ((total-size uint32)
+   (header     shadow-header :inline #t :overlay-at total-size)
+   (rest       uint64 0 :offset 80))
+  (:documentation "Shadow mesh stored in an art group."))
+
+(defmethod new shadow-control ((allocation symbol) (type-to-make type) (bottom float) (top float)
+                               (distance float) (flags shadow-flags) (fade-dist float))
+  "Project the shadow straight down between two horizontal clipping planes."
+  (let ((this (object-new)))
+    (set! (-> this settings flags) flags)
+    (vector-set! (-> this settings shadow-dir) 0.0 -1.0 0.0 distance)
+    (vector-set! (-> this settings bot-plane) 0.0 1.0 0.0 (- bottom))
+    (vector-set! (-> this settings top-plane) 0.0 1.0 0.0 (- top))
+    (set! (-> this settings fade-dist) fade-dist)
+    this))
+
+;; TODO: used?
+(define *shadow* #f)
+(define *shadow-object* #f)
+(define *shadow-debug* #f)
+
+(defun-extern shadow-dma-init ((dma-buf dma-buffer)) none)
+(defun-extern shadow-dma-end ((dma-buf dma-buffer)) none)

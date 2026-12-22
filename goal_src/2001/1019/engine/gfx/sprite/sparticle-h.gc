@@ -1,0 +1,90 @@
+;; The low byte of x stores the tick count. y stores the same count as a float.
+(define *sp-frame-time* (new 'global 'vector))
+(vector-set! *sp-frame-time* (the-as float (logior #x800000 5)) 5.0 1.0 1.0)
+(define *sp-60-hz* #t)
+
+(defenum sp-cpuinfo-flag
+  (die-when-scale-0
+   die-when-color-0
+   die-when-faded
+   glow
+   subtract-blend
+   blend-erase-dest
+   just-launched
+   orbit
+   aux-list
+   write-depth
+   level0
+   level1
+   use-time-of-day-color
+   run-while-paused
+   no-fog
+   (use-global-acc 16)
+   (launch-along-z 17)
+   (left-multiply-quat 18)
+   (right-multiply-quat 19)
+   (set-conerot 20))
+  :bit-list #t
+  :type uint32)
+
+(deftype sparticle-cpuinfo (structure)
+  ((sprite        sprite-vec-data-2d)
+   (adgif         adgif-shader)
+   (radius        float)
+   (omega         float)
+   (vel-sxvel     vector :inline #t)
+   (rot-syvel     vector :inline #t)
+   (fade          rgbaf :inline #t)
+   (acc           vector :inline #t)
+   (rotvel3d      quaternion :inline #t)
+   (vel           vector3s :inline #t :overlay-at (-> vel-sxvel x))
+   (accel         vector3s :inline #t :overlay-at (-> acc x))
+   (scalevelx     float :overlay-at (-> vel-sxvel w))
+   (scalevely     float :overlay-at (-> rot-syvel w))
+   (friction      float)
+   (timer         int32)
+   (flags         sp-cpuinfo-flag)
+   (user-int32    int32)
+   (user-uint32   uint32 :overlay-at user-int32)
+   (user-float    float :overlay-at user-int32)
+   (user-pntr     uint32 :overlay-at user-int32 :print-as hex)
+   (user-sprite   sprite-vec-data-2d :overlay-at user-int32)
+   (func          basic)
+   (next-time     uint32)
+   (next-launcher basic)
+   (cache-alpha   float)
+   (valid         symbol)
+   (key           object)
+   (binding       sparticle-launch-state)
+   (data          uint32 1 :overlay-at omega)
+   (dataf         float 1 :overlay-at omega)
+   (datac         uint8 1 :overlay-at omega))
+  (:documentation
+   "CPU state of a live particle. The CPU field IDs index consecutive words starting at
+    omega."))
+
+(deftype sparticle-launchinfo (structure)
+  ((launchrot  vector :inline #t)
+   (conerot    vector :inline #t)
+   (coneradius float)
+   (rotate-y   float)
+   (data       uint8 1 :overlay-at (-> launchrot x)))
+  (:documentation "Position, rotation and cone parameters for a particle at launch."))
+
+(deftype sparticle-system (basic)
+  ((blocks          int32 2)
+   (length          int32 2)
+   (num-alloc       int32 2)
+   (is-3d           basic)
+   (flags           uint32)
+   (alloc-table     (pointer uint64) :print-as hex)
+   (cpuinfo-table   (inline-array sparticle-cpuinfo) :print-as hex)
+   (vecdata-table   pointer :print-as hex)
+   (adgifdata-table (inline-array adgif-shader) :print-as hex))
+  (:documentation
+   "Pool of billboard or 3D particles. Each alloc-table entry tracks the occupied slots
+    in a block of 64 particles.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (group0-length int) (group1-length int)
+                    (is-3d? symbol) (sprite-memory pointer)
+                    (adgif-memory (inline-array adgif-shader))) _type_)))

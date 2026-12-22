@@ -1,0 +1,3 @@
+(define-perm *cam-layout* symbol #f)
+
+(none)

@@ -1,0 +1,29 @@
+;; These likely belong to the character renderer before merc, which only allowed 2-bone influence,
+;; likely using the bone and its parent bone.
+
+(deftype pris-mtx (structure)
+  ((data   float 32 :offset 0)
+   (vector vector 8 :inline #t :overlay-at (-> data 0))
+   (t-mtx  matrix :inline #t :overlay-at (-> data 0))
+   (n-mtx  matrix3 :inline #t :overlay-at (-> data 16))
+   (scale  vector :inline #t :overlay-at (-> vector 7)))
+  (:documentation "Position matrix, normal matrix and scale for one bone."))
+
+(deftype generic-pris-mtx-save (structure)
+  ((loc-mtx pris-mtx :inline #t)
+   (par-mtx pris-mtx :inline #t)
+   (dif-mtx pris-mtx :inline #t))
+  (:documentation "Local, parent and difference matrices."))
+
+(deftype generic-constants (structure)
+  ((fog         vector :inline #t)
+   (adgif       qword :inline #t)
+   (giftag      qword :inline #t)
+   (hvdf-offset vector :inline #t)
+   (hmge-scale  vector :inline #t)
+   (invh-scale  vector :inline #t)
+   (guard       vector :inline #t)
+   (adnop       qword :inline #t)
+   (flush       qword :inline #t)
+   (stores      qword :inline #t))
+  (:documentation "Fog, projection and clipping parameters and GIF packet templates for VU1."))

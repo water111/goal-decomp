@@ -1,0 +1,274 @@
+(defenum effect-bits
+  (texscroll
+   translucent
+   ripple
+   effect-bit3 ;; TODO: name
+   effect-bit4 ;; TODO: name
+   effect-bit5 ;; TODO: name
+   effect-bit6 ;; TODO: name
+   effect-bit7) ;; TODO: name
+  :bit-list #t
+  :type uint8)
+
+(deftype ripple-merc-query (inline-array-class)
+  ((start-vertex int32)
+   (vertex-skip  int32)
+   (vertex-count int32)
+   (current-loc  int32)
+   (data         vector :inline #t 0))
+  (:documentation
+   "Select a range of vertices to sample as MERC draws the rippled surface."))
+
+(set! (-> ripple-merc-query heap-base) (size-of vector))
+
+(deftype merc-byte-header (structure)
+  ((srcdest-off        uint8)
+   (rgba-off           uint8)
+   (lump-off           uint8)
+   (fp-off             uint8)
+   (mat1-cnt           uint8)
+   (mat2-cnt           uint8)
+   (mat3-cnt           uint8)
+   (samecopy-cnt       uint8)
+   (crosscopy-cnt      uint8)
+   (strip-len          uint8)
+   (mm-quadword-fp-off uint8)
+   (mm-quadword-size   uint8)
+   (perc-off           uint8)
+   (mat-slot           uint8 10))
+  (:documentation
+   "Header for one VU fragment, unpacked with V4-8. Its offsets address the expanded VU
+    layout, while the mm-quadword fields describe the compact main-memory record. A
+    fragment may retain vertices, GS state, and matrices installed by an earlier fragment
+    in the same effect."))
+
+(deftype merc-fragment (structure)
+  ((header merc-byte-header :inline #t)
+   (rest   uint8 1))
+  (:documentation "A MERC VU fragment.")
+  (:methods
+    (defmethod login-adgifs ((this _type_)) none)))
+
+(deftype merc-vtx (structure)
+  ((mat-0 uint8)
+   (mat-1 uint8)
+   (nrm-x uint8)
+   (pos-x uint8)
+   (dst-0 uint8)
+   (dst-1 uint8)
+   (nrm-y uint8)
+   (pos-y uint8)
+   (tex-s uint8)
+   (tex-t uint8)
+   (nrm-z uint8)
+   (pos-z uint8))
+  (:documentation
+   "Packed MERC vertex before VIF expansion. The matrix and destination bytes also carry
+    strip and matrix-reuse flags interpreted according to the vertex's one-, two-, or
+    three-matrix section."))
+
+(deftype merc-fp-header (structure)
+  ((x-add            float)
+   (y-add            float)
+   (z-add            float)
+   (shader-cnt       uint8)
+   (kick-info-offset uint8)
+   (kick-info-step   uint8)
+   (hword-cnt        uint8))
+  (:documentation
+   "header for fp data within a fragment. Is included in fp data. adgifs come right after
+    the header"))
+
+(defun merc-fragment-fp-data ((fragment merc-fragment))
+  "Return the floating-point header inside fragment."
+  (the merc-fp-header
+       (+ (the uint fragment) (* (-> fragment header mm-quadword-fp-off) (size-of qword)))))
+
+(deftype merc-mat-dest (structure)
+  ((matrix-number uint8)
+   (matrix-dest   uint8))
+  (:pad-inline-arrays #f)
+  (:documentation "a description of a matrix upload to merc"))
+
+(deftype merc-fragment-control (structure)
+  ((unsigned-four-count uint8)
+   (lump-four-count     uint8)
+   (fp-qwc              uint8)
+   (mat-xfer-count      uint8)
+   (mat-dest-data       merc-mat-dest :inline #t 0))
+  (:documentation
+   "some info about a merc fragment that will stay on the EE. the merc-effect contains a
+    ref to one of these this is all the information needed to generate merc upload dma
+    (counts/sizes)"))
+
+(deftype merc-blend-data (structure)
+  ((int8-data int8 0))
+  (:documentation "packed blend shape data"))
+
+(deftype merc-blend-ctrl (structure)
+  ((blend-vtx-count     uint8)
+   (nonzero-index-count uint8)
+   (bt-index            uint8 0))
+  (:documentation "info needed to set up blend shapes"))
+
+(deftype mei-envmap-tint (structure)
+  ((fade0 float)
+   (fade1 float)
+   (tint  rgba)
+   (dummy int32))
+  (:documentation
+   "Environment-map strength is clamp(fade0 * camera-distance + fade1). tint is multiplied
+    by the current time-of-day environment color before the extra pass is drawn."))
+
+(deftype mei-texture-scroll (structure)
+  ((max-dist     float)
+   (st-int-scale uint8)
+   (time-factor  uint8)
+   (scroll-dir   uint8)
+   (cached-time  uint8)
+   (time-delta   uint8)
+   (dummy        uint8 7))
+  (:documentation "info for texture scrolling \"extra\""))
+
+(deftype mei-ripple (structure)
+  ((x-base    float)
+   (z-base    float)
+   (grid-size float)
+   (angle     float))
+  (:documentation "info for ripple effect \"extra\""))
+
+(deftype merc-extra-info (structure)
+  ((envmap-tint-offset    uint8)
+   (shader-offset         uint8)
+   (texture-scroll-offset uint8)
+   (ripple-offset         uint8)
+   (dummy                 uint8 12))
+  (:documentation "locations of the \"extra\"s."))
+
+(deftype merc-effect (structure)
+  ((frag-geo         merc-fragment)
+   (frag-ctrl        merc-fragment-control)
+   (blend-data       merc-blend-data)
+   (blend-ctrl       merc-blend-ctrl)
+   (dummy0           uint8)
+   (effect-bits      effect-bits)
+   (frag-count       uint16)
+   (blend-frag-count uint16)
+   (tri-count        uint16)
+   (dvert-count      uint16)
+   (dummy1           uint8)
+   (envmap-usage     uint8)
+   (extra-info       merc-extra-info))
+  (:documentation
+   "a collection of fragments that must be sent all together. and their extra effects.")
+  (:methods
+    (defmethod login-adgifs ((this _type_)) none)))
+
+(deftype merc-ctrl-header (structure)
+  ((xyz-scale              float :print-as hex)
+   (st-magic               uint32 :print-as hex)
+   (st-out-a               uint32 :print-as hex)
+   (st-out-b               uint32 :print-as hex)
+   (st-vif-add             uint32 :print-as hex)
+   (st-int-off             uint16)
+   (st-int-scale           uint16)
+   (effect-count           uint32)
+   (blend-target-count     uint32)
+   (fragment-count         uint16)
+   (tri-count              uint16)
+   (matrix-count           uint16)
+   (shader-count           uint16)
+   (transform-vertex-count uint16)
+   (dvert-count            uint16)
+   (one-mat-count          uint16)
+   (two-mat-count          uint16)
+   (two-mat-reuse-count    uint16)
+   (three-mat-count        uint16)
+   (three-mat-reuse-count  uint16)
+   (shader-upload-count    uint16)
+   (matrix-upload-count    uint16)
+   (same-copy-count        uint16)
+   (cross-copy-count       uint16)
+   (num-verts              uint16)
+   (dummy-vertex-count     uint16)
+   (dummy0                 uint16 1)
+   (masks                  uint32 3)
+   (dummy-bytes            uint8 48 :overlay-at fragment-count)
+   (envmap-tint            uint32 :overlay-at fragment-count)
+   (query                  basic :overlay-at matrix-count)
+   (needs-clip             uint8 :overlay-at transform-vertex-count)
+   (use-isometric          uint8 :overlay-at (-> dummy-bytes 9))
+   (use-attached-shader    uint8 :overlay-at dvert-count)
+   (display-triangles      uint8 :overlay-at (-> dummy-bytes 11))
+   (death-vertex-skip      uint16 :overlay-at one-mat-count)
+   (death-start-vertex     uint16 :overlay-at two-mat-count)
+   (death-effect           uint32 :overlay-at two-mat-reuse-count)
+   (use-translucent        uint8 :overlay-at three-mat-reuse-count)
+   (display-this-fragment  uint8 :overlay-at (-> dummy-bytes 21)))
+  (:documentation
+   "Asset-wide MERC statistics and quantization parameters. The region from fragment-count
+    through num-verts is also the five-qword working header used by the generic path: bones
+    copies the asset header, then overwrites the overlay fields with per-draw clipping,
+    ripple, death, and shader state."))
+
+(deftype merc-ctrl (art-element)
+  ((num-joints int32 :overlay-at (-> pad 0))
+   (header     merc-ctrl-header :inline #t)
+   (effect     merc-effect 0 :inline #t)))
+
+(deftype merc-vu1-low-mem (structure)
+  ((tri-strip-gif qword :inline #t)
+   (ad-gif        qword :inline #t)
+   (hvdf-offset   vector :inline #t)
+   (perspective   uint128 4)
+   (fog           vector :inline #t))
+  (:documentation
+   "The first eight quadwords of MERC VU1 data: GS packet tags, camera projection
+    constants, and fog. Later stages reuse this low-memory area after initialization."))
+
+(deftype ripple-wave (structure)
+  ((scale float)
+   (offs  float)
+   (xdiv  int16)
+   (zdiv  int16)
+   (speed float)
+   (xmul  float)
+   (zmul  float)
+   (delta float))
+  (:pad-inline-arrays #f))
+
+(deftype ripple-wave-set (basic)
+  ((count        int32)
+   (converted    basic)
+   (frame-save   uint32)
+   (normal-scale float)
+   (wave         ripple-wave 4 :inline #t)))
+
+(deftype ripple-control (basic)
+  ((global-scale            float)
+   (last-frame-scale        float)
+   (close-fade-dist         float)
+   (far-fade-dist           float)
+   (faded-scale             float)
+   (individual-normal-scale float)
+   (waveform                ripple-wave-set)
+   (send-query              symbol)
+   (query                   ripple-merc-query))
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type)) _type_)))
+
+(defmethod new ripple-control ((allocation symbol) (type-to-make type))
+  "Allocate disabled ripple state with distant default fade limits."
+  (let ((this (object-new)))
+    (set! (-> this global-scale) 0.0)
+    (set! (-> this last-frame-scale) -0.001)
+    (set! (-> this close-fade-dist) (meters 1000000))
+    (set! (-> this far-fade-dist) (meters 2000000))
+    (set! (-> this faded-scale) -0.001)
+    (set! (-> this waveform) #f)
+    (set! (-> this individual-normal-scale) 1.0)
+    (set! (-> this send-query) #f)
+    (set! (-> this query) #f)
+    this))
+
+(defun-extern ripple-find-height ((drawable process-drawable) (unused int) (point vector)) float)

@@ -176,7 +176,7 @@ impl FileCompiler<'_> {
             }
             self.asm(Opcode::Ori, [VReg(dst), VReg(dst), imm(U16(lo))], form)
         } else if n as u32 == 0 {
-            self.load_integer(dst, n >> 32, form)?;
+            self.load_integer(dst, (n as u64 >> 32) as i64, form)?;
             self.asm(Opcode::Dsll32, [VReg(dst), VReg(dst), imm(ShiftAmount(0))], form)
         } else {
             self.emit(Ir::Integer(dst, n), form)

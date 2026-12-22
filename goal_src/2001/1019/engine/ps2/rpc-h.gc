@@ -1,0 +1,149 @@
+(defenum rpc-port
+  (sound-player
+   sound-loader
+   ramdisk
+   dgo
+   load-str
+   play-str)
+  :type int32)
+
+(deftype rpc-buffer (basic)
+  ((elt-size  uint32)
+   (elt-count uint32)
+   (elt-used  uint32)
+   (busy      symbol)
+   (base      uint32)
+   (data      uint8 0 :offset 32))
+  (:documentation
+   "Storage for fixed-size commands sent to an IOP RPC server. base points to the
+    64-byte-aligned payload area within the dynamic trailing allocation.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (elt-size int) (elt-count int)) rpc-buffer)))
+
+(defmethod new rpc-buffer ((allocation symbol) (type-to-make type) (elt-size int) (elt-count int))
+  "Allocate an RPC buffer for elt-count fixed-size elements and align its payload to a
+   64-byte boundary."
+  (let* ((allocation-size (+ (+ (-> type-to-make size) 63) (* elt-size elt-count)))
+         (this (object-new allocation-size)))
+    (set! (-> this elt-size) elt-size)
+    (set! (-> this elt-count) elt-count)
+    (set! (-> this elt-used) 0)
+    (set! (-> this busy) #f)
+    (set! (-> this base) (align (the uint (-> this data)) 64))
+    this))
+
+(deftype rpc-buffer-pair (basic)
+  ((buffer           rpc-buffer 2)
+   (current          rpc-buffer)
+   (last-recv-buffer pointer :print-as hex)
+   (rpc-port         rpc-port))
+  (:documentation
+   "Two RPC buffers used for asynchronous double buffering. current receives new commands
+    while the other buffer may still be in use by the IOP.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (elt-size int) (elt-count int)
+                    (port rpc-port)) rpc-buffer-pair)
+    (defmethod call ((this rpc-buffer-pair) (function-number uint) (receive-buffer pointer)
+                     (receive-size int)) none)
+    (defmethod add-element ((this rpc-buffer-pair)) pointer)
+    (defmethod free-last-element ((this rpc-buffer-pair)) none)
+    (defmethod sync ((this rpc-buffer-pair) (print-stall-warning symbol)) none)
+    (defmethod check-busy ((this rpc-buffer-pair)) symbol)
+    (defmethod pop-last-received ((this rpc-buffer-pair)) pointer)))
+
+(defmethod new rpc-buffer-pair ((allocation symbol) (type-to-make type) (elt-size int)
+                                (elt-count int)
+                                (port rpc-port))
+  "Allocate an RPC buffer pair for elt-count elements of elt-size and bind it to port."
+  (let ((this (object-new)))
+    (set! (-> this buffer 0) (new 'global 'rpc-buffer elt-size elt-count))
+    (set! (-> this buffer 1) (new 'global 'rpc-buffer elt-size elt-count))
+    (set! (-> this current) (-> this buffer 0))
+    (set! (-> this last-recv-buffer) #f)
+    (set! (-> this rpc-port) port)
+    this))
+
+(defmacro other-rpc-buffer (pair)
+  `(if (= (-> ,pair current) (-> ,pair buffer 0))
+       (-> ,pair buffer 1)
+       (-> ,pair buffer 0)))
+
+(defmacro warn-rpc-stall (port)
+  `(format 0 "STALL: waiting for IOP on RPC port #~D~%" ,port))
+
+(defmacro sync-rpc-buffer (buffer port &rest on-stall)
+  "Wait for the IOP to finish reading the previous batch before reusing its buffer."
+  `(when (-> ,buffer busy)
+     (when (nonzero? (rpc-busy? ,port))
+       ,@on-stall
+       ;; Space out the polls.
+       (while (nonzero? (rpc-busy? ,port))
+         (unroll 8 (nop))))
+     (set! (-> ,buffer busy) #f)
+     (set! (-> ,buffer elt-used) 0)
+     (none)))
+
+(defmethod sync ((this rpc-buffer-pair) (print-stall-warning symbol))
+  "Wait for the previous batch to finish."
+  (let ((active (other-rpc-buffer this)))
+    (sync-rpc-buffer active (-> this rpc-port)
+      (when print-stall-warning
+        (warn-rpc-stall (-> this rpc-port)))))
+  (none))
+
+(defmethod check-busy ((this rpc-buffer-pair))
+  "Release the previous buffer if the IOP has finished with it."
+  (let ((active (other-rpc-buffer this)))
+    (when (-> active busy)
+      (when (nonzero? (rpc-busy? (-> this rpc-port)))
+        (return #t))
+      (set! (-> active busy) #f)
+      (set! (-> active elt-used) 0)
+      (none)))
+  #f)
+
+(defmethod call ((this rpc-buffer-pair) (function-number uint)
+                 (receive-buffer pointer) (receive-size int))
+  "Submit the current batch and switch to the other buffer."
+  (when (nonzero? (-> this current elt-used))
+    (let ((active (other-rpc-buffer this)))
+      (sync-rpc-buffer active (-> this rpc-port)
+        (warn-rpc-stall (-> this rpc-port)))
+      (let ((current (-> this current)))
+        (rpc-call (-> this rpc-port) function-number 1
+                  (the pointer (-> current base))
+                  (* (-> current elt-size) (-> current elt-used))
+                  receive-buffer receive-size)
+        (set! (-> current busy) #t))
+      (set! (-> this last-recv-buffer) receive-buffer)
+      (set! (-> this current) active)))
+  (none))
+
+(defmethod pop-last-received ((this rpc-buffer-pair))
+  "Return and clear the receive-buffer pointer supplied to the most recent
+   call. The caller must first establish that the asynchronous RPC has completed."
+  (let ((result (-> this last-recv-buffer)))
+    (set! (-> this last-recv-buffer) #f)
+    result))
+
+(defmethod add-element ((this rpc-buffer-pair))
+  "Reserve the next element. If the buffer is full, submit it first with
+   function number zero and no receive buffer."
+  (let ((current (-> this current)))
+    (when (= (-> current elt-used) (-> current elt-count))
+      (when (= (-> this rpc-port) (rpc-port sound-player))
+        (format 0 "WARNING: too many sound commands queued~%"))
+      (call this 0 (the pointer 0) 0)
+      (set! current (-> this current)))
+    (let ((result (&+ (the pointer (-> current base))
+                       (* (-> current elt-used) (-> current elt-size)))))
+      (+! (-> current elt-used) 1)
+      result)))
+
+(defmethod free-last-element ((this rpc-buffer-pair))
+  "Discard the last element if the current buffer has any."
+  (unless (<= (-> this current elt-used) 0)
+    (+! (-> this current elt-used) -1))
+  (none))
+
+(none)

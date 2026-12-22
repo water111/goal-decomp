@@ -1,0 +1,3 @@
+(define *collide-test-flag* #f)
+
+(none)

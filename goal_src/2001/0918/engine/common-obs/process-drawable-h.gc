@@ -1,0 +1,77 @@
+(defun-extern cspace-by-name ((drawable process-drawable) (name string)) cspace)
+(defun-extern cspace-index-by-name ((drawable process-drawable) (name string)) int)
+
+(defun cspace-by-name-no-fail ((drawable process-drawable) (name string))
+  "Return the named joint coordinate space, printing an error
+   and falling back to joint zero when the name is absent."
+  (let ((result (cspace-by-name drawable name)))
+    (cond
+      (result result)
+      (else (format 0 "no cspace (~A)~%" name) (-> drawable node-list data 0)))))
+
+(defun cspace-index-by-name-no-fail ((drawable process-drawable) (name string))
+  "Return the named joint coordinate-space index,
+   printing an error and returning zero when the name is absent."
+  (let ((index (cspace-index-by-name drawable name)))
+    (cond
+      ((< index 0) (format 0 "no cspace[ndx] (~A)~%" name) 0)
+      (else index))))
+
+(defun num-func-none ((channel joint-control-channel) (unused0 float) (unused1 float))
+  "Return the channel's current frame without changing it."
+  (-> channel frame-num))
+
+(defun num-func-+! ((channel joint-control-channel) (rate float) (unused float))
+  "Advance the frame by the given rate, animation speed, and display
+   time adjustment."
+  (set! (-> channel frame-num)
+        (+ (-> channel frame-num) (* rate (* (-> channel frame-group speed) (-> *display* time-ratio))))))
+
+(defun num-func--! ((channel joint-control-channel) (rate float) (unused float))
+  "Move the frame backward by the given rate, animation speed, and display
+   time adjustment."
+  (set! (-> channel frame-num)
+        (- (-> channel frame-num) (* rate (* (-> channel frame-group speed) (-> *display* time-ratio))))))
+
+(defun num-func-loop! ((channel joint-control-channel) (rate float) (unused float))
+  "Advance the frame and wrap it across the animation duration. Adding
+   one duration before the truncating quotient keeps modest backward steps near frame zero in range."
+  (let* ((duration (the float (+ (-> channel frame-group data 0 length) -1)))
+         ;; Bias the value positive before the truncating divide so a small backward step near
+         ;; frame zero wraps from the end instead of producing a negative remainder.
+         (after-inc (+ (-> channel frame-num) duration (* rate (* (-> channel frame-group speed) (-> *display* time-ratio)))))
+         (wrapped (rem after-inc duration)))
+    (set! (-> channel frame-num) wrapped)
+    wrapped))
+
+(defun num-func-seek! ((channel joint-control-channel) (target-frame float) (rate float))
+  "Move the frame toward the target by at most the given rate,
+   animation speed, and display time adjustment."
+  (let ((frame (seek (-> channel frame-num) target-frame (* rate (* (-> channel frame-group speed) (-> *display* time-ratio))))))
+    ;; The game stores the result twice, here and in num-func-blend-in!.
+    (set! (-> channel frame-num) frame)
+    (set! (-> channel frame-num) frame)
+    frame))
+
+(defun num-func-blend-in! ((channel joint-control-channel) (rate float) (unused float))
+  "Move the frame interpolation toward one by the given rate and
+   display time adjustment, resetting the channel when the blend completes."
+  (let ((blend (seek (-> channel frame-interp) 1.0 (* rate (-> *display* time-ratio)))))
+    (set! (-> channel frame-interp) blend)
+    (set! (-> channel frame-interp) blend)
+    (if (= 1.0 blend) (joint-control-reset! (-> channel parent) channel))
+    blend))
+
+(defun num-func-chan ((channel joint-control-channel) (source-channel float) (unused float))
+  "Copy the frame from a sibling channel."
+  (let* ((stride (size-of joint-control-channel))
+         (delta (- (the int source-channel) (-> channel group-sub-index)))
+         (src (the joint-control-channel (&+ channel (* stride delta)))))
+    (set! (-> channel frame-num) (-> src frame-num))))
+
+(defun num-func-identity ((channel joint-control-channel) (unused0 float) (unused1 float))
+  "Return the current frame unchanged. This separate function symbol
+   lets callers hold an animation on an explicitly selected frame."
+  (-> channel frame-num))
+
+(none)

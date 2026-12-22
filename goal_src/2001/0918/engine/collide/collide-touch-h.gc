@@ -1,0 +1,123 @@
+(defconstant TOUCHING_LIST_LENGTH 32)
+
+(defconstant TOUCHING_POOL_SIZE 64)
+
+(deftype touching-prim (structure)
+  ((cprim    collide-shape-prim)
+   (has-tri? symbol)
+   (tri      collide-tri-result :inline #t))
+  (:documentation "One primitive in a contact pair and the triangle hit on a mesh."))
+
+(deftype touching-prims-entry (structure)
+  ((next       touching-prims-entry)
+   (prev       touching-prims-entry)
+   (allocated? symbol)
+   (u          float)
+   (prim1      touching-prim :inline #t)
+   (prim2      touching-prim :inline #t))
+  (:documentation
+   "One pair of touching primitives. A nonnegative u is the prospective collision-step
+    fraction needed to reach the contact; a negative u marks a contact that is already
+    overlapping or confirmed.")
+  (:methods
+    (defmethod get-touched-prim ((this _type_) (shape collide-shape)
+                                 (shape-entry touching-shapes-entry)) collide-shape-prim)
+    (defmethod touching-prims-entry-method-10 () none)
+    (defmethod get-middle-of-bsphere-overlap ((this _type_) (output vector)) vector)
+    (defmethod get-touched-tri ((this _type_) (shape collide-shape)
+                                (shape-entry touching-shapes-entry)) collide-tri-result)))
+
+(deftype touching-prims-entry-pool (structure)
+  ((head  touching-prims-entry)
+   (nodes touching-prims-entry TOUCHING_POOL_SIZE :inline #t))
+  (:documentation "Free list of primitive contact pairs shared by all touching shapes.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type)) _type_)
+    (defmethod alloc-node ((this _type_)) touching-prims-entry)
+    (defmethod get-free-node-count ((this _type_)) int)
+    (defmethod init-list! ((this _type_)) touching-prims-entry)
+    (defmethod free-node ((this _type_) (node touching-prims-entry)) touching-prims-entry)))
+
+(defmethod init-list! ((this touching-prims-entry-pool))
+  "Link all entries into the free list."
+  (let ((prev (the touching-prims-entry #f))
+        (current (the touching-prims-entry (-> this nodes))))
+    (set! (-> this head) current)
+    (countdown (i TOUCHING_POOL_SIZE)
+      (set! (-> current prev) prev)
+      (let ((next current))
+        (set! next (&+ next (align16 (size-of touching-prims-entry))))
+        (set! (-> current next) next)
+        (set! (-> current allocated?) #f)
+        (set! prev current)
+        (set! current next)))
+    (set! (-> prev next) #f)))
+
+;; Both constructors pass the size as a third argument to structure.new.
+(defmethod new touching-prims-entry-pool ((allocation symbol) (type-to-make type))
+  "Allocate the pool and initialize its free list."
+  (let ((this ((the (function symbol type int touching-prims-entry-pool) (method structure new))
+               allocation type-to-make (-> type-to-make size))))
+    (init-list! this)
+    this))
+
+(deftype touching-shapes-entry (structure)
+  ((cshape1            collide-shape)
+   (cshape2            collide-shape)
+   (resolve-u          int8)
+   (head               touching-prims-entry))
+  (:documentation
+   "Two touching shapes and the pairs of primitives in contact.")
+  (:methods
+    (defmethod touching-shapes-entry-method-9 ((this _type_)) none)
+    (defmethod get-touched-shape ((this _type_) (shape collide-shape)) collide-shape)
+    (defmethod touching-shapes-entry-method-11 () none)
+    (defmethod prims-touching? ((this _type_) (shape collide-shape-moving)
+                                (prim-id-mask uint)) touching-prims-entry)
+    (defmethod prims-touching-action? ((this _type_) (shape collide-shape)
+                                       (required-actions collide-action)
+                                       (rejected-actions collide-action)) touching-prims-entry)
+    (defmethod touching-shapes-entry-method-14 () none)
+    (defmethod free-touching-prims-list ((this _type_)) symbol)
+    (defmethod get-head ((this _type_)) touching-prims-entry)
+    (defmethod get-next ((this _type_) (node touching-prims-entry)) touching-prims-entry))
+  (:align-inline #f))
+
+(deftype touching-list (structure)
+  ((num-touching-shapes int32)
+   (resolve-u           int8)
+   (touching-shapes     touching-shapes-entry TOUCHING_LIST_LENGTH :inline #t :offset 8))
+  (:documentation
+   "The solver's touching shape pairs and their prospective or confirmed primitive
+    contacts.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type)) _type_)
+    (defmethod add-touching-prims ((this _type_) (prim-a collide-shape-prim)
+                                   (prim-b collide-shape-prim) (step-u float)
+                                   (tri-a collide-tri-result)
+                                   (tri-b collide-tri-result)) none)
+    (defmethod touching-list-method-10 () none)
+    (defmethod update-from-step-size ((this _type_) (chosen-step float)) none)
+    (defmethod send-events-for-touching-shapes ((this _type_)) none)
+    (defmethod get-shapes-entry ((this _type_) (shape-a collide-shape)
+                                 (shape-b collide-shape)) touching-shapes-entry)
+    (defmethod free-all-prim-nodes ((this _type_)) none)))
+
+(defmethod new touching-list ((allocation symbol) (type-to-make type))
+  "Allocate an empty list of touching shape pairs."
+  (let ((this ((the (function symbol type int touching-list) (method structure new))
+               allocation type-to-make (-> type-to-make size))))
+    (set! (-> this num-touching-shapes) 0)
+    (set! (-> this resolve-u) 0)
+    this))
+
+(defmethod get-head ((this touching-shapes-entry))
+  (-> this head))
+
+(defmethod get-next ((this touching-shapes-entry) (node touching-prims-entry))
+  (-> node next))
+
+(define-perm *touching-prims-entry-pool* touching-prims-entry-pool
+  (new 'global 'touching-prims-entry-pool))
+
+(define-perm *touching-list* touching-list (new 'global 'touching-list))

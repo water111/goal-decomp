@@ -1,0 +1,101 @@
+(defenum janim-status
+  (inited
+   drawn
+   done
+   blerc
+   skelf04 ;; TODO: name
+   spool
+   blerc-done
+   eye-done
+   eye)
+  :bit-list #t
+  :type uint16)
+
+(deftype-extern joint-control basic)
+(deftype-extern effect-control basic)
+
+(deftype joint-control-channel (structure)
+  ((parent           joint-control)
+   (command          symbol)
+   (frame-interp     float)
+   (frame-group      art-joint-anim)
+   (frame-num        float)
+   (num-func         (function joint-control-channel float float float))
+   (param            float 2)
+   (group-sub-index  int16)
+   (group-size       int16)
+   (dist             float :print-as meters)
+   (eval-time        uint32)
+   (inspector-amount float))
+  (:documentation
+   "One animation's playback position, blend weight and frame advance function.")
+  (:methods
+    (defmethod debug-print-frames ((this _type_)) _type_)))
+
+(deftype joint-control (basic)
+  ((status                  janim-status)
+   (allocated-length        int16)
+   (root-channel            (inline-array joint-control-channel) :offset 16 :print-as hex)
+   (blend-index             int32)
+   (active-channels         int32)
+   (generate-frame-function (function joint-anim-frame int process-drawable none))
+   (prebind-function        (function pointer int process-drawable none))
+   (postbind-function       (function process-drawable none))
+   (effect                  effect-control)
+   (base-channels           joint-control-channel 3 :inline #t :print-as nothing)
+   (channel                 joint-control-channel 0 :inline #t :overlay-at base-channels)
+   (frame-group0            art-joint-anim :overlay-at (-> channel 0 frame-group))
+   (frame-num0              float :overlay-at (-> channel 0 frame-num))
+   (frame-interp0           float :overlay-at (-> channel 0 frame-interp))
+   (frame-group1            art-joint-anim :overlay-at (-> channel 1 frame-group))
+   (frame-num1              float :overlay-at (-> channel 1 frame-num))
+   (frame-interp1           float :overlay-at (-> channel 1 frame-interp))
+   (frame-group2            art-joint-anim :overlay-at (-> channel 2 frame-group))
+   (frame-num2              float :overlay-at (-> channel 2 frame-num))
+   (frame-interp2           float :overlay-at (-> channel 2 frame-interp)))
+  (:documentation
+   "Animation channels for one skeleton. The first three channels also have named frame and
+    blend fields.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (channel-count int)) _type_)
+    (defmethod current-cycle-distance ((this _type_)) float)
+    (defmethod debug-print-channels ((this _type_) (detail? symbol)) int)))
+
+(deftype matrix-stack (structure)
+  ((top  matrix)
+   (data matrix 24 :inline #t))
+  (:documentation "Temporary matrices for hierarchical joint evaluation."))
+
+(deftype channel-upload-info (structure)
+  ((fixed     joint-anim-compressed-fixed)
+   (fixed-qwc int32)
+   (frame     joint-anim-compressed-frame)
+   (frame-qwc int32)
+   (amount    float)
+   (interp    float))
+  (:pad-inline-arrays #f)
+  (:documentation
+   "DMA parameters for transferring a channel's compressed animation data to scratchpad."))
+
+(deftype joint-work (structure)
+  ((temp-mtx       matrix :inline #t)
+   (joint-stack    matrix-stack :inline #t)
+   (fix-jmp-table  (function none) 16)
+   (frm-jmp-table  (function none) 16)
+   (pair-jmp-table (function none) 16)
+   (uploads        channel-upload-info 24 :inline #t)
+   (num-uploads    int32)
+   (mtx-acc        matrix 2 :inline #t)
+   (tq-acc         transformq 100 :inline #t)
+   (jacp-hdr       joint-anim-compressed-hdr :inline #t)
+   (fixed-data     joint-anim-compressed-fixed :inline #t)
+   (frame-data     joint-anim-compressed-frame 2 :inline #t)
+   (flatten-array  float 576 :overlay-at mtx-acc)
+   (flattened      vector 24 :inline #t :overlay-at mtx-acc))
+  (:documentation "Scratchpad storage for decoding joint animations and blending channels."))
+
+(defun-extern cspace<-parented-transformq-joint! ((node cspace) (local transformq)) none)
+(defun-extern cspace<-transformq! ((node cspace) (local transformq)) matrix)
+(defun-extern vector<-cspace! ((dst vector) (node cspace)) vector)
+
+(defun-extern joint-control-reset! ((control joint-control) (channel joint-control-channel)) none)

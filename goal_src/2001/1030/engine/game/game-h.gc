@@ -1,0 +1,156 @@
+(deftype-extern nav-control basic)
+(deftype-extern path-control basic)
+(deftype-extern vol-control basic)
+(deftype-extern actor-link-info basic)
+(deftype-extern water-control basic)
+(deftype-extern collide-shape trsqv)
+
+(defenum attack-mask
+  (trans
+   vector
+   intersection
+   attacker
+   invinc-time
+   mode
+   shove-back
+   shove-up
+   speed
+   dist
+   control
+   angle
+   rotate-to
+   prev-state)
+  :bit-list #t
+  :type uint32)
+
+(defenum state-flags
+  (fade-out-particles
+   dangerous
+   sf02 ;; TODO: name
+   being-attacked
+   invulnerable
+   timed-invulnerable
+   invuln-powerup
+   do-not-notice
+   grabbed
+   first-person-mode
+   use-alt-cam-pos
+   prevent-jump
+   prevent-attack
+   prevent-duck
+   remove-prevents
+   dying
+   sf16 ;; TODO: name
+   has-saved-position
+   looking-at-enemy
+   falling-into-pool-of-bad
+   flop-hit-ground)
+  :bit-list #t
+  :type uint32)
+
+(deftype process-drawable (process)
+  ((root        trsqv)
+   (node-list   cspace-array)
+   (draw        draw-control)
+   (skel        joint-control)
+   (nav         nav-control)
+   (align       align-control)
+   (path        path-control)
+   (vol         vol-control)
+   (fact        fact-info)
+   (link        actor-link-info)
+   (part        sparticle-launch-control)
+   (water       water-control)
+   (sound       ambient-sound)
+   (state-flags state-flags)
+   (state-time  time-frame))
+  (:documentation
+   "Base process for game objects that can be drawn.")
+  (:methods
+    (defmethod initialize-skeleton ((this _type_) (skeleton-group-data skeleton-group)
+                                    (skeleton-template pair)) none)
+    (defmethod initialize-skeleton-by-name ((this _type_) (name string) (skeleton-template object)) _type_)
+    (defmethod apply-alignment ((this _type_) (options align-opts) (animation-root transformq)
+                                (motion-scale vector)) collide-shape)
+    (defmethod do-joint-math! ((this _type_)) none)
+    (defmethod cleanup-for-death ((this _type_)) none)
+    (defmethod evaluate-joint-control ((this _type_)) none))
+  (:states process-drawable-idle))
+
+(deftype process-drawable-reserved (process-drawable)
+  ()
+  (:documentation "Reserves method slots 20 through 62.")
+  (:methods
+    (defmethod process-drawable-reserved-method-20 () none)
+    (defmethod process-drawable-reserved-method-21 () none)
+    (defmethod process-drawable-reserved-method-22 () none)
+    (defmethod process-drawable-reserved-method-23 () none)
+    (defmethod process-drawable-reserved-method-24 () none)
+    (defmethod process-drawable-reserved-method-25 () none)
+    (defmethod process-drawable-reserved-method-26 () none)
+    (defmethod process-drawable-reserved-method-27 () none)
+    (defmethod process-drawable-reserved-method-28 () none)
+    (defmethod process-drawable-reserved-method-29 () none)
+    (defmethod process-drawable-reserved-method-30 () none)
+    (defmethod process-drawable-reserved-method-31 () none)
+    (defmethod process-drawable-reserved-method-32 () none)
+    (defmethod process-drawable-reserved-method-33 () none)
+    (defmethod process-drawable-reserved-method-34 () none)
+    (defmethod process-drawable-reserved-method-35 () none)
+    (defmethod process-drawable-reserved-method-36 () none)
+    (defmethod process-drawable-reserved-method-37 () none)
+    (defmethod process-drawable-reserved-method-38 () none)
+    (defmethod process-drawable-reserved-method-39 () none)
+    (defmethod process-drawable-reserved-method-40 () none)
+    (defmethod process-drawable-reserved-method-41 () none)
+    (defmethod process-drawable-reserved-method-42 () none)
+    (defmethod process-drawable-reserved-method-43 () none)
+    (defmethod process-drawable-reserved-method-44 () none)
+    (defmethod process-drawable-reserved-method-45 () none)
+    (defmethod process-drawable-reserved-method-46 () none)
+    (defmethod process-drawable-reserved-method-47 () none)
+    (defmethod process-drawable-reserved-method-48 () none)
+    (defmethod process-drawable-reserved-method-49 () none)
+    (defmethod process-drawable-reserved-method-50 () none)
+    (defmethod process-drawable-reserved-method-51 () none)
+    (defmethod process-drawable-reserved-method-52 () none)
+    (defmethod process-drawable-reserved-method-53 () none)
+    (defmethod process-drawable-reserved-method-54 () none)
+    (defmethod process-drawable-reserved-method-55 () none)
+    (defmethod process-drawable-reserved-method-56 () none)
+    (defmethod process-drawable-reserved-method-57 () none)
+    (defmethod process-drawable-reserved-method-58 () none)
+    (defmethod process-drawable-reserved-method-59 () none)
+    (defmethod process-drawable-reserved-method-60 () none)
+    (defmethod process-drawable-reserved-method-61 () none)
+    (defmethod process-drawable-reserved-method-62 () none)))
+
+(deftype attack-info (structure)
+  ((trans        vector :inline #t :print-as vector)
+   (vector       vector :inline #t :print-as vector)
+   (intersection vector :inline #t :print-as vector)
+   (attacker     handle :print-as handle)
+   (invinc-time  time-frame)
+   (mask         attack-mask)
+   (mode         symbol)
+   (shove-back   float :print-as meters)
+   (shove-up     float :print-as meters)
+   (speed        float :print-as meters)
+   (dist         float :print-as meters)
+   (control      float)
+   (angle        symbol)
+   (rotate-to    float :print-as deg)
+   (prev-state   state))
+  (:documentation
+   "Attackers send attack-info to the target. mask identifies which optional fields are
+    valid; its bits follow the corresponding fields through prev-state.")
+  (:methods
+    (defmethod combine! ((this _type_) (arg1 attack-info)) none)))
+
+(define *global-attack-id* 0)
+
+(deftype ground-tween-info (structure)
+  ((chan  uint8 3)
+   (blend float 3)
+   (group uint32 5))
+  (:documentation "Blend parameters for the three ground movement animation channels."))

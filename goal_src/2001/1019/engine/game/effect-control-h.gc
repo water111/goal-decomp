@@ -1,0 +1,47 @@
+(defenum effect-control-flag
+  (event)
+  :bit-list #t
+  :type uint32)
+
+(deftype effect-control (basic)
+  ((process          process-drawable)
+   (flags            effect-control-flag :print-as hex)
+   (last-frame-group art-joint-anim)
+   (last-frame-num   float)
+   (channel-offset   int32)
+   (res              res-lump)
+   (name             (pointer res-tag) :print-as hex)
+   (param            uint32 :print-as hex))
+  (:documentation
+   "Tracks animation frames so a process can trigger effects when a channel passes a cue.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (drawable process-drawable)) _type_)
+    (defmethod update-effects ((this _type_)) none)
+    (defmethod do-effect ((this _type_) (effect-name symbol) (frame float) (joint-index int)) object)
+    (defmethod do-effect-for-surface ((this _type_) (effect-name symbol) (frame float)
+                                      (joint-index int) (resource-lump basic)
+                                      (ground-surface pat-surface)) none)
+    (defmethod play-effect-sound ((this _type_) (effect-name symbol) (frame float) (joint-index int)
+                                  (resource-lump basic)
+                                  (effect-sound sound-name)) int)
+    (defmethod set-channel-offset! ((this _type_) (channel-offset int)) none)
+    (defmethod play-effects-from-res-lump ((this _type_) (lower-frame float) (upper-frame float)
+                                           (exact-frame float)) none)))
+
+(defmethod new effect-control ((allocation symbol) (type-to-make type) (drawable process-drawable))
+  "Create an effect controller for drawable when its art contains effect-name data;
+   return #f when the art has no such data."
+  (cond
+    ((res-lump-struct (-> drawable draw jgeo extra) 'effect-name structure)
+     (let ((this (object-new)))
+       (set! (-> this process) drawable)
+       (set! (-> this last-frame-group) #f)
+       this))
+    (else (the effect-control #f))))
+
+(defmethod set-channel-offset! ((this effect-control) (channel-offset int))
+  "Select the root animation channel whose effect tags are tracked."
+  (set! (-> this channel-offset) channel-offset)
+  (none))
+
+(none)

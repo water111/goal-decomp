@@ -1,0 +1,30 @@
+(deftype collide-frag-vertex (vector)
+  ()
+  (:documentation "One expanded background-collision vertex."))
+
+(deftype collide-frag-mesh (basic)
+  ((packed-data     uint32 :print-as hex)
+   (pat-array       uint32 :print-as hex)
+   (strip-data-len  uint16)
+   (poly-count      uint16)
+   (base-trans      vector :inline #t)
+   (vertex-count    uint8 :overlay-at (-> base-trans w))
+   (vertex-data-qwc uint8 :offset 29)
+   (total-qwc       uint8 :offset 30)
+   (unused          uint8 :offset 31))
+  (:documentation
+   "Packed vertices, triangle indices and polygon attributes for a collision fragment."))
+
+(deftype collide-fragment (drawable)
+  ((mesh collide-frag-mesh :offset 8))
+  (:documentation
+   "drawable containing a collide-fragment. These drawables are inserted into the BVH tree
+    for broad-phase collision filtering."))
+
+(deftype drawable-inline-array-collide-fragment (drawable-inline-array)
+  ((data collide-fragment 1 :inline #t))
+  (:documentation "Collision fragments stored together in a level's spatial tree."))
+
+(deftype drawable-tree-collide-fragment (drawable-tree)
+  ((data-override drawable-inline-array :overlay-at (-> data 0)))
+  (:inspector #f))

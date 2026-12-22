@@ -1,0 +1,6 @@
+(deftype ocean-vu0-work (structure)
+  ((scales      vector :inline #t)
+   (mask-hi     vector4w :inline #t)
+   (mask-lo     vector4w :inline #t)
+   (lights      vu-lights :inline #t)
+   (wait-to-vu0 uint32)))

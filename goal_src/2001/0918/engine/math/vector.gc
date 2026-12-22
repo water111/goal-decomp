@@ -19,7 +19,6 @@
 
 (defun vector-! ((dst vector) (a vector) (b vector))
   "Subtract b from a and set w to 1."
-  (declare (inline))
   (l.q vf4 a)
   (l.q vf5 b)
   (m vf6 :w vf0)
@@ -549,7 +548,7 @@
 
 (defun vector-lerp! ((out vector) (a vector) (b vector) (alpha float))
   "Interpolate xyz from a to b and set w to 1."
-  (declare (inline))
+  (declare (allow-inline))
   (l.q vf1 a)
   (l.q vf2 b)
   (m vf4 alpha)
@@ -565,7 +564,7 @@
   (clamp-lerp (set! (-> out quad) (-> a quad))
               (set! (-> out quad) (-> b quad))
               alpha
-              (vector-lerp! out a b alpha))
+              ((inline vector-lerp!) out a b alpha))
   out)
 
 (defun vector4-lerp! ((out vector) (a vector) (b vector) (alpha float))

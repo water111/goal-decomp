@@ -1,0 +1,438 @@
+(defenum cam-slave-options
+  (BUTT_CAM
+   SAME_SIDE
+   MOVE_SPHERICAL
+   ALLOW_Z_ROT
+   JUMP_PITCHES
+   COLLIDE
+   FIND_HIDDEN_TARGET
+   DRAG
+   PLAYER_MOVING_CAMERA
+   LINE_OF_SIGHT
+   MOVEMENT_BLOCKED
+   SHRINK_MAX_ANGLE
+   GOTO_GOOD_POINT
+   BLOCK_SHIFT_BUTTONS
+   BIKE_MODE
+   NO_ROTATE
+   STICKY_ANGLE
+   AIR_EXIT)
+  :bit-list #t
+  :type uint32)
+
+(defenum cam-slave-options-i
+  (BUTT_CAM
+   SAME_SIDE
+   MOVE_SPHERICAL
+   ALLOW_Z_ROT
+   JUMP_PITCHES
+   COLLIDE
+   FIND_HIDDEN_TARGET
+   DRAG
+   PLAYER_MOVING_CAMERA
+   LINE_OF_SIGHT
+   MOVEMENT_BLOCKED
+   SHRINK_MAX_ANGLE
+   GOTO_GOOD_POINT
+   BLOCK_SHIFT_BUTTONS
+   BIKE_MODE
+   NO_ROTATE
+   STICKY_ANGLE
+   AIR_EXIT)
+  :bit-list #t
+  :type int32)
+
+(defenum cam-index-options
+  (RADIAL
+   SPHERICAL)
+  :bit-list #t
+  :type uint32)
+
+(defenum slave-los-state
+  (none
+   cw
+   ccw
+   between)
+  :type uint32)
+
+(defenum cam-track-status
+  (use-slave-tracking
+   track-at-combiner
+   track-at-dst
+   track-at-src)
+  :type uint64)
+
+(defenum camera-blend-to-type
+  (direct
+   slave-controlled
+   combiner-tracked)
+  :type uint64)
+
+(defenum cam-master-options
+  (ignore-regions
+   have-target
+   switch-only-on-ground
+   set-combiner-axis
+   flip-combiner
+   have-ease-to-pos
+   in-base-region)
+  :bit-list #t
+  :type uint32)
+
+(deftype camera-bank (basic)
+  ((collide-move-rad        float)
+   (joypad                  uint32)
+   (min-detectable-velocity float)
+   (attack-timeout          time-frame)
+   (default-string-max-y    float :print-as meters)
+   (default-string-min-y    float :print-as meters)
+   (default-string-max-z    float :print-as meters)
+   (default-string-min-z    float :print-as meters)
+   (default-string-push-z   float :print-as meters)
+   (default-tilt-adjust     float :print-as deg))
+  (:documentation
+   "Shared gameplay-camera tuning used for collision movement, input response, attack
+    timing, the default third-person distance envelope, and view tilt."))
+
+(define *CAMERA-bank*
+  (new 'static
+        'camera-bank
+        :collide-move-rad 1638.4
+        :min-detectable-velocity 40.96
+        :attack-timeout (seconds 0.25)
+        :default-string-max-y (meters 3)
+        :default-string-min-y (meters 1)
+        :default-string-max-z (meters 12.5)
+        :default-string-min-z (meters 5)
+        :default-string-push-z (meters 10)
+        :default-tilt-adjust (deg -6.5000005)))
+
+(deftype cam-index (structure)
+  ((flags cam-index-options)
+   (vec   vector 2 :inline #t :offset 16))
+  (:documentation
+   "Two endpoints and a parameterization mode. Camera entities use this to map a world
+    point to a normalized position along a linear, radial, or spherical interval.")
+  (:methods
+    (defmethod setup-from-entity! ((this _type_) (prop-name symbol) (source-entity entity)
+                                   (cam-pos vector)
+                                   (fallback-curve curve)) symbol)
+    (defmethod point->parameter ((this _type_) (pos vector)) float)))
+
+(deftype tracking-point (structure)
+  ((position    vector :inline #t)
+   (direction   vector :inline #t)
+   (tp-length   float)
+   (next        int32)
+   (incarnation int32))
+  (:documentation
+   "Position, direction and length of one segment in the camera trail. The incarnation
+    changes when the slot is reused."))
+
+(deftype tracking-spline-sampler (structure)
+  ((cur-pt     int32)
+   (partial-pt float))
+  (:documentation "Interpolation coordinate for a tracking-spline"))
+
+(deftype tracking-spline (structure)
+  ((point              tracking-point 32 :inline #t)
+   (summed-len         float)
+   (free-point         int32)
+   (used-point         int32)
+   (partial-point      float)
+   (end-point          int32)
+   (next-to-last-point int32)
+   (max-move           float)
+   (sample-len         float)
+   (used-count         int32)
+   (old-position       vector :inline #t)
+   (debug-old-position vector :inline #t)
+   (debug-out-position vector :inline #t)
+   (debug-last-point   int32))
+  (:documentation
+   "A fixed pool of 32 tracking points shared by an intrusive used list and free list. The
+    used chain records a moving breadcrumb trail; sampling and pruning let the camera
+    follow its arc rather than cut directly across corners.")
+  (:methods
+    (defmethod validate! ((this _type_)) none)
+    (defmethod reset! ((this _type_) (start-pos vector)) none)
+    (defmethod print-nth-point ((this _type_) (point-index int)) none)
+    (defmethod print-all-points ((this _type_)) none)
+    (defmethod delete-point! ((this _type_) (pt int)) none)
+    (defmethod advance-used-point! ((this _type_) (sampler tracking-spline-sampler)) none)
+    (defmethod prune-most-collinear! ((this _type_)) none)
+    (defmethod prune-shallow-points! ((this _type_) (budget float)) none)
+    (defmethod add-point! ((this _type_) (new-pos vector) (min-dist float) (prune-budget float)
+                           (can-prune symbol)) int)
+    (defmethod accumulate-sample! ((this _type_) (arc-len float) (out-pos vector)
+                                   (sampler tracking-spline-sampler)) vector)
+    (defmethod sample-point! ((this _type_) (arc-len float) (out-pos vector)
+                              (sampler tracking-spline-sampler)) vector)
+    (defmethod apply-trail-correction! ((this _type_) (move vector) (stop-pt int)) none)
+    (defmethod follow-update! ((this _type_) (pos vector) (accel float) (max-speed float)) vector)
+    (defmethod trim-to-length! ((this _type_) (max-len float)) none)
+    (defmethod debug-draw ((this _type_)) none)))
+
+(deftype cam-float-seeker (structure)
+  ((target      float)
+   (value       float)
+   (vel         float)
+   (accel       float)
+   (max-vel     float)
+   (max-partial float))
+  (:pad-inline-arrays #f)
+  (:documentation "Move `value` to `target` with smooth motion.")
+  (:methods
+    (defmethod init-cam-float-seeker ((this _type_) (initial-value float) (accel float)
+                                      (max-vel float)
+                                      (max-partial float)) none)
+    (defmethod copy-cam-float-seeker ((this _type_) (source _type_)) none)
+    (defmethod update! ((this _type_) (offset float)) none)
+    (defmethod jump-to-target! ((this _type_) (offset float)) float)))
+
+(defmethod init-cam-float-seeker ((this cam-float-seeker) (initial-value float) (accel float)
+                                  (max-vel float)
+                                  (max-partial float))
+  "Initialize target and value to initial-value, clear
+   velocity, and set the acceleration and two speed limits."
+  (set! (-> this target) initial-value)
+  (set! (-> this value) initial-value)
+  (set! (-> this vel) 0.0)
+  (set! (-> this accel) accel)
+  (set! (-> this max-vel) max-vel)
+  (set! (-> this max-partial) max-partial)
+  (none))
+
+(defmethod copy-cam-float-seeker ((this cam-float-seeker) (source cam-float-seeker))
+  "Copy the complete seeker state from source."
+  (set! (-> this target) (-> source target))
+  (set! (-> this value) (-> source value))
+  (set! (-> this vel) (-> source vel))
+  (set! (-> this accel) (-> source accel))
+  (set! (-> this max-vel) (-> source max-vel))
+  (set! (-> this max-partial) (-> source max-partial))
+  (none))
+
+(defmethod update! ((this cam-float-seeker) (offset float))
+  "Advance one frame toward target plus offset. Acceleration and
+   displacement use the display time ratio, and velocity is capped by the
+   smaller of max-vel and max-partial times the remaining distance."
+  (let ((error 0.0)
+        (limit 0.0))
+    (set! error (- (+ (-> this target) offset) (-> this value)))
+    (set! limit (* (-> this max-partial) (abs error)))
+    (let ((accel (* error (* (-> this accel) (-> *display* time-adjust-ratio)))))
+      (+! (-> this vel) accel)
+      (let ((speed (abs (-> this vel)))
+            (max-speed (min limit (-> this max-vel))))
+        (when (< max-speed speed)
+          (*! (-> this vel) (/ max-speed speed)))))
+    (let ((step (* (-> this vel) (-> *display* time-adjust-ratio))))
+      (+! (-> this value) step)))
+  (none))
+
+(defmethod jump-to-target! ((this cam-float-seeker) (offset float))
+  "Set value directly to target plus offset, clear velocity,
+   and return the new value."
+  (set! (-> this value) (+ (-> this target) offset))
+  (set! (-> this vel) 0.0))
+
+(deftype cam-vector-seeker (structure)
+  ((target      vector :inline #t)
+   (value       vector :inline #t)
+   (vel         vector :inline #t)
+   (accel       float)
+   (max-vel     float)
+   (max-partial float))
+  (:documentation
+   "Moves a vector toward its target. The speed limit applies to the entire velocity
+    vector.")
+  (:methods
+    (defmethod init! ((this _type_) (initial-value vector) (accel float) (max-vel float)
+                      (max-partial float)) none)
+    (defmethod update! ((this _type_) (offset vector)) none)))
+
+(defmethod init! ((this cam-vector-seeker) (initial-value vector) (accel float) (max-vel float)
+                  (max-partial float))
+  "Initialize target and value from initial-value, or zero when it is
+   false; clear velocity and set the acceleration and speed limits."
+  (cond
+    (initial-value
+     (vector-copy! (-> this target) initial-value)
+     (vector-copy! (-> this value) initial-value))
+    (else
+      (vector-reset! (-> this target))
+      (vector-reset! (-> this value))))
+  (vector-reset! (-> this vel))
+  (set! (-> this accel) accel)
+  (set! (-> this max-vel) max-vel)
+  (set! (-> this max-partial) max-partial)
+  (none))
+
+(defmethod update! ((this cam-vector-seeker) (offset vector))
+  "Advance one frame toward target plus optional offset, limiting
+   velocity magnitude by max-vel and the remaining-distance limit."
+  (let ((error (new 'stack-no-clear 'vector))
+        (limit 0.0))
+    (cond
+      (offset
+       (vector+! error (-> this target) offset)
+       (vector-! error error (-> this value)))
+      (else
+        (vector-! error (-> this target) (-> this value))))
+    (set! limit (* (-> this max-partial) (vector-length error)))
+    (vector-float*! error error (* (-> this accel) (-> *display* time-adjust-ratio)))
+    (vector+! (-> this vel) (-> this vel) error)
+    (let ((velocity (vector-length (-> this vel)))
+          (velocity-limit (min limit (-> this max-vel))))
+      (if (< velocity-limit velocity)
+        (vector-float*! (-> this vel) (-> this vel) (/ velocity-limit velocity))))
+    (vector-float*! error (-> this vel) (-> *display* time-adjust-ratio))
+    (vector+! (-> this value) (-> this value) error))
+  (none))
+
+(deftype cam-rotation-tracker (structure)
+  ((inv-mat                 matrix :inline #t :print-as matrix)
+   (no-follow               basic)
+   (follow-pt               vector :inline #t :print-as vector)
+   (follow-off              vector :inline #t :print-as vector)
+   (follow-blend            float)
+   (tilt-adjust             cam-float-seeker :inline #t)
+   (use-point-of-interest   basic)
+   (point-of-interest       vector :inline #t :print-as vector)
+   (point-of-interest-blend cam-float-seeker :inline #t)
+   (underwater-blend        cam-float-seeker :inline #t))
+  (:documentation
+   "Rotate a camera to tack a target point, with some extra features. This is used to aim a
+    camera at target."))
+
+(deftype camera-combiner (process)
+  ((trans             vector :inline #t :print-as vector)
+   (inv-camera-rot    matrix :inline #t :print-as matrix)
+   (fov               float)
+   (interp-val        float)
+   (interp-step       float)
+   (dist-from-src     float)
+   (dist-from-dest    float)
+   (flip-control-axis vector :inline #t)
+   (velocity          vector :inline #t)
+   (tracking-status   cam-track-status)
+   (tracking-options  cam-slave-options-i)
+   (tracking          cam-rotation-tracker :inline #t))
+  (:documentation
+   "The combiner blends two camera-slave outputs during a transition and produces the
+    position, inverse rotation, and field of view used for drawing."))
+
+(deftype camera-slave (process)
+  ((trans                         vector :inline #t :print-as vector)
+   (fov                           float)
+   (fov0                          float)
+   (fov1                          float)
+   (fov-index                     cam-index :inline #t)
+   (tracking                      cam-rotation-tracker :inline #t)
+   (view-off-param                float)
+   (view-off                      vector :inline #t :print-as vector)
+   (min-z-override                float)
+   (view-flat                     vector :inline #t :print-as vector)
+   (string-vel-dir                uint32)
+   (string-trans                  vector :inline #t :print-as vector)
+   (position-spline               tracking-spline :inline #t)
+   (pivot-pt                      vector :inline #t :print-as vector)
+   (pivot-rad                     float)
+   (circular-follow               vector :inline #t)
+   (max-angle-offset              float)
+   (max-angle-curr                float)
+   (options                       cam-slave-options)
+   (cam-entity                    entity-camera)
+   (velocity                      vector :inline #t :print-as vector)
+   (desired-pos                   vector :inline #t :print-as vector)
+   (time-dist-too-far             uint32)
+   (los-state                     slave-los-state)
+   (good-point                    vector :inline #t :print-as vector)
+   (los-tgt-spline-pt             int32)
+   (los-tgt-spline-pt-incarnation int32)
+   (los-last-pos                  vector :inline #t :print-as vector)
+   (intro-curve                   curve :inline #t)
+   (intro-offset                  vector :inline #t)
+   (intro-t                       float)
+   (intro-t-step                  float)
+   (outro-exit-value              float)
+   (spline-exists                 basic)
+   (spline-curve                  curve :inline #t)
+   (spline-offset                 vector :inline #t)
+   (index                         cam-index :inline #t)
+   (saved-pt                      vector :inline #t)
+   (spline-tt                     float)
+   (spline-follow-dist            float)
+   (change-event-from             (pointer process-drawable) :print-as hex)
+   (enter-has-run                 symbol)
+   (blend-from-type               camera-blend-to-type)
+   (blend-to-type                 camera-blend-to-type)
+   (have-phony-joystick           basic)
+   (phony-joystick-x              float)
+   (phony-joystick-y              float)
+   (string-min-val                vector :inline #t)
+   (string-max-val                vector :inline #t)
+   (string-val-locked             basic))
+  (:documentation
+   "One camera placement behavior. The master may keep an outgoing and incoming slave alive
+    together while the combiner transitions between them."))
+
+(deftype camera-master (process)
+  ((master-options      cam-master-options)
+   (num-slaves          int32)
+   (slave               (pointer camera-slave) 2)
+   (slave-options       cam-slave-options)
+   (view-off-param-save float)
+   (changer             uint32 :print-as hex)
+   (cam-entity          entity)
+   (stringMinLength     float)
+   (stringMaxLength     float)
+   (stringMinHeight     float)
+   (stringMaxHeight     float)
+   (string-min          cam-vector-seeker :inline #t)
+   (string-max          cam-vector-seeker :inline #t)
+   (string-push-z       float)
+   (stringCliffHeight   float)
+   (no-intro            uint32)
+   (force-blend         uint32)
+   (force-blend-time    uint32)
+   (local-down          vector :inline #t :print-as vector)
+   (drawable-target     handle)
+   (which-bone          int32)
+   (pov-handle          handle)
+   (pov-bone            int32)
+   (being-attacked      symbol)
+   (attack-start        time-frame)
+   (on-ground           symbol)
+   (under-water         int32)
+   (on-pole             symbol)
+   (tgt-rot-mat         matrix :inline #t :print-as matrix)
+   (tgt-face-mat        matrix :inline #t :print-as matrix)
+   (tpos-old            vector :inline #t :print-as vector)
+   (tpos-curr           vector :inline #t :print-as vector)
+   (target-height       float)
+   (tpos-old-adj        vector :inline #t :print-as vector)
+   (tpos-curr-adj       vector :inline #t :print-as vector)
+   (tpos-tgt            vector :inline #t :print-as vector)
+   (upspeed             float)
+   (pitch-off           vector :inline #t :print-as vector)
+   (foot-offset         float)
+   (head-offset         float)
+   (target-spline       tracking-spline :inline #t)
+   (ease-from           vector :inline #t)
+   (ease-t              float)
+   (ease-step           float)
+   (ease-to             vector :inline #t)
+   (outro-curve         curve :inline #t)
+   (outro-t             float)
+   (outro-t-step        float)
+   (outro-exit-value    float)
+   (water-drip-time     time-frame)
+   (water-drip          sparticle-launch-control)
+   (water-drip-mult     float)
+   (water-drip-speed    float))
+  (:documentation
+   "Coordinates gameplay camera selection and target tracking. It maintains the active
+    slaves, target transforms and tracking trail, and transition state the combiner
+    produces the final rendered camera."))

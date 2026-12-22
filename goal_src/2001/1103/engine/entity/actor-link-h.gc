@@ -1,0 +1,240 @@
+(defun entity-actor-lookup ((lump res-lump) (name symbol) &key (index int 0))
+  "Look up an actor by name or ID in a resource entry. By default, use the
+   first reference. Return #f if the entry or index is missing."
+  (let ((tag (the res-tag 0)))
+    (declare (stack-reg))
+    (let ((refs (res-lump-data lump name (pointer actor-id) :tag-ptr (& tag))))
+      (when (and refs (< index (-> tag elt-count)))
+        (if (= (-> tag elt-type) string)
+            (entity-by-name (-> (the (pointer string) refs) index))
+            (entity-by-aid (-> refs index)))))))
+
+(defun entity-actor-count ((res res-lump) (name symbol))
+  "Return the number of actor references in the named resource entry, or zero
+   when it is absent."
+  (let ((tag (the res-tag 0)))
+    (declare (stack-reg))
+    (let ((refs (res-lump-data res name pointer :tag-ptr (& tag))))
+      (if refs (-> tag elt-count) 0))))
+
+(deftype actor-link-info (basic)
+  ((process process)
+   (next    entity-actor)
+   (prev    entity-actor))
+  (:documentation
+   "Cached neighbors of a process's actor. The next-actor and prev-actor resources define
+    the list.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (proc process)) _type_)
+    (defmethod type-mask ((this _type_) (matching-type type)) uint)
+    (defmethod actor-index ((this _type_)) int)
+    (defmethod refresh-links! ((this _type_)) entity-actor)
+    (defmethod get-next ((this _type_)) entity-actor)
+    (defmethod get-prev ((this _type_)) entity-actor)
+    (defmethod next-process ((this _type_)) process)
+    (defmethod prev-process ((this _type_)) process)
+    (defmethod apply-forward ((this _type_) (callback (function entity-actor object object))
+                              (context object)) none)
+    (defmethod apply-reverse ((this _type_) (callback (function entity-actor object object))
+                              (context object)) none)
+    (defmethod apply-all ((this _type_) (callback (function entity-actor object object))
+                          (context object)) none)
+    (defmethod send-all ((this _type_) (message symbol)) object)
+    (defmethod send-forward ((this _type_) (message symbol)) object)
+    (defmethod send-reverse ((this _type_) (message symbol)) object)
+    (defmethod send-neighbors ((this _type_) (message symbol)) none)
+    (defmethod send-next ((this _type_) (message symbol)) none)
+    (defmethod send-prev ((this _type_) (message symbol)) none)
+    (defmethod actor-count ((this _type_)) int)))
+
+(defmethod next-actor ((this entity-actor))
+  "Resolve the first next-actor reference from this actor's resource data."
+  (declare (inline))
+  (entity-actor-lookup this 'next-actor))
+
+(defmethod prev-actor ((this entity-actor))
+  "Resolve the first prev-actor reference from this actor's resource data."
+  (declare (inline))
+  (entity-actor-lookup this 'prev-actor))
+
+(defmethod new actor-link-info ((allocation symbol) (type-to-make type) (proc process))
+  "Create links for proc from the first next-actor and prev-actor references on
+   its entity."
+  (let ((this (object-new)))
+    (set! (-> this process) proc)
+    (set! (-> this next) (next-actor (-> proc entity)))
+    (set! (-> this prev) (prev-actor (-> proc entity)))
+    this))
+
+(defmethod get-next ((this actor-link-info))
+  "Return the cached next actor."
+  (declare (inline))
+  (-> this next))
+
+(defmethod get-prev ((this actor-link-info))
+  "Return the cached previous actor."
+  (declare (inline))
+  (-> this prev))
+
+(defmethod next-process ((this actor-link-info))
+  "Return the live process attached to the next actor, or false if either is
+   absent."
+  (the process (and (-> this next) (-> this next links process))))
+
+(defmethod prev-process ((this actor-link-info))
+  "Return the live process attached to the previous actor, or false if either
+   is absent."
+  (the process (and (-> this prev) (-> this prev links process))))
+
+(defmethod refresh-links! ((this actor-link-info))
+  "Refresh the cached neighbors from the process entity's resource data and
+   return the next actor."
+  (set! (-> this next) (next-actor (-> this process entity)))
+  (set! (-> this prev) (prev-actor (-> this process entity)))
+  (-> this next))
+
+(defmethod apply-forward ((this actor-link-info)
+                          (callback (function entity-actor object object))
+                          (context object))
+  "Visit each following actor until the callback returns true."
+  (let ((actor (get-next this)))
+    (while actor
+      (if (callback actor context) (return #f))
+      (set! actor (next-actor actor))))
+  (none))
+
+(defmethod apply-reverse ((this actor-link-info)
+                          (callback (function entity-actor object object))
+                          (context object))
+  "Visit preceding actors in reverse order until the callback returns true."
+  (let ((actor (get-prev this)))
+    (while actor
+      (if (callback actor context) (return #f))
+      (set! actor (prev-actor actor))))
+  (none))
+
+(defmethod apply-all ((this actor-link-info)
+                      (callback (function entity-actor object object))
+                      (context object))
+  "Visit the entire list from the first actor until the callback returns true."
+  (let ((actor (-> this process entity)))
+    ;; This performs the previous-link lookup twice per step.
+    (while (prev-actor actor)
+      (set! actor (prev-actor actor)))
+    (while actor
+      (if (callback actor context) (return #f))
+      (set! actor (next-actor actor))))
+  (none))
+
+(defmethod send-forward ((this actor-link-info) (message symbol))
+  "Send a parameterless message to each live process after this actor and
+   return the most recent truthy event result."
+  (let ((iter (get-next this))
+        (result (the object #f)))
+    (while iter
+      (let ((proc (-> iter links process)))
+        (when proc
+          (set! result (or (send-event proc message) result))))
+      (set! iter (next-actor iter)))
+    result))
+
+(defmethod send-reverse ((this actor-link-info) (message symbol))
+  "Send a parameterless message to each live process before this actor and
+   return the most recent truthy event result."
+  (let ((iter (get-prev this))
+        (result (the object #f)))
+    (while iter
+      (let ((proc (-> iter links process)))
+        (when proc
+          (set! result (or (send-event proc message) result))))
+      (set! iter (prev-actor iter)))
+    result))
+
+(defmethod send-next ((this actor-link-info) (message symbol))
+  "Send a parameterless message to the next actor's live process when present."
+  (let ((actor (get-next this)))
+    (when actor
+      (let ((proc (-> actor links process)))
+        (when proc (send-event proc message)))))
+  (none))
+
+(defmethod send-prev ((this actor-link-info) (message symbol))
+  "Send a parameterless message to the previous actor's live process when
+   present."
+  (let ((actor (get-prev this)))
+    (when actor
+      (let ((proc (-> actor links process)))
+        (when proc (send-event proc message)))))
+  (none))
+
+(defmethod send-neighbors ((this actor-link-info) (message symbol))
+  "Send a parameterless message to the next and previous actors' live
+   processes."
+  (send-next this message)
+  (send-prev this message))
+
+(defmethod send-all ((this actor-link-info) (message symbol))
+  "Send a parameterless message to the processes of every actor before and
+   after this one."
+  (send-forward this message)
+  (send-reverse this message))
+
+(defmethod actor-count ((this actor-link-info))
+  "Count all actors in the complete linked list, including this actor."
+  (let ((actor (-> this process entity))
+        (count 0))
+    (while (prev-actor actor)
+      (set! actor (prev-actor actor)))
+    (while actor
+      (+! count 1)
+      (set! actor (next-actor actor)))
+    count))
+
+(defmethod type-mask ((this actor-link-info) (matching-type type))
+  "Return a mask whose nth bit is set when the nth actor in the complete linked
+   list has matching-type."
+  (let ((actor (-> this process entity))
+        (mask (the uint 0))
+        (current-bit 1))
+    (while (prev-actor actor)
+      (set! actor (prev-actor actor)))
+    (while actor
+      (when (= (-> actor etype) matching-type)
+        (logior! mask current-bit))
+      (set! actor (next-actor actor))
+      (set! current-bit (ash current-bit 1)))
+    mask))
+
+(defmethod actor-index ((this actor-link-info))
+  "Return this actor's zero-based index in the list."
+  (let* ((this-actor (-> this process entity))
+         (actor this-actor)
+         (count 0))
+    (while (prev-actor actor)
+      (set! actor (prev-actor actor)))
+    (while (!= actor this-actor)
+      (+! count 1)
+      (set! actor (next-actor actor)))
+    count))
+
+(defun actor-link-subtask-complete-hook ((actor entity-actor) (result (pointer symbol)))
+  "Store the completion flag and return #t if the subtask is unfinished."
+  (cond
+    ((logtest? (-> actor links perm status) (entity-perm-status complete)) (set! (-> result 0) #t) #f)
+    (else (set! (-> result 0) #f) #t)))
+
+(defun actor-link-dead-hook ((actor entity-actor) (result (pointer symbol)))
+  "Store the dead flag and return #t if the actor is alive."
+  (cond
+    ((logtest? (-> actor links perm status) (entity-perm-status dead)) (set! (-> result 0) #t) #f)
+    (else (set! (-> result 0) #f) #t)))
+
+(defun alt-actor-list-subtask-incomplete-count ((proc process-drawable))
+  "Count missing or incomplete actors in the alt-actor list."
+  (let ((count (entity-actor-count (-> proc entity) 'alt-actor))
+        (incomplete 0))
+    (dotimes (i count)
+      (let ((actor (entity-actor-lookup (-> proc entity) 'alt-actor :index i)))
+        (when (or (not actor) (zero? (logand (-> actor links perm status) (entity-perm-status complete))))
+          (+! incomplete 1))))
+    incomplete))

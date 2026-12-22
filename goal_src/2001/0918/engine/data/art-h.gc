@@ -1,0 +1,281 @@
+(deftype-extern shadow-control)
+(deftype-extern shadow-geo)
+(deftype-extern ripple-control)
+(deftype-extern process-drawable process)
+(deftype-extern merc-ctrl)
+(deftype-extern merc-eye-anim-block structure)
+(deftype-extern res-lump)
+
+(define-extern process-drawable-art-error state)
+
+(defmacro check-process-allocation (obj)
+  "Enter the art error state and return null if the process ran out of memory."
+  `(when (zero? ,obj)
+     (go process-drawable-art-error "memory")
+     (return (the ,(current-method-type) 0))))
+
+(deftype joint-anim (basic)
+  ((name   string)
+   (number int16)
+   (length int16))
+  (:documentation
+   "Base class for joint animation data for a single joint.
+    Length is the number of animation frames."))
+
+(deftype joint-anim-matrix (joint-anim)
+  ((data matrix :inline #t 0 :offset 16))
+  (:inspector #f)
+  (:documentation
+   "Unused, uncompressed animation format"))
+
+(deftype joint-anim-transformq (joint-anim)
+  ((data transformq :inline #t 0 :offset 16))
+  (:inspector #f)
+  (:documentation
+   "Unused, uncompressed animation format"))
+
+(deftype joint-anim-drawable (joint-anim)
+  ((data drawable 0))
+  (:documentation "unknown, unused animation format."))
+
+(deftype joint-anim-compressed (joint-anim)
+  ()
+  (:documentation
+   "Compressed animations don't store their data per-joint,
+    instead they store it per-frame for faster access.
+    So this type is empty and just indicates the joint should pull from
+    the art's shared joint animation."))
+
+(deftype joint-anim-frame (structure)
+  ((matrices matrix 2 :inline #t)
+   (data     transformq :inline #t 0))
+  (:documentation
+   "A decompressed joint animation frame. Has align/prejoint as matrix, joints as tf.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (joint-count int)) _type_)))
+
+(defmethod new joint-anim-frame ((allocation symbol) (type-to-make type) (joint-count int))
+  "Allocate a joint-animation frame for joint-count skeleton entries."
+  (let ((extra-transform-count (max 0 (- joint-count 2))))
+    (the joint-anim-frame
+         (new-dynamic-structure allocation type-to-make
+                                (+ (-> type-to-make size)
+                                   (* (size-of transformq) extra-transform-count))))))
+
+(defenum joint-anim-matrix-flags
+  (matrix-0-animated
+   matrix-1-animated)
+  :bit-list #t
+  :type uint32)
+
+(deftype joint-anim-compressed-hdr (structure)
+  ((control-bits uint32 14)
+   (num-joints   uint32)
+   (matrix-bits  joint-anim-matrix-flags))
+  (:documentation
+   "Header for compressed data, indicating the compression type for each channel."))
+
+(deftype joint-anim-compressed-fixed (structure)
+  ((hdr       joint-anim-compressed-hdr :inline #t)
+   (offset-64 uint32)
+   (offset-32 uint32)
+   (offset-16 uint32)
+   (reserved  uint32)
+   (data      vector 133 :inline #t))
+  (:documentation
+   "Constant components shared by every frame. The offsets split the payload into the
+    streams read at 64-, 32-, and 16-bit widths."))
+
+(deftype joint-anim-compressed-frame (structure)
+  ((offset-64 uint32)
+   (offset-32 uint32)
+   (offset-16 uint32)
+   (reserved  uint32)
+   (data      vector 133 :inline #t))
+  (:documentation
+   "Per-frame non-fixed parts of compressed joint data."))
+
+(deftype joint-anim-compressed-control (structure)
+  ((num-frames uint32)
+   (fixed-qwc  uint32)
+   (frame-qwc  uint32)
+   (fixed      joint-anim-compressed-fixed)
+   (data       joint-anim-compressed-frame 1))
+  (:documentation
+   "Pointers to compressed joint data."))
+
+(deftype art (basic)
+  ((name   string :offset 8)
+   (length int32)
+   (extra  res-lump))
+  (:documentation
+   "Common header for art and art groups.")
+  (:methods
+    (defmethod login ((this _type_)) _type_)
+    (defmethod lookup-art ((this _type_) (art-name string) (expected-type type)) joint)
+    (defmethod lookup-idx-of-art ((this _type_) (art-name string) (expected-type type)) int)
+    (defmethod needs-link? ((this _type_)) symbol)))
+
+(deftype art-element (art)
+  ((pad uint8 12 :print-as nothing))
+  (:documentation "Base type for one element in an art-group."))
+
+(deftype art-mesh-anim (art-element)
+  ((data basic 0))
+  (:inspector #f)
+  (:documentation "unused. all animations use joints/skeletons."))
+
+(deftype art-joint-anim (art-element)
+  ((eye-anim-data          merc-eye-anim-block :offset 4)
+   (speed                  float :overlay-at (-> pad 0))
+   (artist-base            float :overlay-at (-> pad 4))
+   (artist-step            float :overlay-at (-> pad 8))
+   (master-art-group-name  string :offset 32)
+   (master-art-group-index int32 :offset 36)
+   (blerc-data             (pointer uint8) :offset 40)
+   (frames                 joint-anim-compressed-control :offset 44)
+   (data                   joint-anim-compressed 0))
+  (:documentation
+   "An animation. Artist base/step map from MAYA to exported animation frames,
+    which may differ to save on space. This can be loaded separately and linked
+    into a master art-group for streamed anims, or can come as part of an art-group.
+    Also stores facial animations in blerc-data and eye animations")
+  (:inspector #f))
+
+(deftype art-group (art)
+  ((info file-info :offset 4)
+   (data art-element 0 :offset 32))
+  (:inspector #f)
+  (:documentation
+   "A collection of indexed art elements, normally stored as an -ag file in level data.")
+  (:methods
+    (defmethod relocate ((this _type_) (heap kheap) (name (pointer uint8))) none :replace #t)
+    (defmethod link-art! ((this _type_)) art-group)
+    (defmethod unlink-art! ((this _type_)) int)))
+
+(deftype art-mesh-geo (art-element)
+  ((data basic 0))
+  (:inspector #f)
+  (:documentation "unused"))
+
+(deftype art-joint-geo (art-element)
+  ((data joint 0))
+  (:inspector #f)
+  (:documentation "unused"))
+
+(deftype skeleton-group (basic)
+  ((art-group-name string)
+   (jgeo           int32)
+   (janim          int32)
+   (bounds         vector :inline #t :print-as vector)
+   (radius         float :overlay-at (-> bounds w) :print-as meters)
+   (mgeo           int32 4)
+   (max-lod        int32)
+   (lod-dist       float 4)
+   (texture-level  int8)
+   (version        int8)
+   (shadow         int8)
+   (sort           int8))
+  (:documentation
+   "Settings for creating a drawable from an art-group. jgeo, janim, mgeo, and shadow
+    are indices into the group. bounds is the model-space culling sphere.
+
+    Each LOD pairs a mesh in mgeo with a distance in lod-dist. LOD 0 has the most
+    detail and max-lod has the least. setup-lods! can override the distances with
+    the lod-dist resource from the joint geometry."))
+
+(deftype lod-group (structure)
+  ((geo  merc-ctrl)
+   (dist float :print-as meters))
+  (:pad-inline-arrays #f)
+  (:documentation "One MERC geometry level and the camera-distance threshold."))
+
+(deftype lod-set (structure)
+  ((lod     lod-group 4 :inline #t)
+   (max-lod int8))
+  (:pad-inline-arrays #f)
+  (:documentation
+   "Up to four levels ordered from most to least detailed. max-lod is the last valid index.")
+  (:methods
+    (defmethod setup-lods! ((this _type_)
+                            (skel-group skeleton-group)
+                            (group art-group)
+                            (owner entity)) _type_)))
+
+(defenum draw-status
+  (needs-clip
+   hidden
+   no-anim
+   was-drawn
+   no-skeleton-update
+   skip-bones
+   do-not-check-distance
+   has-joint-channels)
+  :bit-list #t
+  :type uint8)
+
+(defenum draw-effect
+  (drweff0 ;; TODO: name
+   drweff1 ;; TODO: name
+   drweff2 ;; TODO: name
+   title
+   drweff4 ;; TODO: name
+   drweff5 ;; TODO: name
+   drweff6 ;; TODO: name
+   drweff7) ;; TODO: name
+  :type uint8)
+
+(deftype draw-control (basic)
+  ((status                   draw-status)
+   (matrix-type              uint8)
+   (data-format              uint8)
+   (global-effect            draw-effect)
+   (art-group                art-group)
+   (jgeo                     art-joint-geo)
+   (mgeo                     merc-ctrl)
+   (dma-add-func             (function process-drawable draw-control symbol object none))
+   (skeleton                 skeleton)
+   (lod-set                  lod-set :inline #t)
+   (lod                      lod-group 4 :inline #t :overlay-at (-> lod-set lod 0))
+   (max-lod                  int8 :overlay-at (-> lod-set max-lod))
+   (force-lod                int8)
+   (cur-lod                  int8)
+   (desired-lod              int8)
+   (ripple                   ripple-control)
+   (dummy                    uint32 2)
+   (death-timer              uint8)
+   (death-timer-org          uint8)
+   (death-vertex-skip        uint16)
+   (death-effect             uint32)
+   (sink-group               dma-foreground-sink-group)
+   (process                  process)
+   (shadow                   shadow-geo)
+   (shadow-ctrl              shadow-control)
+   (origin                   vector :inline #t :print-as vector)
+   (bounds                   vector :inline #t :print-as vector)
+   (radius                   float :overlay-at (-> bounds w) :print-as meters)
+   (color-mult               rgbaf :inline #t)
+   (color-emissive           rgbaf :inline #t)
+   (secondary-interp         float)
+   (current-secondary-interp float)
+   (shadow-mask              uint8)
+   (level-index              uint8)
+   (origin-joint-index       uint8))
+  (:documentation
+   "Complete foreground drawing state. force-lod is negative for automatic distance
+    selection. secondary-interp requests suppression of the secondary directional lights;
+    its current value moves toward the request over several frames. shadow-mask selects
+    which mood-transition shadow regions affect that suppression.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (proc process) (geo art-joint-geo)) _type_)
+    (defmethod root-pos ((this _type_)) vector)
+    (defmethod lod-set! ((this _type_) (index int)) none)
+    (defmethod lods-assign! ((this _type_) (lods lod-set)) none)))
+
+(defmethod root-pos ((this draw-control))
+  "Return the root bone position; the skeleton must already be current."
+  (declare (inline))
+  (-> this skeleton data 0 position))
+
+(defun-extern matrix-from-joint-anim-frame ((compressed joint-anim-compressed-control)
+                                          (matrix-index int) (frame-index int)) matrix)

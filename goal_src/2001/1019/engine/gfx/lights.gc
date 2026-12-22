@@ -1,0 +1,35 @@
+(defun light-slerp ((out light) (a light) (b light) (alpha float))
+  "Blend light a toward b into out, clamping alpha to 0 through 1.
+   Color and level are interpolated linearly. Direction uses spherical interpolation."
+  (set! alpha (max 0.0 (min 1.0 alpha)))
+  (vector-lerp! (-> out color) (-> a color) (-> b color) alpha)
+  (vector-deg-slerp (-> out direction) (-> a direction) (-> b direction) alpha)
+  (set! (-> out levels x) ((inline lerp) (-> a levels x) (-> b levels x) alpha))
+  out)
+
+(defun light-group-slerp ((out light-group) (a light-group) (b light-group) (alpha float))
+  "Blend all three directional lights and the ambient light from
+   group a toward group b into out."
+  (dotimes (i 4)
+    (light-slerp (-> out lights i) (-> a lights i) (-> b lights i) alpha))
+  out)
+
+(defun light-group-process! ((lights vu-lights) (group light-group) (vector-a vector) (vector-b vector))
+  "Convert group into the transposed VU lighting layout in lights.
+   Unused."
+  (let ((angle (rotate-y<-vector+vector vector-b vector-a)))
+    (vu-lights<-light-group! lights group)))
+
+(define *default-lights* (new 'global 'vu-lights))
+
+(defun vu-lights-default! ((lights vu-lights))
+  "Initialize lights with neutral axis directions, white, dim gray,
+   and black directional colors, and 0.3 gray ambient light."
+  (vector-set! (-> lights ambient) 0.3 0.3 0.3 1.0)
+  (vector-set! (-> lights color 0) 1.0 1.0 1.0 1.0)
+  (vector-set! (-> lights color 1) 0.2 0.2 0.2 1.0)
+  (vector-set! (-> lights color 2) 0.0 0.0 0.0 1.0)
+  (vector-set! (-> lights direction 0) 1.0 0.0 0.0 1.0)
+  (vector-set! (-> lights direction 1) 0.0 1.0 0.0 1.0)
+  (vector-set! (-> lights direction 2) 0.0 0.0 1.0 1.0)
+  lights)

@@ -1,0 +1,228 @@
+(deftype tfragment-stats (structure)
+  ((num-tris   uint16 4)
+   (num-dverts uint16 4))
+  (:documentation "Triangle and strip vertex counts for each level of detail."))
+
+(deftype tfragment-debug-data (structure)
+  ((stats       tfragment-stats :inline #t)
+   (debug-lines (array vector-array)))
+  (:documentation "Mesh statistics and wireframe lines for debugging."))
+
+(deftype generic-tfragment (structure)
+  ((dummy int32))
+  (:documentation "Unused placeholder for the generic renderer."))
+
+;; Distant patches use the base mesh. As the camera gets closer, level 0
+;; subdivides the base mesh and level 1 subdivides it again. Each subdivision
+;; adds vertices along edges and replaces the draw order and triangle strips.
+;;
+;; All three meshes share one block of VIF data. Here's an example from
+;; beach-vis, in memory order. Each X marks data uploaded for that mesh.
+;; Offsets and sizes are in 16-byte quadwords (QW) and vary by fragment.
+;;
+;;   Offset  Size  Contents                                   Base   Level 0   Level 1
+;;        0     4  Base draw order and strips                   X
+;;        4    31  Control, shaders, base points and vertices   X       X         X
+;;       35     5  Level 0 draw order and strips                        X
+;;       40    19  Level 0 vertices, point records and                  X         X
+;;                   interpolation tables
+;;       59    24  Level 1 vertices, point records and                            X
+;;                   interpolation tables, plus level 1
+;;                   draw order and strips
+;;                 Total QW sent                               35      55        74
+;;
+;; Each DMA REF needs a start address and a quadword count (QWC).
+;; dma-common and dma-level-0 start at the same address but differ in length.
+;;
+;;   Mesh      REF address   REF count    Example
+;;   Base      dma-base      dma-qwc[1]   35 QW starting at 0
+;;   Level 0   dma-level-0   dma-qwc[3]   55 QW starting at 4
+;;   Level 1   dma-common    dma-qwc[0]   31 QW starting at 4
+;;           + dma-level-1   dma-qwc[2]   43 QW starting at 40
+;;
+;; The two level 1 REFs skip just the level 0 draw order and strips.
+;; The second REF includes the level 0 vertices that level 1 still needs.
+;;
+;; The EE appends a DMA CNT with the selected mesh's vertex colors from
+;; the current time-of-day palette. Four RGBA colors fit in each quadword.
+(deftype tfragment (drawable)
+  ((color-index       uint16 :offset 6)
+   (debug-data        tfragment-debug-data :offset 8)
+   (color-indices     uint32 :offset 12 :print-as hex) ;; one uint16 palette index per vertex
+   (colors            uint32 :overlay-at color-indices :print-as hex)
+   (dma-chain         uint32 3)
+   (dma-common        uint32 :overlay-at (-> dma-chain 0) :print-as hex)
+   (dma-level-0       uint32 :overlay-at (-> dma-chain 0) :print-as hex)
+   (dma-base          uint32 :overlay-at (-> dma-chain 1) :print-as hex)
+   (dma-level-1       uint32 :overlay-at (-> dma-chain 2) :print-as hex)
+   (dma-qwc           uint8 4 :offset 44)
+   (shader            (inline-array adgif-shader) :offset 48 :print-as hex)
+   (num-shaders       uint8 :offset 52)
+   ;; Each count includes the colors from coarser levels.
+   (num-base-colors   uint8 :offset 53)
+   (num-level0-colors uint8 :offset 54)
+   (num-level1-colors uint8 :offset 55)
+   (color-offset      uint8 :offset 56) ;; VU1 quadword address of the first color
+   (color-count       uint8 :offset 57)
+   (pad0              uint8 :offset 58)
+   (pad1              uint8 :offset 59)
+   (generic           generic-tfragment))
+  (:documentation "One independently culled terrain patch with up to two levels of subdivision."))
+
+(deftype drawable-inline-array-tfrag (drawable-inline-array)
+  ((data tfragment 1 :inline #t))
+  (:inspector #f)
+  (:documentation "Terrain patches at the leaves of the drawable tree."))
+
+(deftype drawable-inline-array-trans-tfrag (drawable-inline-array-tfrag)
+  ((data2 tfragment 1 :inline #t))
+  (:inspector #f)
+  (:documentation "Array of terrain fragments for the transparent pass."))
+
+(deftype drawable-tree-tfrag (drawable-tree)
+  ((time-of-day-pal time-of-day-palette :offset 12)
+   (arrays          drawable-inline-array 1 :overlay-at (-> data 0)))
+  (:inspector #f)
+  (:documentation
+   "Each array holds one level of the tree, starting at the root. The last array
+    contains terrain patches. The others contain bounding spheres in draw-nodes.
+    All patches in the tree share one time-of-day palette."))
+
+(deftype drawable-tree-trans-tfrag (drawable-tree-tfrag)
+  ()
+  (:inspector #f))
+
+(deftype drawable-tree-dirt-tfrag (drawable-tree-tfrag)
+  ()
+  (:inspector #f))
+
+(deftype drawable-tree-ice-tfrag (drawable-tree-tfrag)
+  ()
+  (:inspector #f))
+
+(deftype drawable-tree-lowres-tfrag (drawable-tree-tfrag)
+  ()
+  (:inspector #f))
+
+(deftype drawable-tree-lowres-trans-tfrag (drawable-tree-trans-tfrag)
+  ()
+  (:inspector #f))
+
+(deftype tfrag-dists (structure)
+  ((data   uint32 16)
+   (vector vector 4 :inline #t :overlay-at (-> data 0))
+   (k0s    vector 2 :inline #t :overlay-at (-> data 0))
+   (k1s    vector 2 :inline #t :overlay-at (-> data 8)))
+  (:documentation
+   "One pair of coefficients per subdivision level. As the camera moves away,
+    each new vertex moves toward the midpoint of its parent edge.
+
+    weight.xy = k1s[level].xy + k0s[level].xy * position.w
+    VU1 clamps x to [0, 0.5] and y to [0, 1]. k0s[level].w is the collapse distance."))
+
+(deftype tfrag-data (structure)
+  ((data        uint32 56 :offset 0)
+   (vector      vector 14 :inline #t :overlay-at (-> data 0))
+   (fog         vector :inline #t :overlay-at (-> vector 0))
+   (val         vector :inline #t :overlay-at (-> vector 1))
+   (strgif      qword :inline #t :overlay-at (-> data 8))
+   (fangif      qword :inline #t :overlay-at (-> data 12))
+   (adgif       qword :inline #t :overlay-at (-> data 16))
+   (hvdf-offset vector :inline #t :overlay-at (-> vector 5))
+   (hmge-scale  vector :inline #t :overlay-at (-> vector 6))
+   (invh-scale  vector :inline #t :overlay-at (-> vector 7))
+   (ambient     vector :inline #t :overlay-at (-> vector 8))
+   (guard       vector :inline #t :overlay-at (-> vector 9))
+   (dists       tfrag-dists :inline #t :overlay-at (-> data 40))
+   (k0s         uint128 2 :overlay-at (-> data 40))
+   (k1s         uint128 2 :overlay-at (-> data 48)))
+  (:documentation "VU1 constants and GIF templates for terrain drawing."))
+
+(deftype tfrag-control (structure)
+  ((num-base-points           uint32)
+   (num-shared-base-points    uint32)
+   (num-level0-points         uint32)
+   (num-shared-level0-points  uint32)
+   (num-level1-points         uint32)
+   (num-shared-level1-points  uint32)
+   (ptr-vtxdata               uint32)
+   (ptr-base-points           uint32)
+   (ptr-shared-base-points    uint32)
+   (ptr-level0-points         uint32)
+   (ptr-shared-level0-points  uint32)
+   (ptr-level1-points         uint32)
+   (ptr-shared-level1-points  uint32)
+   (ptr-draw-points           uint32)
+   (ptr-interpolated-0        uint32)
+   (ptr-shared-interpolated-0 uint32)
+   (ptr-interpolated1         uint32)
+   (ptr-shared-interpolated1  uint32)
+   (ptr-strip-data            uint32)
+   (ptr-texture-data          uint32))
+  (:documentation
+   "Point counts and VU1 quadword addresses for one patch. Points store texture
+    coordinates and reference vertices by address. Several points can share a
+    vertex when they need different texture coordinates."))
+
+(deftype tfrag-stats (structure)
+  ((from         int32)
+   (to           int32)
+   (cnt          int32)
+   (tris         int32)
+   (tfaces       int32)
+   (tfrags       int32)
+   (dtris        int32)
+   (base-verts   int32)
+   (level0-verts int32)
+   (level1-verts int32)
+   (dma-cnt      int32)
+   (dma-dta      int32)
+   (dma-tex      int32)
+   (strips       int32)
+   (drawpoints   int32)
+   (vif          int32))
+  (:documentation "Terrain geometry counts for the current frame."))
+
+(deftype tfrag-packet (structure)
+  ((tag uint128 2))
+  (:documentation "Pair of terrain packet tags."))
+
+(deftype tfrag-work (structure)
+  ((base-tmpl             dma-packet :inline #t)
+   (level-0-tmpl          dma-packet :inline #t)
+   (common-tmpl           dma-packet :inline #t)
+   (level-1-tmpl          dma-packet :inline #t)
+   (color-tmpl            dma-packet :inline #t)
+   ;; Far to near, from *subdivide-settings*. The EE adds these negative
+   ;; thresholds to the fragment distance to select the level of detail.
+   (frag-dists            vector :inline #t) ;; -meters[0], -meters[1], -meters[2], -meters[4]
+   (max-dist              vector :inline #t)
+   (min-dist              vector :inline #t)
+   (color-ptr             vector4w :inline #t)
+   (tr-stat-tfrag         tr-stat)
+   (tr-stat-tfrag-near    tr-stat)
+   (vu1-enable-tfrag      int32)
+   (vu1-enable-tfrag-near int32)
+   (cur-vis-bits          uint32)
+   (end-vis-bits          uint32)
+   (src-ptr               uint32)
+   (last-call             uint32)
+   (dma-buffer            basic)
+   (test-id               uint32)
+   (wait-from-spr         uint32)
+   (wait-to-spr           uint32)
+   (near-wait-from-spr    uint32)
+   (near-wait-to-spr      uint32))
+  (:documentation
+   "DMA packet templates, distance thresholds and visibility pointers for the
+    terrain pass. The near pass tracks scratchpad stalls separately."))
+
+(deftype tfrag-dma (structure)
+  ((banka  tfragment 16 :inline #t)
+   (bankb  tfragment 16 :inline #t)
+   (outa   uint128 128)
+   (outb   uint128 128)
+   (colors rgba 2048))
+  (:documentation
+   "Double-buffered fragment headers and output packets in scratchpad memory.
+    Both banks share the current time-of-day palette."))

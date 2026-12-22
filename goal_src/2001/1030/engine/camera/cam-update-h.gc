@@ -1,0 +1,22 @@
+(defenum external-cam-option
+  (allow-z)
+  :bit-list #t
+  :type int32)
+
+(define *external-cam-options* (external-cam-option))
+
+(define *external-cam-mode* #f)
+
+(define-perm *camera-look-through-other* int 0)
+
+(define-perm *camera-other-fov* bfloat (new 'static 'bfloat :data 11650.845))
+
+(define-perm *camera-other-trans* vector (vector-reset! (new 'global 'vector)))
+
+(define-perm *camera-other-matrix* matrix (matrix-identity! (new 'global 'matrix)))
+
+(define-perm *camera-smush-control* smush-control (reset! (new 'global 'smush-control)))
+
+(define-perm *camera-other-root* vector (vector-reset! (new 'global 'vector)))
+
+(none)

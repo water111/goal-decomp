@@ -1,0 +1,162 @@
+(deftype collide-using-spheres-params (structure)
+  ((spheres      (inline-array sphere) :print-as hex)
+   (num-spheres  uint32)
+   (collide-with collide-kind)
+   (proc         process-drawable)
+   (ignore-pat   pat-surface)
+   (solid-only   symbol))
+  (:documentation
+   "Inputs for a collision query against up to 64 spheres. The cache is filled for their
+    combined bounds, excluding proc and ignore-pat, then the spheres are tested against
+    matching cached primitives; solid-only restricts the test to solid primitives."))
+
+(deftype collide-puss-sphere (structure)
+  ((bsphere sphere :inline #t)
+   (bbox4w  bounding-box4w :inline #t))
+  (:documentation
+   "One query sphere and its integer-coordinate bounding box in the sphere-probe scratchpad
+    work. PUSS = prim-using-spheres ?"))
+
+(deftype collide-puss-work (structure)
+  ((closest-pt     vector :inline #t)
+   (tri-normal     vector :inline #t)
+   (tri-bbox4w     bounding-box4w :inline #t)
+   (spheres-bbox4w bounding-box4w :inline #t)
+   (spheres        collide-puss-sphere 64 :inline #t))
+  (:documentation
+   "Scratchpad work for testing the cached primitives against as many as 64 query spheres.
+    PUSS = prim-using-spheres ?")
+  (:methods
+    (defmethod check-mesh-prim-against-spheres ((this _type_) (arg1 collide-cache-prim)
+                                                (arg2 collide-using-spheres-params)) symbol)
+    (defmethod check-sphere-prim-against-spheres ((this _type_) (arg1 collide-cache-prim)
+                                                  (arg2 collide-using-spheres-params)) symbol)))
+
+(deftype collide-puyp-work (structure)
+  ((best-u     float)
+   (ignore-pat pat-surface)
+   (tri-out    collide-tri-result)
+   (start-pos  vector :inline #t)
+   (move-dist  vector :inline #t))
+  (:documentation
+   "Working state for a downward Y probe. best-u tracks the nearest hit along move-dist and
+    tri-out receives its surface, point, normal, and representative vertices. PUYP =
+    prim-using-y-probe"))
+
+(deftype collide-cache-tri (structure)
+  ((vertex     vector 3 :inline #t)
+   (extra-quad uint8 16)
+   (pat        pat-surface :overlay-at extra-quad)
+   (prim-index uint16 :offset 52)
+   (user16     uint16 :offset 54)
+   (user32     uint32 2 :offset 56))
+  (:documentation "One world-space triangle in the collision cache."))
+
+(deftype collide-cache-prim (structure)
+  ((prim-core    collide-prim-core :inline #t)
+   (extra-quad uint8 16)
+   (ccache       collide-cache :overlay-at extra-quad)
+   (prim         collide-shape-prim :offset 36)
+   (first-tri    uint16 :offset 40)
+   (num-tris     uint16 :offset 42)
+   (unused       uint8 4 :offset 44)
+   (world-sphere vector :inline #t :overlay-at (-> prim-core world-sphere) :print-as vector)
+   (collide-as   collide-kind :overlay-at (-> prim-core collide-as))
+   (action       collide-action :overlay-at (-> prim-core action))
+   (offense      collide-offense :overlay-at (-> prim-core offense))
+   (prim-type    int8 :overlay-at (-> prim-core prim-type)))
+  (:documentation
+   "One cached collision primitive. It keeps the common primitive core inline and either
+    references a sphere primitive or a contiguous range of cached triangles.")
+  (:methods
+    (defmethod resolve-moving-sphere-tri ((this _type_) (result collide-tri-result)
+                                          (sphere collide-prim-core) (move vector) (best-u float)
+                                          (action collide-action)) float)
+    (defmethod resolve-moving-sphere-sphere ((this _type_) (result collide-tri-result)
+                                             (sphere collide-prim-core) (move vector) (best-u float)
+                                             (action collide-action)) float)))
+
+(deftype collide-cache (basic)
+  ((num-tris      int32)
+   (num-prims     int32)
+   (ignore-mask   pat-surface)
+   (proc          process-drawable)
+   (collide-box   bounding-box :inline #t)
+   (collide-box4w bounding-box4w :inline #t)
+   (collide-with  collide-kind)
+   (prims         collide-cache-prim 100 :inline #t)
+   (tris          collide-cache-tri 301 :inline #t))
+  (:documentation
+   "Temporary geometry for collision queries that may hit background fragments, dynamic
+    foreground shapes, or water. Fill methods collect broad-phase candidates into
+    world-space primitives and triangles; probe methods then perform line-sphere, vertical,
+    or multi-sphere tests.")
+  (:methods
+    (defmethod debug-draw ((this _type_)) none)
+    (defmethod fill-and-probe-using-line-sphere ((this _type_) (origin vector) (ray vector)
+                                                 (radius float) (kind collide-kind) (owner process)
+                                                 (hit collide-tri-result)
+                                                 (surface pat-surface)) float)
+    (defmethod fill-and-probe-using-spheres ((this _type_) (params collide-using-spheres-params)) symbol)
+    (defmethod fill-and-probe-using-y-probe ((this _type_) (origin vector) (distance float)
+                                             (kind collide-kind) (owner process-drawable)
+                                             (hit collide-tri-result)
+                                             (surface pat-surface)) float)
+    (defmethod fill-using-bounding-box ((this _type_) (box bounding-box) (kind collide-kind)
+                                        (owner process-drawable)
+                                        (surface pat-surface)) none)
+    (defmethod fill-using-line-sphere ((this _type_) (origin vector) (ray vector) (radius float)
+                                       (kind collide-kind) (owner process-drawable)
+                                       (surface pat-surface)) none)
+    (defmethod fill-using-spheres ((this _type_) (arg1 collide-using-spheres-params)) none)
+    (defmethod fill-using-y-probe ((this _type_) (arg1 vector) (arg2 float) (arg3 collide-kind)
+                                   (arg4 process-drawable)
+                                   (arg5 pat-surface)) none)
+    (defmethod initialize ((this _type_)) none)
+    (defmethod probe-using-line-sphere ((this _type_) (origin vector) (ray vector) (radius float)
+                                        (kind collide-kind) (hit collide-tri-result)
+                                        (surface pat-surface)) float)
+    (defmethod probe-using-spheres ((this _type_) (params collide-using-spheres-params)) symbol)
+    (defmethod probe-using-y-probe ((this _type_) (arg1 vector) (arg2 float) (arg3 collide-kind)
+                                    (arg4 collide-tri-result)
+                                    (arg5 pat-surface)) float)
+    (defmethod fill-from-background ((this _type_) (arg1 (function bsp-header int collide-list none))
+                                     (arg2 (function collide-cache collide-frag-mesh none))) none)
+    (defmethod fill-from-foreground-using-box ((this _type_)) none)
+    (defmethod fill-from-foreground-using-line-sphere ((this _type_)) none)
+    (defmethod fill-from-foreground-using-y-probe ((this _type_)) none)
+    (defmethod fill-from-water ((this _type_) (water water-control)) none)
+    (defmethod load-mesh-from-spad-in-box ((this _type_) (arg1 collide-frag-mesh)) none)
+    (defmethod load-mesh-from-spad-in-line-sphere ((this _type_) (arg1 collide-frag-mesh)) none)
+    (defmethod load-mesh-from-spad-in-y-probe ((this _type_) (arg1 collide-frag-mesh)) none)
+    (defmethod transform-collide-mesh-in-spad ((this _type_) (arg1 collide-frag-mesh)) none)
+    (defmethod puyp-mesh ((this _type_) (arg1 collide-puyp-work) (arg2 collide-cache-prim)) none)
+    (defmethod puyp-sphere ((this _type_) (arg1 collide-puyp-work) (arg2 collide-cache-prim)) vector)
+    (defmethod unpack-background-collide-mesh ((this _type_) (arg1 collide-frag-mesh) (arg2 basic)
+                                               (arg3 int)) none)))
+
+(deftype collide-list-item (structure)
+  ((mesh collide-frag-mesh)
+   (inst basic))
+  (:documentation
+   "One background broad-phase result: a packed collision fragment and its optional TIE
+    instance."))
+
+(deftype collide-list (structure)
+  ((num-items int32)
+   (items     collide-list-item 256 :inline #t))
+  (:documentation
+   "Fixed-capacity list of background collision fragments selected by a broad-phase
+    traversal."))
+
+(deftype collide-work (structure)
+  ((collide-sphere-neg-r sphere :inline #t)
+   (collide-box4w        bounding-box4w :inline #t)
+   (inv-mat              matrix :inline #t))
+  (:documentation
+   "Shared broad-phase work for the current cache fill: an enclosing sphere, integer
+    bounding box, and inverse transform for a rotated line-sphere volume."))
+
+(define-perm *collide-work* collide-work (new 'global 'collide-work))
+(define-perm *collide-cache* collide-cache (new 'global 'collide-cache))
+(define-perm *collide-list* collide-list (new 'global 'collide-list))

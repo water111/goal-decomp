@@ -1,0 +1,593 @@
+(defenum surface-flags
+  (allow-look-around
+   dive
+   surf02 ;; TODO: name
+   no-turn-around
+   no-rotate-toward-transv
+   always-rotate-toward-transv
+   prevent-jump
+   prevent-attacks-during-launch-jump
+   prevent-hand-attack
+   prevent-feet-attack
+   allow-edge-grab
+   jump
+   attacking
+   ducking
+   moving-ground)
+  :bit-list #t
+  :type uint32)
+
+;; A surface stores movement tuning parameters. Physical ground
+;; materials such as stone or ice provide a base, while states such as
+;; jumping, attacking, riding, and swimming provide modifier profiles. Each frame
+;; surface-mult! multiplies their numeric parameters to build current-surface.
+
+(deftype surface (basic)
+  ((name              symbol)
+   (data              float 30)
+   (turnv             float :overlay-at data) ;; maximum rate for turning the facing direction
+   (turnvv            float :overlay-at (-> data 1)) ;; maximum rate for steering the target direction
+   (tiltv             float :overlay-at (-> data 2)) ;; maximum rate for leaning toward the surface normal
+   (tiltvv            float :overlay-at (-> data 3)) ;; unused
+   (transv-max        float :overlay-at (-> data 4)) ;; hard speed limit
+   (target-speed      float :overlay-at (-> data 5)) ;; full-stick speed that acceleration seeks
+   (seek0             float :overlay-at (-> data 6)) ;; acceleration with input aligned to motion
+   (seek90            float :overlay-at (-> data 7)) ;; acceleration with input perpendicular to motion
+   (seek180           float :overlay-at (-> data 8)) ;; braking/reversal with input opposing motion
+   (fric              float :overlay-at (-> data 9)) ;; deceleration above the desired speed
+   (nonlin-fric-dist  float :overlay-at (-> data 10)) ;; scale for stronger high-speed friction
+   (slip-factor       float :overlay-at (-> data 11)) ;; scale applied to gravity-driven slipping
+   (slide-factor      float :overlay-at (-> data 12)) ;; downhill tangent contribution while sliding
+   (slope-up-factor   float :overlay-at (-> data 13)) ;; uphill speed scale
+   (slope-down-factor float :overlay-at (-> data 14)) ;; downhill speed scale
+   (slope-slip-angle  float :overlay-at (-> data 15))
+   (impact-fric       float :overlay-at (-> data 16))
+   (bend-factor       float :overlay-at (-> data 17)) ;; amount local up bends toward the ground normal
+   (bend-speed        float :overlay-at (-> data 18))
+   (alignv            float :overlay-at (-> data 19))
+   (slope-up-traction float :overlay-at (-> data 20)) ;; uphill grip; lower values permit more sliding
+   (align-speed       float :overlay-at (-> data 21))
+   (hook              function 4)
+   (active-hook       (function none) :overlay-at hook)
+   (touch-hook        (function none) :overlay-at (-> hook 1))
+   (impact-hook       function :overlay-at (-> hook 2))
+   (mult-hook         (function surface surface surface int float) :overlay-at (-> hook 3))
+   (dataw             uint32 2)
+   (mode              symbol :overlay-at dataw)
+   (flags             surface-flags :overlay-at (-> dataw 1)))
+  (:documentation
+   "Movement parameters for a ground material or a player state. Numeric modifiers multiply
+    the material values."))
+
+;; The old drag equations still use 60 Hz even though vel-tick now uses game ticks.
+(defmacro vel-frame (velocity)
+  `(* (/ 1.0 NTSC_FRAMES_PER_SECOND) ,velocity))
+
+;; these calc-terminal functions are unused.
+(defun calc-terminal-vel ((acceleration float) (constant-drag float) (drag-coefficient float))
+  "Compute the final velocity for the legacy linear drag equation from per-second
+   acceleration, constant drag, and the linear drag coefficient."
+  (- (* (/ (- (vel-frame acceleration) constant-drag) drag-coefficient) (- 1.0 drag-coefficient)) constant-drag))
+
+(defun calc-terminal2-vel ((acceleration float) (constant-drag float) (drag-coefficient float)
+                           (reserved float))
+  "Terminal velocity under constant and quadratic drag."
+  (let ((speed (sqrtf (/ (- (vel-frame acceleration) constant-drag) drag-coefficient))))
+    (- speed (+ constant-drag (* drag-coefficient (* speed speed))))))
+
+(defun calc-terminal4-vel ((acceleration float) (constant-drag float) (drag-coefficient float))
+  "Compute the final velocity for the legacy fourth-power drag equation from
+   per-second acceleration, constant drag, and the drag coefficient."
+  (let ((speed (sqrtf (sqrtf (/ (- (vel-frame acceleration) constant-drag) drag-coefficient)))))
+    (- speed (+ constant-drag (* drag-coefficient (* (* speed speed) speed speed))))))
+
+(defmethod print ((this surface))
+  ;; BUG: Six fields in the format string, but only five arguments.
+  (format #t
+          "#<surface f0:~m f1:~f tf+:~f tf-:~f sf:~f tvv:~m"
+          (-> this turnv)
+          (-> this turnvv)
+          (-> this tiltv)
+          (-> this tiltvv)
+          (-> this transv-max))
+  (format #t "  tm:~m rv:~R rvv:~R @ #x~X>" (-> this target-speed) (-> this seek0) (-> this seek90) this)
+  this)
+
+(defmacro surface-copy-hooks! (dst src0 src1)
+  "Prefer src1's hooks, falling back to src0. Copy the mode and flags from src1."
+  `(begin
+    (dotimes (i 4)
+      (set! (-> ,dst hook i)
+            (cond
+              ((and (nonzero? (-> ,src1 hook i)) (!= (-> ,src1 hook i) nothing)) (-> ,src1 hook i))
+              ((and (nonzero? (-> ,src0 hook i)) (!= (-> ,src0 hook i) nothing)) (-> ,src0 hook i))
+              (else nothing))))
+    (dotimes (i 2)
+      (set! (-> ,dst dataw i) (-> ,src1 dataw i)))))
+
+(defun surface-interp! ((dst surface) (src0 surface) (src1 surface) (amount float))
+  "Blend src0 toward src1 into dst.
+   Linearly interpolate all 30 numeric parameters. For each hook, prefer a nonempty src1
+   hook, then a nonempty src0 hook, then nothing. Copy mode and flags from src1."
+  (dotimes (i 30)
+    (set! (-> dst data i) (+ (* (-> src1 data i) amount) (* (-> src0 data i) (- 1.0 amount)))))
+  (surface-copy-hooks! dst src0 src1)
+  dst)
+
+(defun surface-mult! ((dst surface) (src0 surface) (src1 surface))
+  "Combine src0 and src1 into dst.
+   Multiply all 30 numeric parameters, select each hook from src1 then src0, copy mode from
+   src1, OR both flag sets, and call the selected mult-hook with pass 1."
+  (dotimes (i 30)
+    (set! (-> dst data i) (* (-> src1 data i) (-> src0 data i))))
+  (surface-copy-hooks! dst src0 src1)
+  ;; Combine the base and modifier flags after copying src1's mode.
+  (set! (-> dst flags) (logior (-> src0 flags) (-> src1 flags)))
+  ((-> dst mult-hook) dst src0 src1 1)
+  dst)
+
+(defun surface-clamp-speed ((dst surface) (src0 surface) (src1 surface) (pass int))
+  "On pass 1, clamp dst's maximum and target speeds to the corresponding minima of dst
+   and src0. src1 is unused but retained for the mult-hook interface."
+  (when (= pass 1)
+    (set! (-> dst transv-max) (min (-> dst transv-max) (-> src0 transv-max)))
+    (set! (-> dst target-speed) (min (-> dst target-speed) (-> src0 target-speed)))))
+
+;; Movement modifiers
+
+(defmacro define-mods (var name
+    &key (turnv '(deg 720))
+    &key (turnvv '(deg 2880))
+    &key (tiltv '(deg 360))
+    &key (tiltvv '(deg 720))
+    &key (transv-max '(meters 10))
+    &key (target-speed '(meters 10))
+    &key (seek0 1.0)
+    &key (seek90 1.0)
+    &key (seek180 1.0)
+    &key (fric 1.0)
+    &key (nonlin-fric-dist 1.0)
+    &key (slip-factor 1.0)
+    &key (slide-factor 1.0)
+    &key (slope-up-factor 1.0)
+    &key (slope-down-factor 1.0)
+    &key (slope-slip-angle 1.0)
+    &key (impact-fric 1.0)
+    &key (bend-factor 1.0)
+    &key (bend-speed 1.0)
+    &key (alignv 1.0)
+    &key (slope-up-traction 1.0)
+    &key (align-speed 1.0)
+    &key (mode #f)
+    &key (flags #f)
+    &key (clamp-speed #f))
+  "Default to walking speeds and turn rates. Other multipliers default to 1.0."
+  (let ((profile `(new 'static 'surface
+                     :name ',name
+                     :turnv ,turnv
+                     :turnvv ,turnvv
+                     :tiltv ,tiltv
+                     :tiltvv ,tiltvv
+                     :transv-max ,transv-max
+                     :target-speed ,target-speed
+                     :seek0 ,seek0
+                     :seek90 ,seek90
+                     :seek180 ,seek180
+                     :fric ,fric
+                     :nonlin-fric-dist ,nonlin-fric-dist
+                     :slip-factor ,slip-factor
+                     :slide-factor ,slide-factor
+                     :slope-up-factor ,slope-up-factor
+                     :slope-down-factor ,slope-down-factor
+                     :slope-slip-angle ,slope-slip-angle
+                     :impact-fric ,impact-fric
+                     :bend-factor ,bend-factor
+                     :bend-speed ,bend-speed
+                     :alignv ,alignv
+                     :slope-up-traction ,slope-up-traction
+                     :align-speed ,align-speed
+                     ,@(if mode (list ':mode mode) '())
+                     ,@(if flags (list ':flags flags) '()))))
+    (if clamp-speed
+        `(let ((profile ,profile))
+           (set! (-> profile mult-hook) surface-clamp-speed)
+           (define ,var profile))
+        `(define ,var ,profile))))
+
+(defmacro define-jump-mods (var name
+    &key (turnv '(deg 720))
+    &key (turnvv '(deg 100))
+    &key (transv-max '(meters 10))
+    &key (target-speed #f)
+    &key (seek 0.3)
+    &key (fric 0.2)
+    &key (flags '(surface-flags allow-edge-grab jump))
+    &key (clamp-speed #f))
+  "Use the same acceleration in all directions while airborne.
+   Target speed defaults to the speed limit."
+  `(define-mods ,var ,name
+     :turnv ,turnv
+     :turnvv ,turnvv
+     :tiltv (deg 180)
+     :transv-max ,transv-max
+     :target-speed ,(or target-speed transv-max)
+     :seek0 ,seek
+     :seek90 ,seek
+     :seek180 ,seek
+     :fric ,fric
+     :mode 'air
+     :flags ,flags
+     :clamp-speed ,clamp-speed))
+
+;; Standing, walking and running.
+(define-mods *walk-mods* run
+  :flags (surface-flags allow-look-around))
+
+;; Lock the facing direction during a punch.
+(define-mods *walk-no-turn-mods* run
+  :turnv 0.0
+  :turnvv 0.0)
+
+;; Braking during the turn-around animation.
+(define-mods *turn-around-mods* run
+  :turnv 0.0
+  :turnvv 0.0
+  :seek0 0.0
+  :seek90 0.0
+  :seek180 0.0
+  :fric 0.1)
+
+;; Slower crawling speed while ducking.
+(define-mods *duck-mods* duck
+  :tiltvv (deg 1600)
+  :transv-max (meters 4)
+  :target-speed (meters 4)
+  :flags (surface-flags ducking)
+  :clamp-speed #t)
+
+;; Unused.
+(define-mods *duck-attack-mods* duck
+  :turnv 0.0
+  :turnvv 0.0
+  :tiltvv (deg 1600)
+  :transv-max (meters 4)
+  :target-speed (meters 4)
+  :mode 'attack
+  :flags (surface-flags attacking ducking))
+
+(define-jump-mods *jump-mods* jump)
+
+(define-jump-mods *double-jump-mods* jump-double
+  :transv-max (meters 8))
+
+(define-jump-mods *smack-jump-mods* jump
+  :fric 0.05)
+
+(define-jump-mods *high-jump-mods* high-jump
+  :turnvv (deg 360)
+  :transv-max (meters 6.5)
+  :seek 0.9
+  :fric 0.3)
+
+(define-jump-mods *launch-jump-mods* launch-jump
+  :turnv (deg 100)
+  :turnvv (deg 360)
+  :transv-max (meters 15)
+  :seek 0.9
+  :fric 0.3
+  :flags (surface-flags prevent-attacks-during-launch-jump allow-edge-grab jump))
+
+(define-jump-mods *forward-high-jump-mods* high-jump
+  :turnvv (deg 360)
+  :transv-max (meters 11)
+  :seek 0.9
+  :fric 0.3)
+
+(define-jump-mods *flip-jump-mods* high-jump
+  :turnvv (deg 360)
+  :transv-max (meters 19.6)
+  :target-speed (meters 12.5)
+  :seek 0.9
+  :fric 0.3)
+
+(define-jump-mods *forward-jump-mods* jump
+  :transv-max (meters 16)
+  :fric 0.05)
+
+(define-jump-mods *forward-pole-jump-mods* jump
+  :transv-max (meters 13)
+  :fric 0.05)
+
+(define-mods *attack-mods* attack
+  :turnv 0.0
+  :turnvv 0.0
+  :mode 'attack
+  :flags (surface-flags attacking))
+
+(define-jump-mods *jump-attack-mods* attack
+  :turnv 0.0
+  :transv-max (meters 6)
+  :seek 0.9
+  :flags (surface-flags allow-edge-grab jump attacking))
+
+(define-jump-mods *uppercut-jump-mods* uppercut
+  :turnv 0.0
+  :transv-max (meters 8)
+  :flags (surface-flags allow-edge-grab jump attacking)
+  :clamp-speed #t)
+
+(define-mods *run-attack-mods* wheel-flip
+  :turnv 0.0
+  :turnvv 0.0
+  :tiltv (deg 180)
+  :transv-max (meters 22.4)
+  :target-speed (meters 30)
+  :seek0 0.0
+  :seek90 0.5
+  :seek180 0.15
+  :fric 0.0
+  :nonlin-fric-dist 0.0
+  :slope-up-factor 0.25
+  :mode 'attack
+  ;; Prevent Jak from spinning around when punching over bumpy terrain.
+  :flags (surface-flags no-turn-around no-rotate-toward-transv attacking))
+
+(define-mods *wheel-mods* wheel
+  :turnvv (deg 30)
+  :tiltv (deg 180)
+  :transv-max (meters 22.4)
+  :target-speed (meters 2.8)
+  :fric 0.0
+  :nonlin-fric-dist 0.0
+  :slope-up-factor 0.25
+  :mode 'attack
+  :flags (surface-flags attacking))
+
+(define-mods *wheel-flip-mods* wheel-flip
+  :turnv 0.0
+  :turnvv 0.0
+  :tiltv (deg 180)
+  :transv-max (meters 22.4)
+  :target-speed 103219.195
+  :seek0 0.0
+  :seek90 0.5
+  :seek180 0.15
+  :fric 0.0
+  :nonlin-fric-dist 0.0
+  :slope-up-factor 0.25
+  :mode 'attack
+  :flags (surface-flags allow-edge-grab jump attacking))
+
+(define-mods *flop-mods* flop
+  :turnv 0.0
+  :turnvv 0.0
+  :tiltv (deg 180)
+  :seek90 0.3
+  :seek180 1.5
+  :fric 0.0
+  :nonlin-fric-dist 0.0
+  :slope-up-factor 0.25
+  :mode 'attack
+  :flags (surface-flags jump attacking))
+
+(define-mods *flop-land-mods* flop
+  :turnv (deg 50)
+  :turnvv (deg 50)
+  :tiltv (deg 180)
+  :seek0 0.3
+  :seek90 0.1
+  :seek180 0.15
+  :fric 0.2
+  :slope-up-factor 0.25
+  :mode 'air
+  :flags (surface-flags jump)
+  :clamp-speed #t)
+
+(define-mods *wade-mods* wade
+  :seek90 0.5
+  :seek180 0.5
+  :mode 'wade
+  :flags (surface-flags allow-look-around))
+
+(define-mods *swim-mods* swim
+  :turnv (deg 270)
+  :transv-max (meters 7)
+  :target-speed (meters 7)
+  :seek0 0.75
+  :seek90 0.2
+  :seek180 0.2
+  :fric 0.05
+  :mode 'swim)
+
+(define-mods *dive-mods* swim
+  :turnv (deg 120)
+  :turnvv (deg 180)
+  :transv-max (meters 5)
+  :target-speed (meters 5)
+  :seek0 0.05
+  :seek90 0.05
+  :seek180 0.05
+  :slip-factor 0.0
+  :slide-factor 0.0
+  :slope-up-factor 0.0
+  :slope-down-factor 0.0
+  :slope-slip-angle 0.0
+  :slope-up-traction 0.0
+  :mode 'dive
+  :flags (surface-flags dive))
+
+(define-mods *dive-bottom-mods* swim-bottom
+  :turnv (deg 120)
+  :turnvv (deg 180)
+  :transv-max (meters 5)
+  :target-speed (meters 5)
+  :seek0 0.1
+  :seek90 0.05
+  :seek180 0.05
+  :mode 'dive
+  :flags (surface-flags dive))
+
+(defmacro define-walk-mods (var name)
+  `(let ((profile (copy *walk-mods* 'global)))
+     (set! (-> profile name) ',name)
+     (set! (-> profile flags) (surface-flags))
+     (define ,var profile)))
+
+(define-walk-mods *pole-mods* pole)
+(define-walk-mods *grab-mods* grab)
+(define-walk-mods *edge-grab-mods* edge-grab)
+
+(define *empty-mods* (new 'static 'surface :name 'empty :seek0 1.0 :seek90 1.0 :seek180 1.0 :fric 1.0))
+
+(define-mods *neutral-mods* walk
+  :seek0 0.0
+  :seek90 0.0
+  :seek180 0.0
+  :fric 0.0
+  :nonlin-fric-dist 0.0
+  :alignv 0.0)
+
+;; Ground materials
+
+(defmacro define-surface (name
+    &key (turnv 1.0)
+    &key (turnvv 1.0)
+    &key (tiltv 1.0)
+    &key (tiltvv 1.0)
+    &key (transv-max 1.0)
+    &key (target-speed 1.0)
+    &key (seek0 '(meters 37.5))
+    &key (seek90 '(meters 37.5))
+    &key (seek180 '(meters 62.5))
+    &key (fric '(meters 37.5))
+    &key (nonlin-fric-dist '(meters 1.25))
+    &key (slip-factor 1.0)
+    &key (slope-up-factor 0.0)
+    &key (slope-down-factor '(meters 2.5))
+    &key (slope-slip-angle '(deg 45))
+    &key (impact-fric 1.0)
+    &key (bend-factor 0.8)
+    &key (bend-speed 4.0)
+    &key (alignv 1.0)
+    &key (slope-up-traction 1.0)
+    &key (align-speed 1.0)
+    &key (flags #f))
+  "Use stone's movement parameters for any unspecified fields."
+  `(let ((profile (new 'static 'surface
+                     :name ',name
+                     :turnv ,turnv
+                     :turnvv ,turnvv
+                     :tiltv ,tiltv
+                     :tiltvv ,tiltvv
+                     :transv-max ,transv-max
+                     :target-speed ,target-speed
+                     :seek0 ,seek0
+                     :seek90 ,seek90
+                     :seek180 ,seek180
+                     :fric ,fric
+                     :nonlin-fric-dist ,nonlin-fric-dist
+                     :slip-factor ,slip-factor
+                     :slope-up-factor ,slope-up-factor
+                     :slope-down-factor ,slope-down-factor
+                     :slope-slip-angle ,slope-slip-angle
+                     :impact-fric ,impact-fric
+                     :bend-factor ,bend-factor
+                     :bend-speed ,bend-speed
+                     :alignv ,alignv
+                     :slope-up-traction ,slope-up-traction
+                     :align-speed ,align-speed
+                     ,@(if flags (list ':flags flags) '()))))
+     (define ,name profile)
+     (set! (-> profile mult-hook) (the (function surface surface surface int float) nothing))
+     (set! (-> profile touch-hook) nothing)
+     (set! (-> profile active-hook) nothing)))
+
+(define-surface *stone-surface*)
+
+(define-surface *edge-surface*
+  :fric (meters 7.5)
+  :slope-down-factor (meters 4.5)
+  :impact-fric 0.0
+  :slope-up-traction 0.0)
+
+(define-surface *wade-surface*
+  :transv-max 0.7
+  :target-speed 0.7
+  :alignv 0.6
+  :align-speed 0.6)
+
+(define-surface *slope-surface*
+  :seek0 (meters 30)
+  :seek90 (meters 60)
+  :seek180 (meters 100)
+  :fric (meters 30)
+  :nonlin-fric-dist (meters 1)
+  :slope-up-factor 40960.0
+  :slope-down-factor (meters 2)
+  :slope-up-traction 0.0)
+
+(define-surface *quicksand-surface*
+  :turnv 0.25
+  :transv-max 0.5
+  :target-speed 0.5
+  :seek0 (meters 20)
+  :seek90 (meters 20.5)
+  :seek180 (meters 40.5)
+  :fric (meters 80.5)
+  :alignv 0.5
+  :align-speed 0.5)
+
+(define-surface *tar-surface*
+  :turnv 0.25
+  :transv-max 0.4
+  :target-speed 0.4
+  :seek0 (meters 20)
+  :seek90 (meters 20.5)
+  :seek180 (meters 40.5)
+  :fric (meters 80.5)
+  :alignv 0.5
+  :align-speed 0.5)
+
+(define-surface *grass-surface*
+  :seek0 (meters 30)
+  :seek90 (meters 30)
+  :seek180 (meters 100)
+  :fric (meters 30)
+  :nonlin-fric-dist (meters 1)
+  :slope-down-factor 0.0
+  :slope-slip-angle (deg 90)
+  :impact-fric 0.5
+  :bend-factor 0.0)
+
+(define-surface *ice-surface*
+  :turnv 0.5
+  :transv-max 1.5
+  :target-speed 1.5
+  :seek0 (meters 6)
+  :seek90 (meters 6)
+  :seek180 (meters 6)
+  :fric (meters 5.8)
+  :nonlin-fric-dist (meters 999)
+  :slip-factor 0.7
+  :slope-down-factor 0.0
+  :slope-slip-angle (deg 90)
+  :impact-fric 0.0
+  :bend-factor 0.0
+  :flags (surface-flags no-turn-around no-rotate-toward-transv))
+
+(define-surface *tread-surface*
+  :seek0 (meters 30)
+  :seek90 (meters 60)
+  :seek180 (meters 100)
+  :fric (meters 30)
+  :nonlin-fric-dist (meters 1)
+  :slope-up-factor 8192.0
+  :slope-down-factor (meters 2)
+  :slope-slip-angle 0.0
+  :bend-factor 0.0)
+
+(define *standard-ground-surface* *stone-surface*)
+
+(define *swim-surface* *stone-surface*)
+
+(define-extern *race-track-surface* surface)

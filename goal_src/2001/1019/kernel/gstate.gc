@@ -1,3 +1,13 @@
+(defmacro go (state &rest args)
+  "Switch the current process to state and pass args to its enter handler."
+  ;; Evaluate the arguments before changing next-state.
+  (let ((bindings (map (lambda (arg) (list (gensym) arg)) args)))
+    (with-gensyms (enter)
+      `(let ((,enter enter-state) ,@bindings)
+         (set! (-> pp next-state) ,state)
+         ((the function ,enter) ,@(map first bindings))
+         (none)))))
+
 ;; State system
 
 ;; Users define "states" for a certain process type, which contain
@@ -142,6 +152,15 @@
      ;; so normal function epilogue abandons this thread and returns to kernel.
      (when (!= (-> pp top-thread name) 'post)
        (set! (-> (the (pointer function) sp) 0) return-from-thread)))))
+
+(defmacro send-event (dest message)
+  "Send a message with no parameters from the current process."
+  (with-gensyms (msg)
+    `(let ((,msg (new 'stack-no-clear 'event-message-block)))
+       (set! (-> ,msg from) pp)
+       (set! (-> ,msg num-params) 0)
+       (set! (-> ,msg message) ,message)
+       (send-event-function ,dest ,msg))))
 
 (defun send-event-function ((proc process-tree) (msg event-message-block))
   "Send msg to proc by calling the event function of that process."

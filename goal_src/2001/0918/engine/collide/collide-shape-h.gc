@@ -1,0 +1,528 @@
+(deftype-extern touching-list)
+(deftype-extern collide-shape-moving collide-shape)
+(deftype-extern collide-shape-prim)
+(deftype-extern collide-cache-prim)
+(deftype-extern collide-shape-prim-group)
+(deftype-extern collide-cache)
+(deftype-extern collide-work)
+(deftype-extern touching-shapes-entry)
+
+(deftype collide-sticky-rider (structure)
+  ((rider-handle    handle)
+   (sticky-prim     collide-shape-prim)
+   (prim-ry         float)
+   (rider-local-pos vector :inline #t))
+  (:documentation
+   "A rider follows a moving platform. A sticky rider immediately adopts the platform's
+    motion when contact begins, as when Jak lands on one.")
+  (:methods
+    (defmethod set-rider! ((this _type_) (rider handle)) symbol)))
+
+(defmethod set-rider! ((this collide-sticky-rider) (rider handle))
+  "Assign the rider handle and clear the cached sticky primitive."
+  (set! (-> this rider-handle) rider)
+  (set! (-> this sticky-prim) #f)
+  #f)
+
+(deftype collide-sticky-rider-group (basic)
+  ((num-riders       int32)
+   (allocated-riders int32)
+   (rider            collide-sticky-rider 1 :inline #t))
+  (:documentation "Riders attached to the same moving platform.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (rider-count int)) _type_)
+    (defmethod add-rider! ((this _type_) (rider process-drawable)) collide-sticky-rider)
+    (defmethod reset! ((this _type_)) none)))
+
+(defmethod reset! ((this collide-sticky-rider-group))
+  "Remove every active rider without releasing the allocated storage."
+  (set! (-> this num-riders) 0)
+  (none))
+
+(deftype pull-rider-info (structure)
+  ((rider          collide-sticky-rider)
+   (rider-cshape   collide-shape-moving)
+   (rider-delta-ry float)
+   (rider-dest     vector :inline #t))
+  (:documentation "Translation and rotation to apply to a rider as its platform moves."))
+
+(deftype collide-shape-intersect (basic)
+  ((move-vec       vector :inline #t :print-as vector)
+   (best-u         float)
+   (best-tri       collide-tri-result :inline #t)
+   (best-from-prim collide-shape-prim)
+   (best-to-prim   collide-shape-prim))
+  (:documentation
+   "Contact between two moving shapes. best-u is the fraction of move-vec at contact.
+    best-from-prim and best-to-prim identify the primitives that touched.")
+  (:methods
+    (defmethod init! ((this _type_) (direction vector)) symbol)))
+
+(deftype collide-overlap-result (structure)
+  ((best-dist      float)
+   (best-from-prim collide-shape-prim)
+   (best-to-prim   collide-shape-prim)
+   (best-from-tri  collide-tri-result :inline #t))
+  (:documentation "Overlap distance and the pair of primitives involved.")
+  (:methods
+    (defmethod reset! ((this _type_)) collide-shape-prim)))
+
+(defmethod reset! ((this collide-overlap-result))
+  "Reset the best distance and both primitive references."
+  (set! (-> this best-dist) 0.0)
+  (set! (-> this best-from-prim) #f)
+  (set! (-> this best-to-prim) #f))
+
+(defenum overlaps-others-options
+  (solid-only
+   accept-root-sphere-overlap)
+  :bit-list #t
+  :type uint32)
+
+(deftype overlaps-others-params (structure)
+  ((options overlaps-others-options)
+   (tlist   touching-list))
+  (:documentation "Options and result list for an overlap query."))
+
+(define *collide-hit-by-player-list* (new 'global 'engine 'collide-hit-by-player-list 768))
+
+(define *collide-usually-hit-by-player-list* (new 'global 'engine 'collide-usually-hit-by-player-list 256))
+
+(define *collide-hit-by-others-list* (new 'global 'engine 'collide-hit-by-others-list 64))
+
+(define *collide-player-list* (new 'global 'engine 'collide-player-list 32))
+
+(defenum collide-list-enum
+  (hit-by-player
+   usually-hit-by-player
+   hit-by-others
+   player)
+  :type int32)
+
+(defenum collide-kind
+  (background
+   hit-by-player
+   usually-hit-by-player
+   hit-by-others
+   target
+   water
+   powerup
+   crate
+   enemy
+   wall-object
+   projectile
+   ground-object
+   target-attack
+   mother-spider
+   cak-14 ;; TODO: name
+   blue-eco-suck)
+  :bit-list #t
+  :type uint64)
+
+(defenum collide-action
+  (solid
+   rider-plat-sticky
+   rider-target
+   edgegrab-active
+   rider-plat
+   unused
+   edgegrab-possible
+   edgegrab-cam
+   swingpole-active
+   racer
+   attackable
+   attackable-unused
+   snowball
+   tube
+   flut
+   racer-grounded
+   racer-unused)
+  :bit-list #t
+  :type uint32)
+
+(defenum collide-offense
+  (no-offense
+   touch
+   normal-attack
+   strong-attack
+   indestructible)
+  :type int8)
+
+(defenum collide-prim-id
+  ((invalid -2)
+   (sphere -1)
+   (group 0)
+   (fg-mesh 1)
+   (bg-mesh 2))
+  :type int8)
+
+(deftype collide-prim-core (structure)
+  ((world-sphere sphere :inline #t :print-as vector)
+   (collide-as   collide-kind)
+   (action       collide-action)
+   (offense      collide-offense)
+   (prim-type    collide-prim-id)
+   (extra        uint8 2)
+   (quad         uint128 2 :overlay-at (-> world-sphere quad)))
+  (:documentation
+   "World-space bounding sphere and collision settings shared by a primitive and its
+    entry in the collision cache."))
+
+(deftype collide-shape-prim (basic)
+  ((cshape          collide-shape)
+   (prim-id         uint32 :print-as hex)
+   (transform-index int8)
+   (prim-core       collide-prim-core :inline #t)
+   (local-sphere    sphere :inline #t :print-as vector)
+   (collide-with    collide-kind)
+   (world-sphere    sphere :inline #t :overlay-at (-> prim-core world-sphere) :print-as vector)
+   (collide-as      collide-kind :overlay-at (-> prim-core collide-as))
+   (action          collide-action :overlay-at (-> prim-core action))
+   (offense         collide-offense :overlay-at (-> prim-core offense))
+   (prim-type       collide-prim-id :overlay-at (-> prim-core prim-type))
+   (radius          float :print-as meters :overlay-at (-> local-sphere r)))
+  (:documentation "Base class for the primitives that make up a collision shape.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (cshape collide-shape) (prim-id uint)
+                    (size-bytes int)) _type_)
+    (defmethod move-by-vector! ((this _type_) (offset vector)) none)
+    (defmethod find-prim-by-id ((this _type_) (id-to-find uint)) collide-shape-prim)
+    (defmethod debug-draw-world-sphere ((this _type_)) symbol)
+    (defmethod add-fg-prim-using-box ((this _type_) (cache collide-cache)) none)
+    (defmethod add-fg-prim-using-line-sphere ((this _type_) (cache collide-cache)) none)
+    (defmethod add-fg-prim-using-y-probe ((this _type_) (cache collide-cache)) none)
+    (defmethod overlaps-others-test ((this _type_) (params overlaps-others-params)
+                                     (other-prim collide-shape-prim)) symbol)
+    (defmethod overlaps-others-group ((this _type_) (params overlaps-others-params)
+                                      (other-group collide-shape-prim-group)) symbol)
+    (defmethod unused-17 () none)
+    (defmethod collide-with-collide-cache-prim-mesh ((this _type_) (isect collide-shape-intersect)
+                                                     (cache-prim collide-cache-prim)) none)
+    (defmethod collide-with-collide-cache-prim-sphere ((this _type_) (isect collide-shape-intersect)
+                                                       (cache-prim collide-cache-prim)) none)
+    (defmethod add-to-bounding-box ((this _type_) (kind collide-kind)) symbol)
+    (defmethod num-mesh ((this _type_) (mesh-group collide-shape-prim)) int)
+    (defmethod on-platform-test ((this _type_) (other-prim collide-shape-prim)
+                                 (overlap-result collide-overlap-result)
+                                 (root-separation float)) none)
+    (defmethod should-push-away-test ((this _type_) (other-prim collide-shape-prim)
+                                      (overlap-result collide-overlap-result)) none)
+    (defmethod should-push-away-reverse-test ((this _type_) (other-group collide-shape-prim-group)
+                                              (overlap-result collide-overlap-result)) none)
+    (defmethod update-transforms! ((this _type_) (owner process-drawable)) symbol)
+    (defmethod set-collide-as! ((this _type_) (kind collide-kind)) none)
+    (defmethod set-collide-with! ((this _type_) (kind collide-kind)) none)))
+
+(deftype collide-shape-prim-sphere (collide-shape-prim)
+  ((pat pat-surface))
+  (:documentation "Sphere in local coordinates with a single set of surface properties.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (cshape collide-shape) (prim-id uint)) _type_)))
+
+(deftype collide-shape-prim-mesh (collide-shape-prim)
+  ((mesh            collide-mesh)
+   (mesh-id         int32)
+   (mesh-cache-id   uint64)
+   (mesh-cache-tris (inline-array collide-mesh-cache-tri) :print-as hex))
+  (:documentation "Triangle mesh with surface properties per triangle.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (cshape collide-shape) (mesh-id int)
+                    (prim-id uint)) _type_)
+    (defmethod change-mesh ((this _type_) (new-mesh-id int)) none)))
+
+(deftype collide-shape-prim-group (collide-shape-prim)
+  ((num-prims       int32)
+   (allocated-prims int32)
+   (prim            collide-shape-prim 1))
+  (:documentation "Group of collision primitives with a common bounding sphere.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (cshape collide-shape)
+                    (element-count int)
+                    (prim-id uint)) _type_)
+    (defmethod append-prim ((this _type_) (prim collide-shape-prim)) none)
+    (defmethod add-to-non-empty-bounding-box ((this _type_) (kind collide-kind)) none)))
+
+(defenum nav-flags
+  (avoid-body
+   avoid-extra-sphere)
+  :bit-list #t
+  :type uint8)
+
+(deftype collide-shape (trsqv)
+  ((process             process-drawable)
+   (max-iteration-count uint8)
+   (nav-flags           nav-flags)
+   (pad-byte            uint8 2)
+   (pat-ignore-mask     pat-surface)
+   (event-self          symbol)
+   (event-other         symbol)
+   (root-prim           collide-shape-prim)
+   (riders              collide-sticky-rider-group)
+   (backup-collide-as   collide-kind)
+   (backup-collide-with collide-kind))
+  (:documentation "Collision geometry, transform and velocity of an object.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (proc process-drawable)
+                    (collide-list-kind collide-list-enum)) _type_)
+    (defmethod move-by-vector! ((this _type_) (offset vector)) none)
+    (defmethod alloc-riders ((this _type_) (rider-count int)) none)
+    (defmethod move-to-point! ((this _type_) (destination vector)) none)
+    (defmethod debug-draw ((this _type_)) none)
+    (defmethod fill-cache-for-shape! ((this _type_) (padding-distance float) (kind collide-kind)) none)
+    (defmethod fill-cache-integrate-and-collide! ((this _type_) (velocity vector) (kind collide-kind)) none)
+    (defmethod find-prim-by-id ((this _type_) (id-to-find uint)) collide-shape-prim)
+    (defmethod detect-riders! ((this _type_)) symbol)
+    (defmethod build-bounding-box-for-shape ((this _type_) (box bounding-box)
+                                             (padding-distance float)
+                                             (kind collide-kind)) symbol)
+    (defmethod integrate-and-collide! ((this _type_) (velocity vector)) none)
+    (defmethod find-collision-meshes ((this _type_)) symbol)
+    (defmethod on-platform ((this _type_) (other-shape collide-shape)
+                            (overlap-result collide-overlap-result)) symbol)
+    (defmethod find-overlapping-shapes ((this _type_) (params overlaps-others-params)) symbol)
+    (defmethod calc-shove-up ((this _type_) (attack attack-info) (shove-up-amount float)) vector)
+    (defmethod should-push-away ((this _type_) (other-shape collide-shape)
+                                 (overlap-result collide-overlap-result)) symbol)
+    (defmethod pull-rider! ((this _type_) (pull-info pull-rider-info)) none)
+    (defmethod pull-riders! ((this _type_)) symbol)
+    (defmethod do-push-aways! ((this _type_)) symbol)
+    (defmethod set-root-prim! ((this _type_) (prim collide-shape-prim)) collide-shape-prim)
+    (defmethod update-transforms! ((this _type_)) symbol)
+    (defmethod clear-collide-with-as ((this _type_)) none)
+    (defmethod restore-collide-with-as ((this _type_)) none)
+    (defmethod backup-collide-with-as ((this _type_)) none)
+    (defmethod set-root-prim-collide-with! ((this _type_) (kind collide-kind)) none)
+    (defmethod set-root-prim-collide-as! ((this _type_) (kind collide-kind)) none)
+    (defmethod set-collide-kinds ((this _type_) (prim-id-mask int) (clear-kind collide-kind)
+                                  (set-kind collide-kind)) none)
+    (defmethod set-collide-offense ((this _type_) (prim-id-mask int) (offense collide-offense)) none)
+    (defmethod send-shove-back ((this _type_) (other-process process)
+                                (touch-entry touching-shapes-entry) (minimum-up-dot float)
+                                (shove-up-velocity float)
+                                (minimum-xz-velocity float)) none)))
+
+(defenum collide-status
+  (on-surface
+   on-ground
+   touch-surface
+   touch-wall
+   touch-ceiling
+   touch-actor
+   on-special-surface
+   touch-edge
+   no-touch
+   blocked
+   on-water
+   impact-surface
+   touch-background
+   stuck
+   touch-ceiling-sticky
+   glance
+   probe-hit)
+  :bit-list #t
+  :type uint64)
+
+(defenum cshape-moving-flags
+  (onsurf
+   onground
+   tsurf
+   twall
+   t-ceil
+   t-act
+   csmf06 ;; TODO: name
+   csmf07 ;; TODO: name
+   csmf08 ;; TODO: name
+   csmf09 ;; TODO: name
+   on-water
+   impact-surf
+   t-bckgnd
+   csmf13 ;; TODO: name
+   t-ceil-sticky)
+  :bit-list #t
+  :type uint64)
+
+(defenum cshape-reaction-flags
+  (wall-by-pat
+   wall-by-angle
+   hit-wall
+   low-coverage
+   glancing
+   air-mode
+   no-grab-edge
+   ledge-candidate
+   corner-slide
+   vertical-edge
+   edge-grab-ledge
+   on-ground
+   edge-grab-in-air
+   wall-bounce)
+  :bit-list #t
+  :type uint32)
+
+(deftype collide-shape-moving (collide-shape)
+  ((rider-time         time-frame)
+   (rider-last-move    vector :inline #t :print-as vector)
+   (trans-old          vector 3 :inline #t)
+   (poly-pat           pat-surface :print-as hex)
+   (cur-pat            pat-surface :print-as hex)
+   (ground-pat         pat-surface :print-as hex)
+   (status             collide-status)
+   (old-status         collide-status)
+   (prev-status        collide-status)
+   (reaction-flag      cshape-reaction-flags)
+   (reaction           (function collide-shape-moving collide-shape-intersect vector vector collide-status))
+   (no-reaction        (function collide-shape-moving collide-shape-intersect vector vector none))
+   (local-normal       vector :inline #t :print-as vector)
+   (surface-normal     vector :inline #t :print-as vector)
+   (poly-normal        vector :inline #t :print-as vector)
+   (ground-poly-normal vector :inline #t :print-as vector)
+   (ground-touch-point vector :inline #t :print-as vector)
+   (shadow-pos         vector :inline #t :print-as vector)
+   (ground-impact-vel  float :print-as meters)
+   (surface-angle      float)
+   (poly-angle         float)
+   (touch-angle        float)
+   (coverage           float)
+   (dynam              dynamics)
+   (surf               surface))
+  (:documentation "A collide-shape for independently moving objects.")
+  (:methods
+    (defmethod set-and-handle-pat! ((this _type_) (pat pat-surface)) none)
+    (defmethod integrate-no-collide! ((this _type_) (velocity vector)) none)
+    (defmethod integrate-and-revert-if-blocked! ((this _type_) (velocity vector)) symbol)
+    (defmethod integrate-for-enemy-with-move-to-ground! ((this _type_) (velocity vector)
+                                                         (ground-kind collide-kind)
+                                                         (probe-y-offset float)
+                                                         (revert-when-blocked? symbol)
+                                                         (hover-without-ground? symbol)
+                                                         (use-misty-ground? symbol)) none)
+    (defmethod move-to-ground ((this _type_) (snap-up-height float) (search-below float)
+                               (warn-on-fail? symbol)
+                               (ground-kind collide-kind)) symbol)
+    (defmethod move-to-ground-point! ((this _type_) (ground-point vector) (velocity vector)
+                                      (ground-normal vector)) none)
+    (defmethod compute-acc-due-to-gravity ((this _type_) (acceleration-out vector) (slopiness float)) vector)
+    (defmethod step-collison! ((this _type_) (vel-out vector) (vel-in vector) (step-fraction float)) float)
+    (defmethod move-to-tri! ((this _type_) (triangle collide-tri-result) (position vector)) none)))
+
+(defmethod new collide-shape-prim ((allocation symbol) (type-to-make type) (cshape collide-shape)
+                                   (prim-id uint)
+                                   (size-bytes int))
+  "Allocate a primitive and initialize the fields common to all shapes."
+  (let ((this (object-new size-bytes)))
+    (set! (-> this cshape) cshape)
+    (set! (-> this prim-id) prim-id)
+    (set! (-> this action) (collide-action))
+    (set! (-> this collide-as) (collide-kind))
+    (set! (-> this collide-with) (collide-kind))
+    (set! (-> this transform-index) -2)
+    (set! (-> this offense) (collide-offense no-offense))
+    (set! (-> this prim-type) (collide-prim-id invalid))
+    this))
+
+(defmacro collide-shape-prim-new (cshape prim-id size)
+  "Forward the allocation and runtime type to the parent constructor."
+  `(the ,(current-method-type)
+        ((method collide-shape-prim new)
+         (current-function-param 0) (current-function-param 1) ,cshape ,prim-id ,size)))
+
+(defmethod new collide-shape-prim-sphere ((allocation symbol) (type-to-make type)
+                                          (cshape collide-shape)
+                                          (prim-id uint))
+  "Allocate an obstacle sphere primitive with no resolved transform."
+  (let ((this (collide-shape-prim-new cshape prim-id (size-of collide-shape-prim-sphere))))
+    (set! (-> this pat) (new 'static 'pat-surface :mode (pat-mode obstacle)))
+    (set! (-> this prim-type) (collide-prim-id sphere))
+    this))
+
+(defmethod new collide-shape-prim-mesh ((allocation symbol) (type-to-make type)
+                                        (cshape collide-shape) (mesh-id int)
+                                        (prim-id uint))
+  "Create a mesh primitive with an empty triangle cache."
+  (let ((this (collide-shape-prim-new cshape prim-id (size-of collide-shape-prim-mesh))))
+    (set! (-> this mesh) #f)
+    (set! (-> this mesh-id) mesh-id)
+    (set! (-> this mesh-cache-id) 0)
+    (set! (-> this prim-type) (collide-prim-id fg-mesh))
+    this))
+
+(defmethod new collide-shape-prim-group ((allocation symbol) (type-to-make type)
+                                         (cshape collide-shape) (element-count int)
+                                         (prim-id uint))
+  "Allocate a group with capacity for element-count primitive pointers."
+  (let ((this (collide-shape-prim-new cshape prim-id
+                                      (+ (-> type-to-make size)
+                                         (* (1- element-count) (size-of pointer))))))
+    (set! (-> this allocated-prims) element-count)
+    (set! (-> this num-prims) 0)
+    (set! (-> this prim-type) (collide-prim-id group))
+    (countdown (i element-count)
+      (set! (-> this prim i) #f)
+      (nop))
+    this))
+
+(defmethod length ((this collide-shape-prim-group))
+  "Return the number of occupied primitive slots."
+  (-> this num-prims))
+
+(defmethod asize-of ((this collide-shape-prim-group))
+  "Return the header size plus storage for the allocated primitive capacity."
+  (+ (-> this type size) (* (1- (-> this allocated-prims)) (size-of pointer))))
+
+(defmethod new collide-shape ((allocation symbol) (type-to-make type) (proc process-drawable)
+                              (collide-list-kind collide-list-enum))
+  "Allocate a collision shape, initialize its transform and query mask, and connect its
+   process to the selected foreground collision list."
+  (let ((this (object-new)))
+    (set! (-> this process) proc)
+    (set! (-> this max-iteration-count) 1)
+    (set! (-> this nav-flags) (nav-flags avoid-body))
+    (set! (-> this event-self) #f)
+    (set! (-> this event-other) #f)
+    (set! (-> this riders) #f)
+    (set! (-> this root-prim) #f)
+    ;; Cameras and entities ignore different surfaces.
+    (case (-> proc type symbol)
+      (('camera) (set! (-> this pat-ignore-mask) (new 'static 'pat-surface :nocamera #x1)))
+      (else (set! (-> this pat-ignore-mask) (new 'static 'pat-surface :noentity #x1))))
+    (set! (-> this trans w) 1.0)
+    (quaternion-identity! (-> this quat))
+    (vector-identity! (-> this scale))
+    (case collide-list-kind
+      (((collide-list-enum hit-by-player)) (connect *collide-hit-by-player-list* proc #f this #f #f))
+      (((collide-list-enum usually-hit-by-player)) (connect *collide-usually-hit-by-player-list* proc #f this #f #f))
+      (((collide-list-enum hit-by-others)) (connect *collide-hit-by-others-list* proc #f this #f #f))
+      (((collide-list-enum player)) (connect *collide-player-list* proc #f this #f #f))
+      (else (format 0 "Unsupported collide-list-enum in collide-shape constructor!~%")))
+    this))
+
+(defmethod new collide-sticky-rider-group ((allocation symbol) (type-to-make type) (rider-count int))
+  "Allocate storage for rider-count sticky riders."
+  (let ((this (object-new (+ (-> type-to-make size)
+                             (* (1- rider-count) (size-of collide-sticky-rider))))))
+    (set! (-> this allocated-riders) rider-count)
+    (set! (-> this num-riders) 0)
+    this))
+
+(defmethod length ((this collide-sticky-rider-group))
+  "Return the number of active riders."
+  (-> this num-riders))
+
+(defmethod asize-of ((this collide-sticky-rider-group))
+  "Return the header size plus storage for the allocated rider capacity."
+  (+ (-> this type size) (* (1- (-> this allocated-riders)) (size-of collide-sticky-rider))))
+
+(defmacro static-background-prim (kind)
+  "Make a collision primitive large enough to cover the whole level."
+  `(new 'static 'collide-shape-prim-mesh
+        :cshape #f
+        :world-sphere (static-spherem 0 0 0 50000)
+        :local-sphere (static-spherem 0 0 0 50000)
+        :collide-as (collide-kind ,kind)
+        :action (collide-action solid)
+        :offense (collide-offense indestructible)
+        :prim-type (collide-prim-id bg-mesh)
+        :mesh #f))
+
+(define *collide-shape-prim-backgnd* (static-background-prim background))
+(define *collide-shape-prim-water* (static-background-prim water))

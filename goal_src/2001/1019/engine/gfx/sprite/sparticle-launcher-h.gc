@@ -1,0 +1,196 @@
+(deftype-extern sparticle-cpuinfo)
+
+(defenum sp-field-id
+  (misc-fields-start
+   spt-texture
+   spt-anim
+   spt-anim-speed
+   spt-birth-func
+   spt-joint/refpoint
+   spt-num
+   spt-sound
+   misc-fields-end
+   sprite-fields-start
+   spt-x
+   spt-y
+   spt-z
+   spt-scale-x
+   spt-rot-x
+   spt-rot-y
+   spt-rot-z
+   spt-scale-y
+   spt-r
+   spt-g
+   spt-b
+   spt-a
+   sprite-fields-end
+   cpu-fields-start
+   spt-omega
+   spt-vel-x
+   spt-vel-y
+   spt-vel-z
+   spt-scalevel-x
+   spt-rotvel-x
+   spt-rotvel-y
+   spt-rotvel-z
+   spt-scalevel-y
+   spt-fade-r
+   spt-fade-g
+   spt-fade-b
+   spt-fade-a
+   spt-accel-x
+   spt-accel-y
+   spt-accel-z
+   spt-dummy
+   spt-quat-x
+   spt-quat-y
+   spt-quat-z
+   spt-quad-w
+   spt-friction
+   spt-timer
+   spt-flags
+   spt-userdata
+   spt-func
+   spt-next-time
+   spt-next-launcher
+   cpu-fields-end
+   launch-fields-start
+   spt-launchrot-x
+   spt-launchrot-y
+   spt-launchrot-z
+   spt-launchrot-w
+   spt-conerot-x
+   spt-conerot-y
+   spt-conerot-z
+   spt-conerot-w
+   spt-conerot-radius
+   spt-rotate-y
+   launch-fields-end
+   spt-scale
+   spt-scalevel
+   spt-end)
+  :type uint16)
+
+;; Each field uses one initialization mode.
+(defenum sp-init-mode
+  (int
+   float
+   float-discrete ;; Add a whole number of steps of size random-multf.
+   copy           ;; initial-value is a relative offset in words from the destination.
+   pointer        ;; Store the pointer itself.
+   symbol-value   ;; Read the value of the symbol.
+   launcher-id)   ;; Look up initial-value in *part-id-table*.
+  :type uint16)
+
+(deftype sp-field-init-spec (structure)
+  ((field          sp-field-id)
+   (flags          sp-init-mode)
+   (initial-valuef float)
+   (random-rangef  float)
+   (random-multf   float)
+   (initial-value  int32 :overlay-at initial-valuef)
+   (random-range   int32 :overlay-at random-rangef)
+   (random-mult    int32 :overlay-at random-multf)
+   (func           symbol :overlay-at initial-valuef)
+   (tex            texture-id :overlay-at initial-valuef)
+   (pntr           pointer :overlay-at initial-valuef :print-as hex)
+   (sym            symbol :overlay-at initial-valuef)
+   (sound          sound-spec :overlay-at initial-valuef))
+  (:documentation "Initial value and random variation for one particle field."))
+
+(deftype sparticle-launcher (basic)
+  ((birthaccum float)
+   (soundaccum float)
+   (init-specs (inline-array sp-field-init-spec) :print-as hex))
+  (:documentation
+   "Initial field values for a particle effect. birthaccum and soundaccum store
+    fractional counts between frames for particle and sound emission."))
+
+(defenum sp-group-item-flag
+  (3d        ;; Use the 3D particle system.
+   restart   ;; Restart the cycle after a full period without a launch.
+   child     ;; Start disabled and wait for a parent particle.
+   one-shot) ;; Skip the periodic schedule and launch once when enabled.
+  :bit-list #t
+  :type uint16)
+
+(deftype sparticle-group-item (structure)
+  ((launcher   part-id)
+   (fade-after float :print-as meters) ;; Cutoff distance for periodic launches.
+   (falloff-to float :print-as meters) ;; Linear falloff from the camera to this distance.
+   (flags      sp-group-item-flag)
+   (period     uint16)
+   (length     uint16)
+   (offset     uint16)
+   (hour-mask  uint32)
+   (binding    part-id)) ;; Child launcher ID, or zero for none.
+  (:documentation
+   "One launcher in a group. length and offset specify its active interval within
+    each period. A zero period means continuous emission. A zero distance disables
+    the corresponding cutoff or falloff."))
+
+(defenum sp-launch-state-flags
+  (enabled
+   launched)
+  :bit-list #t
+  :type uint16)
+
+(deftype sparticle-launch-state (structure)
+  ((group-item sparticle-group-item)
+   (flags      sp-launch-state-flags)
+   (randomize  uint16)
+   (origin     vector)
+   (sprite3d   sprite-vec-data-3d)
+   (sprite     sparticle-cpuinfo)
+   (offset     uint32)
+   (accum      float)
+   (spawn-time uint32)
+   (swarm      basic :overlay-at offset)
+   (seed       uint32 :overlay-at accum)
+   (time       uint32 :overlay-at spawn-time)
+   (spec       basic :overlay-at sprite)
+   (id         uint32 :overlay-at sprite3d))
+  (:documentation "State of one launcher in a running effect."))
+
+(defenum sp-group-flag
+  (use-local-clock
+   always-process
+   screen-space
+   randomize-order)
+  :bit-list #t
+  :type uint16)
+
+(deftype sparticle-launch-group (basic)
+  ((length          int16)
+   (duration        uint16)
+   (linger-duration uint16)
+   (flags           sp-group-flag)
+   (name            string)
+   (launcher        (inline-array sparticle-group-item) :print-as hex)
+   (bounds          sphere :inline #t))
+  (:documentation "Launchers and playback settings for a particle effect.")
+  (:methods
+    (defmethod create-launch-control ((this _type_) (proc process)) sparticle-launch-control)))
+
+(deftype sparticle-launch-control (inline-array-class)
+  ((group        sparticle-launch-group)
+   (proc         process)
+   (local-clock  int32)
+   (fade         float)
+   (matrix       int32)
+   (last-spawn-frame int32)
+   (last-spawn-time int32)
+   (center       vector :inline #t :print-as vector)
+   (data         sparticle-launch-state :inline #t 0))
+  (:documentation
+   "One running instance of a launch group, with a separate launch state for each item.")
+  (:methods
+    (defmethod initialize ((this _type_) (group sparticle-launch-group) (proc process)) none)
+    (defmethod is-visible? ((this _type_) (offset vector)) symbol)
+    (defmethod spawn ((this _type_) (pos vector)) object)
+    (defmethod kill-and-free-particles ((this _type_)) none)
+    (defmethod kill-particles ((this _type_)) none)))
+
+(set! (-> sparticle-launch-control heap-base) (size-of sparticle-launch-state))
+
+(none)

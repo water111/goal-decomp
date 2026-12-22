@@ -1,0 +1,213 @@
+(deftype billboard (drawable)
+  ((flat adgif-shader :inline #t))
+  (:documentation
+   "Shader for a distant shrub. The EE builds a camera-facing quad from the
+    instance's flat-normal and flat-hwidth."))
+
+(deftype shrub-view-data (structure)
+  ((data           uint128 3)
+   (texture-giftag qword :inline #t :overlay-at (-> data 0))
+   (consts         vector :inline #t :overlay-at (-> data 1))
+   (fog-clamp      vector :inline #t :overlay-at (-> data 2))
+   (tex-start-ptr  int32 :overlay-at (-> data 1))
+   (gifbufsum      float :overlay-at (-> data 1))
+   (mtx-buf-ptr    int32 :overlay-at (-> consts y))
+   (exp23          float :overlay-at mtx-buf-ptr)
+   (fog-0          float :overlay-at (-> consts z))
+   (fog-1          float :overlay-at (-> consts w))
+   (fog-min        float :overlay-at (-> data 2))
+   (fog-max        float :overlay-at (-> fog-clamp y)))
+  (:documentation
+   "GIF tag, texture and matrix buffer pointers, and fog parameters for the
+    shrub VU1 program. Uploaded at VU data address 0."))
+
+;; Both shrub fragment types reuse drawable's id and the padding before bsphere
+;; for the texture list, header or vertex count, and four DMA lengths.
+(deftype shrubbery (drawable)
+  ((textures (inline-array adgif-shader) :overlay-at id)
+   (header   qword :offset 8)
+   (obj-qwc  uint8 :offset 12)
+   (vtx-qwc  uint8 :offset 13)
+   (col-qwc  uint8 :offset 14)
+   (stq-qwc  uint8 :offset 15)
+   (obj      pointer :overlay-at (-> bsphere x))
+   (vtx      pointer :overlay-at (-> bsphere y))
+   (col      pointer :overlay-at (-> bsphere z))
+   (stq      pointer :overlay-at (-> bsphere w)))
+  (:documentation
+   "Shrub geometry and DMA chains. The first three words of the header store
+    the shader pair count, triangle strip count and vertex count, in that order."))
+
+(deftype instance-shrubbery (instance)
+  ((flat-normal vector :inline #t)
+   (flat-hwidth float :overlay-at (-> flat-normal w))
+   (color       uint32 :offset 8))
+  (:documentation
+   "One shrub instance. color is a byte offset into the tree's time-of-day
+    palette. The entire shrub uses the same color."))
+
+(deftype drawable-inline-array-instance-shrub (drawable-inline-array)
+  ((data instance-shrubbery 1 :inline #t))
+  (:inspector #f)
+  (:documentation "A leaf of the shrub tree containing a contiguous array of instances."))
+
+(deftype drawable-tree-instance-shrub (drawable-tree)
+  ((info         prototype-array-shrub-info :offset 8)
+   (colors-added time-of-day-palette :offset 12))
+  (:documentation
+   "Shrub culling tree. The number of children and the depth of the leaves
+    can vary. The renderer walks the tree depth first while building the DMA chain.")
+  (:inspector #f))
+
+(deftype generic-shrub-fragment (drawable)
+  ((textures (inline-array adgif-shader) :overlay-at id)
+   (vtx-cnt  uint32 :offset 8)
+   (cnt-qwc  uint8 :offset 12)
+   (vtx-qwc  uint8 :offset 13)
+   (col-qwc  uint8 :offset 14)
+   (stq-qwc  uint8 :offset 15)
+   (cnt      pointer :overlay-at (-> bsphere x))
+   (vtx      pointer :overlay-at (-> bsphere y))
+   (col      pointer :overlay-at (-> bsphere z))
+   (stq      pointer :overlay-at (-> bsphere w)))
+  (:documentation
+   "A copy of the geometry for the generic renderer, used when a shrub needs clipping."))
+
+(deftype prototype-shrubbery (drawable-inline-array)
+  ((data shrubbery 1 :inline #t))
+  (:documentation "Shrub geometry shared by instances.")
+  (:inspector #f))
+
+(deftype prototype-trans-shrubbery (prototype-shrubbery)
+  ()
+  (:documentation "Transparent geometry for a shrub prototype.")
+  (:inspector #f))
+
+(deftype prototype-generic-shrub (drawable-group)
+  ()
+  (:documentation "Shrub prototype drawn by the generic renderer.")
+  (:inspector #f))
+
+(deftype shrubbery-matrix (structure)
+  ((mat   matrix :inline #t)
+   (color qword :inline #t))
+  (:documentation "Shrub matrix and color uploaded to VU1 per instance."))
+
+(defun shrubbery-login-post-texture ((this shrubbery))
+  "Copy shader pairs into the shrub DMA packet after texture login."
+  ;; Each pair shares four quadwords of GS state. The two TEX0 writes go
+  ;; in a separate array after the shared state for all pairs.
+  (let* ((shader-pair-count (-> this header data 0))
+         (state-dst (&+ (-> this header) (* (1+ (-> this header data 1)) 16)))
+         (texture-dst (&+ state-dst (* shader-pair-count 64)))
+         (src (the qword (-> this textures))))
+    (dotimes (i shader-pair-count)
+      (set! (-> texture-dst quad) (-> src quad))
+      (&+! texture-dst 16)
+      (&+! src 16)
+
+      ;; Leave the last word of the TEX1 quadword intact.
+      (set! (-> state-dst data 0) (-> src data 0))
+      (set! (-> state-dst data 1) (-> src data 1))
+      (set! (-> state-dst data 2) (-> src data 2))
+      (&+! state-dst 16)
+      (&+! src 16)
+      (dotimes (quad-index 3)
+        (set! (-> state-dst quad) (-> src quad))
+        (&+! state-dst 16)
+        (&+! src 16))
+
+      ;; Copy TEX0 and skip the rest of the second shader.
+      (set! (-> texture-dst quad) (-> src quad))
+      (&+! texture-dst 16)
+      (&+! src (size-of adgif-shader)))))
+
+(define *shrub-state* 0)
+
+(deftype shrub-near-packet (structure)
+  ((matrix-tmpl dma-packet :inline #t)
+   (header-tmpl dma-packet :inline #t)
+   (stq-tmpl    dma-packet :inline #t)
+   (color-tmpl  dma-packet :inline #t)
+   (vertex-tmpl dma-packet :inline #t)
+   (mscal-tmpl  dma-packet :inline #t)
+   (init-tmpl   dma-packet :inline #t)
+   (init-data   uint32 8))
+  (:documentation
+   "DMA and VIF commands for drawing one shrub fragment with the generic renderer."))
+
+(deftype instance-shrub-work (structure)
+  ((dummy                     qword 3 :inline #t)
+   (chaina                    qword 8 :inline #t)
+   (chainb                    qword 8 :inline #t)
+   (colors                    rgba 1024)
+   (matrix-tmpl               qword 20 :inline #t)
+   (count-tmpl                vector4w 20 :inline #t)
+   (mscalf-tmpl               dma-packet :inline #t)
+   (mscalf-ret-tmpl           dma-packet :inline #t)
+   (adgif-tmpl                dma-gif-packet :inline #t)
+   (billboard-tmpl            dma-gif-packet :inline #t)
+   (billboard-const           vector :inline #t)
+   (shrub-near-packets        shrub-near-packet 6 :inline #t)
+   (dma-ref                   dma-packet :inline #t)
+   (dma-end                   dma-packet :inline #t)
+   (wind-const                vector :inline #t)
+   (constants                 vector :inline #t)
+   (color-constant            vector4w :inline #t)
+   (hmge-d                    vector :inline #t)
+   (hvdf-offset               vector :inline #t)
+   (wind-force                vector :inline #t)
+   (color                     vector :inline #t)
+   (bb-color                  vector :inline #t)
+   (min-dist                  vector :inline #t)
+   (temp-vec                  vector :inline #t)
+   (guard-plane               plane 4 :inline #t)
+   (plane                     plane 4 :inline #t)
+   (last                      uint32 4)
+   (next                      uint32 4)
+   (count                     uint16 4)
+   (mod-count                 uint16 4)
+   (wind-vectors              uint32 :print-as hex)
+   (instance-ptr              uint32)
+   (chain-ptr                 uint32)
+   (chain-ptr-next            uint32)
+   (stack-ptr                 uint32)
+   (bucket-ptr                uint32)
+   (src-ptr                   uint32)
+   (to-spr                    uint32)
+   (from-spr                  uint32)
+   (shrub-count               uint32)
+   (stack-ptr                 uint32) ;; BUG: Duplicate field. Lookup finds the first declaration.
+   (node                      uint32 6)
+   (length                    uint32 6)
+   (prototypes                uint32)
+   (bucket-ptr                uint32) ;; BUG: Duplicate field. Lookup finds the first declaration.
+   (start-bank                uint8 20)
+   (buffer-index              uint32)
+   (current-spr               uint32)
+   (current-mem               uint32)
+   (current-shrub-near-packet uint32)
+   (to-spr                    uint32) ;; BUG: Duplicate field. Lookup finds the first declaration.
+   (dma-buffer                basic)
+   (near-last                 uint32)
+   (near-next                 uint32)
+   (near-count                uint32)
+   (last-shrubs               uint32)
+   (chains                    uint32)
+   (flags                     uint32)
+   (paused                    symbol)
+   (node-count                uint32)
+   (inst-count                uint32)
+   (wait-from-spr             uint32)
+   (wait-to-spr               uint32))
+  (:documentation
+   "DMA packet templates, time-of-day colors, culling planes and traversal
+    state for the shrub renderer."))
+
+(deftype instance-shrub-dma (structure)
+  ((instancea uint128 325)
+   (instanceb uint128 325)
+   (outa      uint128 128)
+   (outb      uint128 128))
+  (:documentation
+   "Two input and two output buffers for double-buffered DMA through scratchpad."))

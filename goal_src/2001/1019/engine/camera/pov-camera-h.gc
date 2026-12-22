@@ -1,0 +1,27 @@
+(defenum pov-camera-flag
+  (notify-of-abort
+   allow-abort
+   inherit-orientation)
+  :bit-list #t
+  :type int32)
+
+(deftype pov-camera (process-drawable)
+  ((flags               pov-camera-flag)
+   (debounce-start-time time-frame)
+   (notify-handle       handle)
+   (anim-name           basic)
+   (command-list        pair)
+   (mask-to-clear       process-mask))
+  (:documentation "Plays a short camera animation from a character's point of view.")
+  (:state-methods
+    pov-camera-abort
+    pov-camera-done-playing
+    pov-camera-playing
+    pov-camera-start-playing
+    pov-camera-startup)
+  (:methods
+    (defmethod check-for-abort ((this _type_)) symbol)
+    (defmethod target-grabbed? ((this _type_)) symbol)
+    (defmethod pre-startup-callback ((this _type_)) none)
+    (defmethod target-released? ((this _type_)) symbol)
+    (defmethod set-stack-size! ((this _type_)) none)))

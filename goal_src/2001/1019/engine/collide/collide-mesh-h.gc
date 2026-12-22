@@ -1,0 +1,83 @@
+(deftype collide-tri-result (structure)
+  ((vertex    vector 3 :inline #t)
+   (intersect vector :inline #t :print-as vector)
+   (normal    vector :inline #t :print-as vector)
+   (pat       pat-surface))
+  (:documentation
+   "World-space triangle, contact point, normal, and surface properties for a collision."))
+
+(deftype collide-mesh-tri (structure)
+  ((vertex-index uint8 3)
+   (unused       uint8)
+   (pat          pat-surface))
+  (:pad-inline-arrays #f)
+  (:documentation
+   "Three indices into the mesh's vertex array and the triangle's surface properties."))
+
+(deftype-extern collide-mesh-cache-tri)
+
+(deftype collide-mesh (basic)
+  ((joint-id    int32)
+   (num-tris    uint32)
+   (num-verts   uint32)
+   (vertex-data (inline-array vector) :print-as hex)
+   (tris        collide-mesh-tri 1 :inline #t :offset 32))
+  (:documentation
+   "Collision mesh for one model joint. Vertices are in joint space.")
+  (:methods
+    (defmethod debug-draw-tris ((this _type_) (arg1 process-drawable) (arg2 int)) none)
+    (defmethod overlap-test ((this _type_) (tris collide-mesh-cache-tri) (sphere vector)) symbol)
+    (defmethod should-push-away-test ((this _type_) (tris collide-mesh-cache-tri)
+                                      (hit collide-tri-result) (sphere vector)
+                                      (best-distance float)) float)
+    (defmethod sphere-on-platform-test ((this _type_) (tris collide-mesh-cache-tri)
+                                        (hit collide-tri-result) (sphere vector)
+                                        (best-distance float)) float)
+    (defmethod populate-cache! ((this _type_) (destination collide-mesh-cache-tri) (transform matrix)) none)
+    (defmethod transform-verts-1-matrix! ((this _type_) (arg1 matrix) (arg2 (pointer uint8))) none)
+    (defmethod transform-verts-2-matrix! ((this _type_) (arg1 matrix) (arg2 matrix)
+                                          (arg3 (pointer uint8))) none)))
+
+(defconstant COLLIDE_MESH_CACHE_SIZE (* 40 1024))
+
+(deftype collide-mesh-cache (basic)
+  ((used-size uint32)
+   (max-size  uint32)
+   (id        uint64)
+   (data      uint8 COLLIDE_MESH_CACHE_SIZE :offset 32))
+  (:documentation
+   "World-space triangles shared by collision tests. Clearing the cache invalidates its ID.")
+  (:methods
+    (defmethod allocate! ((this _type_) (byte-count int)) (pointer uint8))
+    (defmethod is-id? ((this _type_) (cache-id int)) symbol)
+    (defmethod next-id! ((this _type_)) uint)))
+
+(defmethod next-id! ((this collide-mesh-cache))
+  "Clear the cache and increment its ID, skipping zero."
+  (declare (asm-func))
+  (l.l v1 this 12)
+  (s.w r0 this 0)
+  (add v0 v1 1)
+  (b.likely (= v0 r0) ready)
+  (add.w v0 r0 1)
+
+  (label ready)
+  (s.l v0 this 12)
+  (none))
+
+(defmethod is-id? ((this collide-mesh-cache) (cache-id int))
+  "Is cache-id still valid?"
+  (= (-> this id) cache-id))
+
+(deftype collide-mesh-cache-tri (structure)
+  ((vertex vector 3 :inline #t)
+   (normal vector :inline #t :print-as vector)
+   (bbox4w bounding-box4w :inline #t)
+   (pat    pat-surface :overlay-at (-> normal w)))
+  (:documentation
+   "World-space triangle with an integer bounding box. normal.w stores the surface properties."))
+
+(define-perm *collide-mesh-cache* collide-mesh-cache (new 'global 'collide-mesh-cache))
+(set! (-> *collide-mesh-cache* id) 1)
+(set! (-> *collide-mesh-cache* used-size) 0)
+(set! (-> *collide-mesh-cache* max-size) COLLIDE_MESH_CACHE_SIZE)

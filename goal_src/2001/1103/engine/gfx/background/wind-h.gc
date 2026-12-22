@@ -1,0 +1,30 @@
+;; The wind system generates vectors that are applied as shear to the instance
+;; matrices of TIEs and shrubs.
+
+(deftype wind-vector (structure)
+  ((wind-pos vector2w :inline #t)
+   (wind-vel vector2w :inline #t :offset 8)))
+
+;; Cyclic gust-envelope samples stored in sixteenths.
+(define *wind-scales*
+  (new 'static 'array uint8 32
+    2 5 2 3 2 2 3 16 10 2 4 2 8 2 2 16
+    2 2 8 2 16 2 4 16 10 2 4 2 8 2 2 16))
+
+(deftype wind-work (basic)
+  ((wind-array  vector 64 :inline #t)
+   (wind-normal vector :inline #t :print-as vector)
+   (wind-temp   vector :inline #t :print-as vector)
+   (wind-force  float 64)
+   (wind-time   uint32))
+  (:documentation
+   "wind-normal.w is the heading in rotation units, while its xz lanes
+    hold the corresponding unit direction. Each wind-array slot holds that direction scaled
+    by the matching wind-force entry. wind-time advances both the gust envelope and the
+    64-entry sample ring."))
+
+(define-extern *wind-work* wind-work)
+
+(defun wind-get-hashed-index ((position vector))
+  "Hash a world position and the current wind tick into the 64-sample wind ring."
+  (logand (+ (the int (-> position x)) (the int (-> position z)) (-> *wind-work* wind-time)) 63))

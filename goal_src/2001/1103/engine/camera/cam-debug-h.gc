@@ -1,0 +1,35 @@
+(declare (segment debug) (debug-load #f))
+
+(defconstant CAMERA_PLOT_SAMPLES 400)
+
+(defmacro define-camera-plot (name)
+  "Keep a circular history of one value for the camera debugger."
+  (let* ((s (symbol->string name))
+         (table (string->symbol (string-append "*" s "-table*")))
+         (index (string->symbol (string-append "*" s "-index*")))
+         (save (string->symbol (string-append "float-save-" s)))
+         (lookup (string->symbol (string-append "float-lookup-" s))))
+    `(begin
+       (define ,table (the-as (pointer float) (malloc 'debug (* CAMERA_PLOT_SAMPLES 4))))
+       (define ,index 0)
+
+       (defun ,save ((value float))
+         (set! (-> ,table ,index) value)
+         (+! ,index 1)
+         (when (>= ,index CAMERA_PLOT_SAMPLES)
+           (set! ,index 0)
+           (none)))
+
+       (defun ,lookup ((position float))
+         (let ((i (mod (+ (+ (the int position) -1) ,index) CAMERA_PLOT_SAMPLES)))
+           (-> ,table i))))))
+
+(define-camera-plot redline)
+(define-camera-plot blueline)
+(define-camera-plot greenline)
+(define-camera-plot yellowline)
+(define-camera-plot timeplot)
+
+(define-perm *cam-layout* symbol #f)
+
+(none)

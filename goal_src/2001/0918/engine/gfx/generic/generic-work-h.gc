@@ -1,0 +1,60 @@
+(deftype generic-input-buffer (structure)
+  ((data uint128 472 :offset 0)
+   (merc generic-merc-work :inline #t :offset 0)
+   (tie  generic-tie-work :inline #t :offset 0))
+  (:documentation "MERC and TIE use the same region of scratchpad for their input buffers."))
+
+(deftype generic-debug (structure)
+  ((locks      uint32 4)
+   (timer      uint32 32)
+   (count      uint32 32)
+   (vps        uint32 32)
+   (buffer     int32)
+   (start-addr int32)
+   (lock       int32)))
+
+(deftype generic-vu1-header (structure)
+  ((matrix  matrix :inline #t)
+   (strgif  generic-gif-tag :inline #t)
+   (adcmds  ad-cmd 2 :inline #t)
+   (adnop1  ad-cmd :inline #t :overlay-at (-> adcmds 0))
+   (adnop2  ad-cmd :inline #t :overlay-at (-> adcmds 1))
+   (dps     uint16 :overlay-at (-> adnop1 word 3))
+   (kickoff uint16 :overlay-at (-> adnop2 word 3))
+   (strips  uint16 :overlay-at (-> strgif data 3)))
+  (:documentation
+   "Matrix and GS commands for a fragment. The last word of each A+D command
+    holds extra data for VU1: the draw point count and the first kick offset."))
+
+(deftype generic-vu1-texbuf (structure)
+  ((header generic-vu1-header :inline #t)
+   (shader uint32 0))
+  (:documentation "Fragment header and shader list as they appear in VU1 memory."))
+
+(deftype generic-texbuf (structure)
+  ((tag    dma-packet :inline #t)
+   (header generic-vu1-header :inline #t)
+   (shader uint32 0)))
+
+(deftype generic-effect-work (structure)
+  ((consts   generic-consts :inline #t)
+   (storage  generic-storage :inline #t)
+   (storage2 generic-storage :inline #t)
+   (lights   vu-lights :inline #t))
+  (:documentation "Constants, lights and temporary storage for vertex processing."))
+
+(deftype generic-effect-buffer (structure)
+  ((outbuf-0 uint8 3552)
+   (work     generic-effect-work :inline #t)
+   (outbuf-1 uint8 3552))
+  (:documentation "Two output buffers with the vertex processing workspace between them."))
+
+(deftype generic-work (structure)
+  ((saves   generic-saves :inline #t)
+   (storage generic-storage :inline #t)
+   (in-buf  generic-input-buffer :inline #t)
+   (fx-buf  generic-effect-buffer :inline #t)))
+
+(define *generic-debug* (new 'global 'generic-debug))
+
+(defun-extern generic-upload-vu0 () none)

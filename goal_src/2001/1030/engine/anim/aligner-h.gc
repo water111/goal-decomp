@@ -1,0 +1,60 @@
+(defenum align-flags
+  (disabled)
+  :bit-list #t
+  :type uint32)
+
+(defenum align-opts
+  (adjust-x-vel
+   adjust-y-vel
+   adjust-xz-vel
+   keep-other-velocities
+   adjust-quat
+   alop0 ;; TODO: name
+   alop1 ;; TODO: name
+   alop2 ;; TODO: name
+   alop3 ;; TODO: name
+   alop4 ;; TODO: name
+   alop5 ;; TODO: name
+   no-gravity
+   ignore-y-if-zero)
+  :bit-list #t
+  :type uint32)
+
+;; Align-control moves a process through an animation.
+;; The "align" joint of the animation defines how the root of the process
+;; drawable should move.
+;; Each update samples the align joint and measures translation, scale, and
+;; rotation relative to the previous sample.
+;; matrix and transform use index 0 for the current sample and index 1 for the
+;; previous sample.
+
+(deftype align-control (basic)
+  ((flags       align-flags :print-as hex)
+   (process     process-drawable)
+   (frame-group art-joint-anim)
+   (frame-num   float)
+   (matrix      matrix 2 :inline #t)
+   (transform   transformq 2 :inline #t)
+   (delta       transformq :inline #t)
+   (last-speed  float :print-as meters)
+   (align       transformq :inline #t :overlay-at (-> transform 0 trans x)))
+  (:documentation
+   "Aligns a process to its animation. The matrix and transform arrays store the current
+    and previous samples.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (owner process-drawable)) _type_)
+    (defmethod compute-alignment! ((this _type_)) transformq)
+    (defmethod align! ((this _type_) (options align-opts) (x-scale float) (y-scale float)
+                       (z-scale float)) trsqv)
+    (defmethod align-for-travel! ((this _type_) (options align-opts) (desired-travel vector)
+                                  (unused float) (y-scale float)
+                                  (animation-speed-scale float)) trsqv)
+    (defmethod first-transform ((this _type_)) transform)
+    (defmethod snd-transform ((this _type_)) transform)))
+
+(defmethod new align-control ((allocation symbol) (type-to-make type) (owner process-drawable))
+  "Allocate an alignment controller and associate it with owner."
+  (let ((this (object-new)))
+    (check-process-allocation this)
+    (set! (-> this process) owner)
+    this))

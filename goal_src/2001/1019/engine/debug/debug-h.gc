@@ -1,0 +1,25 @@
+(deftype pos-history (structure)
+  ((points     (inline-array vector) :print-as hex)
+   (num-points int32)
+   (h-first    int32)
+   (h-last     int32))
+  (:documentation
+   "Circular buffer of positions for recording and siplaying position.."))
+
+(deftype debug-vertex (structure)
+  ((trans  vector4w :inline #t :print-as vector4w)
+   (normal vector3h :inline #t :print-as vector3h)
+   (st     vector2h :inline #t :print-as vector2h)
+   (color  uint32 :print-as hex))
+  (:documentation
+   "Vertex used for debug drawing"))
+
+(deftype debug-vertex-stats (basic)
+  ((length    int32)
+   (pos-count int32)
+   (vertex    debug-vertex 600 :inline #t))
+  (:documentation "Storage for debug-vertices. Not sure why it's called stats."))
+
+(defun-extern add-debug-matrix ((enabled symbol) (bucket vu1-bucket) (transform matrix)) matrix)
+(defun-extern add-debug-text-sphere ((enabled symbol) (bucket vu1-bucket) (center vector)
+                                    (radius float) (text string) (color rgba)) symbol)

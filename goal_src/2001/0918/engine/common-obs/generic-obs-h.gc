@@ -1,0 +1,144 @@
+(deftype-extern joint-mod basic)
+(deftype-extern sparticle-launch-group basic)
+
+(deftype manipy (process-drawable)
+  ((new-trans-hook       (function none))
+   (cur-trans-hook       (function none))
+   (cur-event-hook       (function none))
+   (new-joint-anim       art-joint-anim)
+   (new-joint-anim-blend uint64)
+   (anim-mode            symbol)
+   (center-joint         int32)
+   (cur-grab-handle      handle)
+   (cur-target-handle    handle)
+   (old-grab-pos         vector :inline #t :print-as vector)
+   (joint                joint-mod 4)
+   (new-post-hook        (function none))
+   (cur-post-hook        (function none))
+   (clone-copy-trans     symbol))
+  (:documentation "A movable model controlled by commands from another process.")
+  (:states
+    manipy-idle))
+
+(deftype part-spawner (process-drawable)
+  ((mode         sparticle-launch-group :print-as hex)
+   (enable       symbol)
+   (radius       float :print-as meters)
+   (world-sphere sphere :inline #t))
+  (:documentation
+   "A part-spawner continuously launches one particle group at its root while enabled.
+    world-sphere is rebuilt for visibility tests from root and radius.")
+  (:states
+    part-spawner-active)
+  (:methods
+    (defmethod is-visible? ((this _type_)) symbol)))
+
+(deftype part-tracker (process)
+  ((root            trsqv)
+   (part            sparticle-launch-control)
+   (target          handle)
+   (callback        (function part-tracker vector))
+   (linger-callback (function part-tracker vector))
+   (duration        time-frame)
+   (linger-duration time-frame)
+   (start-time      time-frame)
+   (offset          vector :inline #t :print-as vector)
+   (userdata        object64)
+   (user-time       time-frame 2)
+   (user-vector     vector 2 :inline #t)
+   (user-handle     uint32 2))
+  (:documentation
+   "Tracks a particle effect and its attachment point for the duration of the effect.")
+  (:states
+    part-tracker-process))
+
+(deftype camera-tracker (process)
+  ((name            symbol) ;; BUG: Duplicates process-tree.name. Both lookups use the inherited field.
+   (grab-target     handle)
+   (grab-event      symbol)
+   (release-event   symbol)
+   (old-global-mask process-mask)
+   (old-self-mask   process-mask)
+   (old-parent-mask process-mask)
+   (look-at-target  handle)
+   (pov-target      handle)
+   (work-process    handle)
+   (anim-process    handle)
+   (start-time      time-frame)
+   (callback        basic)
+   (userdata        object)
+   (message         basic)
+   (border-value    basic)
+   (mask-to-clear   process-mask)
+   (script          pair)
+   (script-line     pair)
+   (script-func     (function none)))
+  (:documentation
+   "Runs a camera script or callback and saves the process masks to restore after the shot.")
+  (:states
+    camera-tracker-process)
+  (:methods
+    (defmethod eval ((this _type_) (command pair)) process)))
+
+(deftype touch-tracker (process-drawable)
+  ((duration     time-frame)
+   (target       handle)
+   (event        symbol)
+   (run-function (function object))
+   (callback     (function touch-tracker none))
+   (event-mode   symbol))
+  (:documentation
+   "A touch-tracker owns moving collision geometry and forwards touch events or invokes a
+    configured callback until its duration expires.")
+  (:states
+    touch-tracker-idle))
+
+(deftype swingpole (process)
+  ((root        trsq)
+   (dir         vector :inline #t :print-as vector)
+   (range       float :print-as meters)
+   (edge-length float :print-as meters))
+  (:documentation
+   "Pole to swing on.")
+  (:states
+    swingpole-active
+    swingpole-stance))
+
+(deftype gui-query (structure)
+  ((x-position        int32)
+   (y-position        int32)
+   (message           string)
+   (decision          symbol)
+   (only-allow-cancel symbol)
+   (no-msg            string)
+   (message-space     int32))
+  (:pad-inline-arrays #f)
+  (:documentation "A yes/no prompt used by scripted conversations and minigames.")
+  (:methods
+    (defmethod init! ((this _type_) (arg1 string) (arg2 int) (arg3 int) (arg4 int) (arg5 symbol)
+                      (arg6 string)) none)
+    (defmethod get-response ((this _type_)) symbol)))
+
+(deftype othercam (process)
+  ((hand              handle)
+   (old-global-mask   process-mask)
+   (cam-joint-index   int32)
+   (old-pos           vector :inline #t)
+   (old-mat-z         vector :inline #t)
+   (had-valid-frame   basic)
+   (border-value      basic)
+   (die?              symbol)
+   (survive-anim-end? symbol)
+   (spooling?         symbol))
+  (:documentation
+   "othercam drives the camera from a joint on another animated process, retaining the
+    previous camera pose and process masks so they can be restored afterward.")
+  (:states
+    othercam-running))
+
+(deftype process-hidden (process)
+  ()
+  (:documentation
+   "Level markers such as target-start and camera-start which shouldn't actually spawn.")
+  (:state-methods
+    die))

@@ -1,0 +1,44 @@
+;; The hint system offers help when the player appears to be stuck.  Level hints
+;; are selected by text ID and throttled by elapsed time, repeated requests, and
+;; successful attempts.  Task hints advance a task into its hint stage after the
+;; player has spent long enough in the level without completing it.
+
+(defenum hint-command
+  (if-unknown
+   if-known
+   if-resolved
+   if-need-introduction
+   if-need-reminder
+   if-need-reminder-a
+   if-need-reward-speech
+   close-need-hint
+   close-need-introduction
+   close-need-reminder
+   close-need-reminder-a
+   close-need-reward-speech
+   close-need-resolution
+   if-at-most-need-reminder-a)
+  :type int32)
+
+(deftype level-hint-control (structure)
+  ((delay-before-playing        time-frame)
+   (id                          text-id)
+   (num-attempts-before-playing int8)
+   (num-success-before-killing  int8)
+   (num-attempts                int8)
+   (num-success                 int8)
+   (start-time                  time-frame)
+   (last-time-called            time-frame))
+  (:documentation
+   "Runtime policy and state for an in-level hint. delay-before-playing is measured from
+    start-time. A hint becomes eligible after the requested number of attempts.
+    num-success-before-killing suppresses it once enough successful attempts have been
+    reported, while -1 disables that cutoff. last-time-called debounces rapid repeated
+    checks. The signed byte counters saturate rather than wrapping."))
+
+(deftype task-hint-control (structure)
+  ((task  game-task)
+   (delay time-frame)))
+
+(deftype task-hint-control-group (structure)
+  ((tasks (array task-hint-control))))

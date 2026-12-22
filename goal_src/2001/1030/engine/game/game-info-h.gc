@@ -1,0 +1,178 @@
+(deftype-extern entity-perm-array inline-array-class)
+(deftype-extern entity-perm structure)
+(deftype-extern game-save)
+
+(deftype game-bank (basic)
+  ((life-max-default   float)
+   (life-start-default float)
+   (life-single-inc    float)
+   (money-task-inc     float)
+   (money-oracle-inc   float))
+  (:documentation "Game parameters."))
+
+(define *GAME-bank*
+  (new 'static 'game-bank
+        :life-max-default 99.0
+        :life-start-default 5.0
+        :life-single-inc 1.0
+        :money-task-inc 90.0
+        :money-oracle-inc 120.0))
+
+(deftype actor-id (uint32)
+  ()
+  (:documentation "Actor identifier."))
+
+(deftype level-buffer-state (structure)
+  ((name       symbol)
+   (display?   symbol)
+   (force-vis? symbol)
+   (force-inside? symbol))
+  (:align-inline #f)
+  (:documentation "The requested load state for a level."))
+
+(deftype load-state (basic)
+  ((want          level-buffer-state 2 :inline #t)
+   (vis-nick      symbol)
+   (command-list  pair)
+   (object-name   string 256)
+   (object-status basic 256))
+  (:documentation
+   "The load state system lets gameplay code control the loading state of the game.
+    It is the interface to the code inside of level.gc that actually manages loads.
+    This also queues cutscene commands. The object arrays pair entity names with four-byte
+    snapshots of entity-perm-status so temporary birth/kill commands can be undone.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type)) _type_)
+    (defmethod reset! ((this _type_)) _type_)
+    (defmethod update! ((this _type_)) int)
+    (defmethod want-levels ((this _type_) (level0 symbol) (level1 symbol)) int)
+    (defmethod want-display-level ((this _type_) (level-name symbol) (display-mode symbol)) int)
+    (defmethod want-vis ((this _type_) (vis-nick symbol)) int)
+    (defmethod want-force-vis ((this _type_) (level-name symbol) (enabled? symbol)) int)
+    (defmethod execute-command ((this _type_) (command pair)) none)
+    (defmethod execute-commands-up-to ((this _type_) (frame float)) int)
+    (defmethod backup-load-state-and-set-cmds ((this _type_) (command-list pair)) int)
+    (defmethod restore-load-state-and-cleanup ((this _type_)) int)
+    (defmethod restore-load-state ((this _type_)) int)
+    (defmethod set-force-inside! ((this _type_) (level-name symbol) (inside? symbol)) none)))
+
+(defmethod new load-state ((allocation symbol) (type-to-make type))
+  "Allocate and reset a load-state."
+  (reset! (object-new)))
+
+(define-extern *load-state* load-state)
+
+(defenum continue-flags
+  (contf00 ;; TODO: name
+   contf01 ;; TODO: name
+   warp
+   demo
+   intro
+   sage-intro
+   sage-demo-convo
+   title
+   contf08 ;; TODO: name
+   contf09 ;; TODO: name
+   game-start
+   sage-ecorocks)
+  :bit-list #t
+  :type uint32)
+
+(deftype continue-point (basic)
+  ((name          string)
+   (level         symbol)
+   (flags         continue-flags)
+   (trans         vector :inline #t :print-as vector)
+   (quat          quaternion :inline #t :print-as vector)
+   (camera-trans  vector :inline #t :print-as vector)
+   (camera-rot    float 9)
+   (load-commands pair)
+   (vis-nick      symbol)
+   (lev0          symbol)
+   (disp0         symbol)
+   (lev1          symbol)
+   (disp1         symbol))
+  (:documentation "Static data for a continue point.")
+  (:methods
+    (defmethod debug-draw! ((this _type_)) none)))
+
+(deftype game-info (basic)
+  ((mode                  symbol)
+   (save-name             basic)
+   (life                  float)
+   (life-max              float)
+   (money                 float)
+   (money-total           float)
+   (money-per-level       uint8 32)
+   (deaths-per-level      uint8 32)
+   (buzzer-total          float)
+   (fuel                  float)
+   (perm-list             entity-perm-array)
+   (task-perm-list        entity-perm-array)
+   (current-continue      continue-point)
+   (text-ids-seen         bit-array)
+   (level-opened          uint8 32)
+   (hint-control          (array level-hint-control))
+   (task-hint-control     (array task-hint-control-group))
+   (total-deaths          int32)
+   (continue-deaths       int32)
+   (fuel-cell-deaths      int32)
+   (game-start-time       time-frame)
+   (continue-time         time-frame)
+   (death-time            time-frame)
+   (hit-time              time-frame)
+   (fuel-cell-pickup-time time-frame)
+   (fuel-cell-time        (array uint64))
+   (enter-level-time      (array uint64))
+   (in-level-time         (array uint64))
+   (blackout-time         time-frame)
+   (letterbox-time        time-frame)
+   (hint-play-time        time-frame)
+   (display-text-time     time-frame)
+   (display-text-handle   handle)
+   (death-movie-tick      int32)
+   (want-auto-save        symbol)
+   (auto-save-proc        handle)
+   (auto-save-status      mc-status-code)
+   (auto-save-card        mc-handle)
+   (auto-save-which       int32)
+   (pov-camera-handle     handle)
+   (other-camera-handle   handle)
+   (death-pos             vector-array)
+   (dummy                 object)
+   (auto-save-count       int32))
+  (:documentation
+   "Game Info is the full state of the game. This information can be saved to and loaded
+    from a game save. It must also be synchronized explicitly with permanent entity state
+    in the levels.")
+  (:methods
+    (defmethod initialize! ((this _type_)
+                            (cause symbol)
+                            (save-to-load game-save)
+                            (continue-point-override string)) _type_)
+    (defmethod adjust ((this _type_) (item symbol) (amount float) (source handle)) float)
+    (defmethod task-complete? ((this _type_) (task game-task)) symbol)
+    (defmethod lookup-entity-perm-by-aid ((this _type_) (aid actor-id)) entity-perm)
+    (defmethod get-entity-task-perm ((this _type_) (task game-task)) entity-perm)
+    (defmethod copy-perms-from-level! ((this _type_) (lev level)) none)
+    (defmethod copy-perms-to-level! ((this _type_) (lev level)) none)
+    (defmethod debug-print ((this _type_) (category symbol)) _type_)
+    (defmethod get-or-create-continue! ((this _type_)) continue-point)
+    (defmethod get-continue-by-name ((this _type_) (name string)) continue-point)
+    (defmethod set-continue! ((this _type_) (continue basic)) continue-point)
+    (defmethod buzzer-count ((this _type_) (task game-task)) int)
+    (defmethod seen-text? ((this _type_) (id text-id)) symbol)
+    (defmethod mark-text-as-seen ((this _type_) (id text-id)) none)
+    (defmethod got-buzzer? ((this _type_) (task game-task) (index int)) symbol)
+    (defmethod save-game! ((this _type_) (save game-save) (save-name string)) none)
+    (defmethod load-game! ((this _type_) (save game-save)) game-save)
+    (defmethod clear-text-seen! ((this _type_) (id text-id)) none)
+    (defmethod get-death-count ((this _type_) (per-level? symbol)) int)
+    (defmethod get-health-percent-lost ((this _type_) (unused symbol)) float)))
+
+(define-perm *game-info* game-info
+  (let ((info (new 'static 'game-info :mode 'debug :current-continue #f)))
+    (set! (-> info fuel-cell-time) (new 'global 'array 'uint64 (game-task max)))
+    (set! (-> info enter-level-time) (new 'global 'array 'uint64 32))
+    (set! (-> info in-level-time) (new 'global 'array 'uint64 32))
+    info))

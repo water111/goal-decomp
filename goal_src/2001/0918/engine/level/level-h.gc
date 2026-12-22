@@ -184,11 +184,11 @@
   "Merc and generic share a texture page but draw into separate buckets."
   `(new 'static 'dma-foreground-sink-group
         :merc-sink (new 'static 'dma-foreground-sink
-                        :bucket (bucket-id ,merc)
+                        :bucket (vu1-bucket ,merc)
                         :foreground-texture-page ,page
                         :foreground-texture-level ,index)
         :generic-sink (new 'static 'generic-dma-foreground-sink
-                           :bucket (bucket-id ,generic)
+                           :bucket (vu1-bucket ,generic)
                            :foreground-texture-page ,page
                            :foreground-texture-level ,index
                            :foreground-output-bucket 1)))

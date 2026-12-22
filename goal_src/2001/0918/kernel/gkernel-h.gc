@@ -188,11 +188,12 @@
    (heap-base        pointer) ;; process heap
    (heap-top         pointer)
    (heap-cur         pointer)
+   (stack-frame-top  stack-frame) ;; top means "closest to current execution"
    ;; BUG: this overlay doesn't have enough room and heap.top-cur overlays
    ;; stack-frame-top.
    (heap             kheap :inline #t :overlay-at heap-base)
-   (stack-frame-top  stack-frame) ;; top means "closest to current execution"
-   (connection-list  connectable :inline #t) ;; list of engines we're connected to
+   ;; BUG: The quote on 'connectable ends up in the inspector's format string.
+   (connection-list  connectable :inline #t :print-as 'connectable) ;; list of engines we're connected to
    (stack            uint8 0)      ;; memory for fields + process heap
    )
   (:documentation
@@ -337,12 +338,18 @@
 
 (defmacro ppointer->handle (pproc)
   "convert a ppointer to a handle. assumes the ppointer is valid."
-  `(let ((the-process (the (pointer process) ,pproc)))
-     (new 'static 'handle :process the-process :pid (-> the-process pid))))
+  (with-gensyms (ptr pid result)
+    `(let ((,ptr (the (pointer process) ,pproc)))
+       (rlet ((,pid)
+              (,result :type handle))
+         (sl.l ,pid (-> ,ptr 0 pid) 32)
+         (sl.w ,result ,ptr r0)
+         (or.l ,result ,pid ,result)
+         ,result))))
 
 (defmacro process->handle (proc)
-  "convert a process to a handle. if proc is #f, returns a #f handle."
-  `(ppointer->handle (process->ppointer ,proc)))
+  "Return a handle for the current activation of proc."
+  `(ppointer->handle (as-ppointer ,proc)))
 
 (defmethod print ((this handle))
   "print a handle"
@@ -406,7 +413,7 @@
   `(set! ,mask (logior ,mask (process-mask ,@flags))))
 
 (defmacro process-mask-clear! (mask &rest flags)
-  `(set! ,mask (logand (lognot (process-mask ,@flags)) ,mask)))
+  `(logclear! ,mask (process-mask ,@flags)))
 
 (defmacro process-stack-used (proc)
   `(- (the int (-> ,proc top-thread stack-top))

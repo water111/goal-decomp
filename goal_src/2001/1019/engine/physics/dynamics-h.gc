@@ -1,0 +1,41 @@
+(deftype dynamics (basic)
+  ((name           basic)
+   (gravity-max    float :print-as meters)
+   (gravity-length float :print-as meters)
+   (gravity        vector :inline #t :print-as vector)
+   (gravity-normal vector :inline #t :print-as vector)
+   (walk-distance  float :print-as meters)
+   (run-distance   float :print-as meters))
+  (:documentation
+   "Gravity and movement settings. The gravity vector points up.
+    Subtract it from velocity to accelerate downward."))
+
+(defmacro vel-tick (velocity)
+  "Convert a rate per second to a change per game frame."
+  `(* (/ 1.0 TIME_FRAMES_PER_SECOND) ,velocity))
+
+(defun time-to-apex ((velocity float) (acceleration float))
+  "Frames until a rising object stops moving upward. Acceleration is negative."
+  (the int (/ velocity (- (vel-tick acceleration)))))
+
+(defun time-to-ground ((velocity float) (gravity float) (height float))
+  "Frames until landing. Update velocity before position, just as in the game."
+  (let ((displacement 0.0)
+        (frames 0))
+    (while (< (- height) displacement)
+      (set! velocity (- velocity (vel-tick gravity)))
+      (+! displacement (vel-tick velocity))
+      (+! frames 1))
+    frames))
+
+(define *standard-dynamics*
+  (new 'static 'dynamics
+    :name 'standard
+    :gravity-max TERMINAL_VEL
+    :gravity-length GRAVITY_ACC
+    :gravity (static-vector 0.0 GRAVITY_ACC 0.0 1.0)
+    :gravity-normal (static-vector 0.0 1.0 0.0 1.0)
+    :walk-distance (meters 2)
+    :run-distance (meters 5)))
+
+(none)

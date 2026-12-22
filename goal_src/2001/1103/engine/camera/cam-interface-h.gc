@@ -1,0 +1,15 @@
+(define *camera-read-analog* #t)
+
+(define *camera-read-buttons* #t)
+
+(define *cam-free-move-along-z* #t)
+
+(define-perm *camera-init-mat* matrix #f)
+
+(define-perm *camera* camera-master #f)
+
+(define-perm *camera-combiner* camera-combiner #f)
+
+(define-perm *camera-orbit-target* (pointer process-drawable) #f)
+
+(none)

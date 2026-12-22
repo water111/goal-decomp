@@ -1,0 +1,73 @@
+;; Foreground lighting has two representations.  light-group is the editable EE
+;; form; vu-lights is its transposed, tightly packed VU input.  The light volumes
+;; aren't used - foreground lighting is pretty simple and mostly hard-coded.
+
+(deftype vu-lights (structure)
+  ((direction vector 3 :inline #t)
+   (color     vector 3 :inline #t)
+   (ambient   vector :inline #t :print-as vector))
+  (:documentation
+   "Three directional lights plus ambient color in the layout consumed by merc and generic
+    VU programs. direction is transposed: its three vectors contain the x, y, and z
+    components of all three light directions. The w component isn't used for light and can
+    hold magic flags for renderers."))
+
+(deftype light (structure)
+  ((direction  vector :inline #t)
+   (color      rgbaf :inline #t)
+   (levels     vector :inline #t)
+   (level      float :overlay-at (-> levels x))
+   (sort-level float :overlay-at (-> levels y)))
+  (:documentation
+   "One editable directional light. level scales its contribution; sort-level is working
+    state used while choosing and ordering a light kit."))
+
+(deftype light-ellipse (structure)
+  ((matrix              matrix :inline #t)
+   (color               rgbaf :inline #t)
+   (name                basic :overlay-at (-> matrix data 3))
+   (decay-start         float :overlay-at (-> matrix data 7))
+   (ambient-point-ratio float :overlay-at (-> matrix data 11))
+   (level               float :overlay-at (-> matrix data 15))
+   (func-symbol         basic :overlay-at (-> color a))
+   (func                basic :overlay-at (-> color a)))
+  (:documentation
+   "Unused light description."))
+
+(make-array-class light-array
+  (:documentation "Collection of spatial lights."))
+
+(deftype light-volume (basic)
+  ((light-array light-array))
+  (:documentation "A bounded region referring to the lights that apply inside it."))
+
+(deftype light-volume-sphere (light-volume)
+  ((bsphere sphere :inline #t))
+  (:documentation "Spherical light-volume bound."))
+
+(deftype light-volume-planes (light-volume)
+  ((planes vertical-planes))
+  (:documentation "Light-volume bound by four vertical planes."))
+
+(make-array-class light-volume-array
+  (:documentation "Unused collection of spatial light volumes."))
+
+(defmethod print ((this light))
+  (format #t
+          "#<light [~F] ~F ~F ~F  "
+          (-> this levels x)
+          (-> this direction x)
+          (-> this direction y)
+          (-> this direction z))
+  (format #t "~F ~F ~F @ #x~X>" (-> this color x) (-> this color y) (-> this color z) this)
+  this)
+
+(deftype light-group (structure)
+  ((dir0 light :inline #t :print-as light)
+   (dir1 light :inline #t :print-as light)
+   (dir2 light :inline #t :print-as light)
+   (ambi light :inline #t :print-as light)
+   (lights light 4 :inline #t :overlay-at dir0 :print-as nothing))
+  (:documentation
+   "Primary editable light kit. Has three directional contributions and one ambient
+    contribution."))

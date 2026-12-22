@@ -52,4 +52,5 @@
 ;; Collect-ambients fills the first num-items slots with nearby triggers.
 (deftype ambient-list (structure)
   ((num-items int32)
-   (items     drawable-ambient 2048)))
+   (items     drawable-ambient 2048))
+  (:documentation "List of ambient drawables. num-items entries are in use."))

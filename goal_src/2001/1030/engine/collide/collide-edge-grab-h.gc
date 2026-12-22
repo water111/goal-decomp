@@ -1,0 +1,149 @@
+(deftype-extern collide-cache-tri structure)
+(deftype-extern collide-edge-edge)
+
+(deftype edge-grab-info (structure)
+  ((world-vertex             vector 6 :inline #t)
+   (local-vertex             vector 6 :inline #t)
+   (actor-cshape-prim-offset int32)
+   (actor-handle             handle)
+   (hanging-matrix           matrix :inline #t)
+   (edge-vertex              vector 2 :inline #t :overlay-at (-> world-vertex 0))
+   (center-hold              vector :inline #t :overlay-at (-> world-vertex 2) :print-as vector)
+   (tri-vertex               vector 3 :inline #t :overlay-at (-> world-vertex 3))
+   (left-hand-hold           vector :inline #t)
+   (right-hand-hold          vector :inline #t)
+   (center-hold-old          vector :inline #t :print-as vector)
+   (edge-tri-pat             pat-surface))
+  (:documentation
+   "A validated edge hold: edge and triangle vertices, hand and center points, the hanging
+    frame, and enough actor-local data to follow a moving foreground primitive.")
+  (:methods
+    (defmethod update-and-validate! ((this _type_)) symbol)
+    (defmethod debug-draw ((this _type_)) symbol)))
+
+(deftype collide-edge-tri (structure)
+  ((ctri   collide-cache-tri)
+   (normal vector :inline #t))
+  (:documentation
+   "A collision-cache triangle accepted as a possible supporting face for an edge grab."))
+
+(deftype collide-edge-edge (structure)
+  ((ignore        basic)
+   (etri          collide-edge-tri)
+   (vertex-ptr    (inline-array vector) 2)
+   (outward       vector :inline #t)
+   (edge-vec-norm vector :inline #t))
+  (:documentation
+   "One candidate edge, its supporting triangle, endpoints, outward direction, and edge
+    direction."))
+
+(deftype collide-edge-hold-item (structure)
+  ((next       collide-edge-hold-item)
+   (rating     float)
+   (split      int8)
+   (edge       collide-edge-edge)
+   (center-pt  vector :inline #t)
+   (outward-pt vector :inline #t))
+  (:documentation "A rated hold point on a candidate edge, including fallback split state."))
+
+(deftype collide-edge-hold-list (structure)
+  ((num-allocs   uint32)
+   (num-attempts uint32)
+   (head         collide-edge-hold-item)
+   (items        collide-edge-hold-item 32 :inline #t)
+   (attempts     qword 32 :inline #t))
+  (:documentation
+   "A distance-sorted list of at most 32 candidate holds and their debug attempt positions.")
+  (:methods
+    (defmethod debug-draw ((this _type_)) object)
+    (defmethod add-to-list! ((this _type_) (item collide-edge-hold-item)) none)))
+
+(deftype collide-edge-work (structure)
+  ((ccache                       collide-cache)
+   (cshape                       collide-shape)
+   (num-verts                    uint32)
+   (num-edges                    uint32)
+   (num-tris                     uint32)
+   (cache-fill-box               bounding-box :inline #t)
+   (within-reach-box             bounding-box :inline #t)
+   (within-reach-box4w           bounding-box4w :inline #t)
+   (search-pt                    vector :inline #t)
+   (search-dir-vec               vector :inline #t)
+   (max-dist-sqrd-to-outward-pt  float)
+   (max-dir-cosa-delta           float)
+   (split-dists                  float 2)
+   (outward-offset               vector :inline #t)
+   (local-cache-fill-box         bounding-box :inline #t)
+   (local-within-reach-box       bounding-box :inline #t)
+   (local-player-spheres         sphere 12 :inline #t)
+   (world-player-spheres         sphere 12 :inline #t)
+   (local-player-hanging-spheres sphere 6 :inline #t :overlay-at (-> local-player-spheres 0))
+   (world-player-hanging-spheres sphere 6 :inline #t :overlay-at (-> world-player-spheres 0))
+   (local-player-leap-up-spheres sphere 6 :inline #t :overlay-at (-> local-player-spheres 6))
+   (world-player-leap-up-spheres sphere 6 :inline #t :overlay-at (-> world-player-spheres 6))
+   (verts                        vector 64 :inline #t)
+   (edges                        collide-edge-edge 96 :inline #t)
+   (tris                         collide-edge-tri 48 :inline #t)
+   (hold-list                    collide-edge-hold-list :inline #t))
+  (:documentation
+   "Scratch storage and search limits for extracting grabbable edges from a collision
+    cache.")
+  (:methods
+    (defmethod search-for-edges ((this _type_) (hold-list collide-edge-hold-list)) symbol)
+    (defmethod debug-draw-edges ((this _type_)) object)
+    (defmethod debug-draw-tris ((this _type_)) none)
+    (defmethod debug-draw-sphere ((this _type_)) symbol)
+    (defmethod compute-center-point! ((this _type_) (edge collide-edge-edge) (output vector)) float)
+    (defmethod nearest-grab-edge-distance! ((this _type_) (output vector) (test-point vector)
+                                            (prim-index int)) float)
+    (defmethod find-grabbable-edges! ((this _type_)) none)
+    (defmethod find-grabbable-tris! ((this _type_)) none)
+    (defmethod should-add-to-list? ((this _type_) (hold-item collide-edge-hold-item)
+                                    (edge collide-edge-edge)) symbol)
+    (defmethod find-best-grab! ((this _type_) (hold-list collide-edge-hold-list)
+                                (grab-info edge-grab-info)) symbol)
+    (defmethod check-grab-for-collisions ((this _type_) (hold-item collide-edge-hold-item)
+                                          (grab-info edge-grab-info)) symbol)))
+
+(define *collide-edge-work*
+  (new 'static
+        'collide-edge-work
+        :max-dist-sqrd-to-outward-pt 37748736.0
+        :max-dir-cosa-delta 0.6
+        :split-dists
+        (new 'static 'array float 2 1024.0 1433.6)
+        :outward-offset
+        (static-vectorm 0.173 3.25 0)
+        :local-cache-fill-box
+        (new 'static
+              'bounding-box
+              :min
+              (static-vectorm -2 -2.7 -2)
+              :max
+              (static-vectorm 2 6 2))
+        :local-within-reach-box
+        (new 'static
+              'bounding-box
+              :min
+              (static-vectorm -1.5 1.3 -1.5)
+              :max
+              (static-vectorm 1.5 2.7 1.5))
+        :local-player-spheres
+        (new 'static
+              'inline-array
+              sphere
+              12
+              (static-spherem 0.42 -0.2 0 0.35)
+              (static-spherem 0.56 -0.8 0 0.46)
+              (static-spherem 0.48 -1.5 0 0.38)
+              (static-spherem 0.48 -2.1 0 0.38)
+              (static-spherem 0.43 -2.7 0 0.33)
+              (static-spherem 0.41 -3.25 0 0.31)
+              (static-spherem -0.18 1.0 0 0.75)
+              (static-spherem -0.18 1.6 0 0.75)
+              (static-spherem -0.18 2.3 0 0.75)
+              (static-spherem 0.42 0.9 0 0.72)
+              (static-spherem 0.42 1.4 0 0.72)
+              (static-spherem 0.42 2.1 0 0.72))))
+
+(define-perm *edge-grab-info* edge-grab-info (new 'global 'edge-grab-info))

@@ -1,0 +1,3 @@
+(defenum game-task
+  ((max 116))
+  :type uint8)

@@ -1,0 +1,16 @@
+;; An "engine" is just a list of processes or objects to be processed.
+
+;; bsp-headers of each loaded level, collected in one place for renderers.
+(define *background-draw-engine* (new 'global 'engine 'draw 10))
+
+;; Processes waiting for joint and bone matrix updates this frame.
+;; This is re-populated on each frame since some objects won't need it.
+(define *matrix-engine* (new 'global 'array handle 1024))
+(set! (-> *matrix-engine* length) 0)
+
+;; all cameras
+(define *camera-engine* (new 'global 'engine 'camera-eng 128))
+
+;; convenient place to run per-frame debug stuff.
+(if *debug-segment*
+    (define *debug-engine* (new 'debug 'engine 'debug 512)))

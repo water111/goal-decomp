@@ -1,0 +1,152 @@
+(defenum entity-perm-status
+  (birth-blocked
+   error
+   dead
+   no-kill
+   respawn-on-reload
+   user-set-from-cstage
+   complete
+   force-birth
+   real-complete
+   suppress-birth
+   suppress-birth-2) ;; TODO: terrible name
+  :bit-list #t
+  :type uint16)
+
+(define *generate-actor-vis* #f)
+
+(define *generate-actor-vis-start* #f)
+
+(define *generate-actor-vis-output* #f)
+
+(deftype entity-perm (structure)
+  ((user-object object 2)
+   (user-uint64 uint64 :overlay-at (-> user-object 0))
+   (user-float  float 2 :overlay-at (-> user-object 0))
+   (user-int32  int32 2 :overlay-at (-> user-object 0))
+   (user-uint32 uint32 2 :overlay-at (-> user-object 0))
+   (user-int16  int16 4 :overlay-at (-> user-object 0))
+   (user-uint16 uint16 4 :overlay-at (-> user-object 0))
+   (user-int8   int8 8 :overlay-at (-> user-object 0))
+   (user-uint8  uint8 8 :overlay-at (-> user-object 0))
+   (status      entity-perm-status)
+   (dummy       uint8 1)
+   (task        game-task)
+   (aid         actor-id)
+   (quad        uint128 :overlay-at (-> user-object 0)))
+  (:pad-inline-arrays #f)
+  (:documentation
+   "Sixteen bytes of persistent per-entity state. The first 8 are user-defined, and the
+    last 8 have shared meanings.")
+  (:methods
+    (defmethod update-perm! ((this _type_) (mode symbol) (clear-mask entity-perm-status)) _type_)))
+
+(deftype entity-links (structure)
+  ((prev-link entity-links)
+   (next-link entity-links)
+   (entity    entity)
+   (process   process)
+   (level     level)
+   (vis-id    int32)
+   (trans     vector :inline #t :print-as vector)
+   (perm      entity-perm :inline #t :print-as entity-perm)
+   (status    uint16 :overlay-at (-> perm status))
+   (aid       actor-id :overlay-at (-> perm aid))
+   (task      game-task :overlay-at (-> perm task)))
+  (:documentation
+   "Runtime link between a static entity resource and its live process. prev-link and
+    next-link iterate through the links in a level's entity list.")
+  (:methods
+    (defmethod birth? ((this _type_) (camera-position vector)) symbol)))
+
+(make-inline-array-class entity-perm)
+
+(make-inline-array-class entity-links)
+
+(deftype entity (res-lump)
+  ((trans vector :inline #t)
+   (aid   uint32))
+  (:inspector #f)
+  (:documentation "Base placed entity: resource data plus its world position and actor id.")
+  (:methods
+    (defmethod birth! ((this _type_)) _type_)
+    (defmethod kill! ((this _type_)) _type_)
+    (defmethod add-to-level! ((this _type_) (lev-group level-group) (lev level) (aid actor-id)) none)
+    (defmethod remove-from-level! ((this _type_) (group level-group)) _type_)
+    (defmethod get-level ((this _type_)) level)))
+
+(deftype entity-camera (entity)
+  ((quat quaternion :inline #t))
+  (:documentation "Camera placement and resource properties.")
+  (:inspector #f))
+
+(deftype entity-ambient-data (structure)
+  ((user-object object 3)
+   (function    (function drawable-ambient vector none))
+   (quad        uint128 :overlay-at (-> user-object 0))
+   (user-uint64 uint64 1 :overlay-at (-> user-object 0))
+   (user-float  float 3 :overlay-at (-> user-object 0))
+   (user-int32  int32 3 :overlay-at (-> user-object 0))
+   (user-uint32 uint32 3 :overlay-at (-> user-object 0))
+   (user-int16  int16 6 :overlay-at (-> user-object 0))
+   (user-uint16 uint16 6 :overlay-at (-> user-object 0))
+   (user-int8   int8 12 :overlay-at (-> user-object 0))
+   (user-uint8  uint8 12 :overlay-at (-> user-object 0)))
+  (:documentation "ambient parameters, very flexible."))
+
+(make-inline-array-class entity-ambient-data)
+
+(deftype entity-ambient (entity)
+  ((ambient-data entity-ambient-data :overlay-at extra))
+  (:inspector #f)
+  (:documentation "placement of an ambient.")
+  (:methods
+    (defmethod draw-debug ((this _type_)) none)
+    (defmethod birth-ambient! ((this _type_)) none)))
+
+(deftype entity-actor (entity)
+  ((links         entity-links :overlay-at extra)
+   (nav-mesh      nav-mesh)
+   (etype         type)
+   (task          game-task)
+   (vis-id        uint16)
+   (vis-id-signed int16 :overlay-at vis-id)
+   (quat          quaternion :inline #t))
+  (:inspector #f)
+  (:documentation
+   "Placement, spawn type and navigation data for an actor. The links field points to the
+    live process and persistent state.")
+  (:methods
+    (defmethod next-actor ((this _type_)) entity-actor)
+    (defmethod prev-actor ((this _type_)) entity-actor)
+    (defmethod debug-print ((this _type_) (mode symbol) (expected-type type)) none)
+    (defmethod set-or-clear-status! ((this _type_) (status-mask entity-perm-status) (enabled? symbol)) none)))
+
+(deftype entity-info (basic)
+  ((ptype     type)
+   (package   basic)
+   (art-group pair)
+   (pool      basic)
+   (heap-size int32))
+  (:documentation
+   "Spawn settings for an actor type, including its process pool and heap requirements."))
+
+(defun-extern entity-by-name ((name string)) entity-actor)
+(defun-extern entity-by-aid ((aid actor-id)) entity-actor)
+(defun-extern entity-nav-login ((actor entity-actor)) none)
+
+(when (zero? entity-nav-login)
+  (set! entity-nav-login (the (function entity-actor none) nothing)))
+
+(deftype actor-bank (basic)
+  ((pause-dist float)
+   (birth-dist float)
+   (birth-max  int32))
+  (:documentation
+   "Dynamic actor population limits. Processes pause outside pause-dist, eligible entities
+    can be born inside birth-dist, and birth-max is the limit for changes processed
+    during one update."))
+
+(define *ACTOR-bank* (new 'static 'actor-bank :pause-dist (meters 50) :birth-dist (meters 220) :birth-max 10))
+
+(none)

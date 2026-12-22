@@ -191,3 +191,10 @@
            (dma-buffer-add-packet ,buf (new 'static 'dma-tag :id (dma-tag-id next)) 0 0)
            (dma-bucket-insert-tag (the (inline-array dma-bucket) (-> (calc-frame *display*) bucket-group))
                                   ,bucket ,start ,end))))))
+
+(defmacro current-time ()
+  "Current game time in frames."
+  `(-> *display* base-frame-counter))
+
+(defmacro set-time! (place)
+  `(set! ,place (current-time)))

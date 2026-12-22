@@ -1,0 +1,142 @@
+(defenum sky-sun-index
+  (sun
+   green-sun)
+  :type int32)
+
+(defenum sky-orbit-index
+  (sun
+   green-sun
+   moon)
+  :type int32)
+
+(deftype sky-color-hour (structure)
+  ((snapshot1   int32)
+   (snapshot2   int32)
+   (morph-start float)
+   (morph-end   float))
+  (:documentation
+   "Description of a blend from snapshot1 to snapshot2 over an hour.
+    The snapshots are indices into different tables."))
+
+(deftype sky-color-day (structure)
+  ((hour sky-color-hour 24 :inline #t))
+  (:documentation "A complete repeating 24-hour snapshot schedule."))
+
+(deftype sky-circle-data (structure)
+  ((data vector 17 :inline #t))
+  (:documentation "A closed 16-segment oval. Entry 16 repeats entry 0 for strip closure."))
+
+(deftype sky-sun-data (structure)
+  ((data           uint128 4)
+   (pos            vector :inline #t :overlay-at (-> data 0))
+   (r-sun          float :overlay-at (-> data 1))
+   (r-halo         float :offset 20)
+   (r-aurora       float :offset 24)
+   (c-sun-start    rgba :overlay-at (-> data 2))
+   (c-sun-end      rgba :overlay-at (-> data 3))
+   (c-halo-start   rgba :offset 36)
+   (c-halo-end     rgba :offset 52)
+   (c-aurora-start rgba :offset 40)
+   (c-aurora-end   rgba :offset 56))
+  (:documentation
+   "Position, apparent radii, and center-to-edge colors for one sun. The four raw quadwords
+    are also the upload layout expected by the old renderer."))
+
+(deftype sky-moon-data (structure)
+  ((data  uint128 2)
+   (pos   vector :inline #t :overlay-at (-> data 0))
+   (scale vector :inline #t :overlay-at (-> data 1)))
+  (:documentation "Position and scale tracked by the moon particle."))
+
+(deftype sky-orbit (structure)
+  ((high-noon float)
+   (tilt      float)
+   (rise      float)
+   (dist      float)
+   (min-halo  float)
+   (max-halo  float))
+  (:align-inline #f)
+  (:documentation
+   "Parameters for a sun or moon orbit. high-noon is an hour of day; tilt and rise are
+    stored in radians (sky-set-orbit accepts degrees); dist is the orbit radius; and the
+    halo limits are the endpoints used to animate r-aurora."))
+
+(deftype sky-upload-data (basic)
+  ((data   uint128 27 :offset 16)
+   (circle sky-circle-data :inline #t :overlay-at data)
+   (sun    sky-sun-data 2 :inline #t :overlay-at (-> data 17))
+   (moon   sky-moon-data :inline #t :overlay-at (-> data 25)))
+  (:documentation
+   "Contiguous old-renderer upload image: 17 circle vectors, two four-vector suns, and a
+    two-vector moon."))
+
+(deftype sky-parms (basic)
+  ((orbit             sky-orbit 3 :inline #t)
+   (upload-data       sky-upload-data :inline #t)
+   (sun-lights        light-group :inline #t)
+   (moon-lights       light-group :inline #t)
+   (default-lights    light-group :inline #t)
+   (default-vu-lights vu-lights :inline #t))
+  (:documentation
+   "Shared celestial parameters. The renderer and weather systems still use upload-data for
+    the current sun and moon positions. The light fields belong to the old renderer.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type)) _type_)))
+
+(defmethod new sky-parms ((allocation symbol) (type-to-make type))
+  "Allocate the shared sky parameters and initialize upload-data."
+  (let ((result (object-new)))
+    (set! (-> result upload-data type) sky-upload-data)
+    result))
+
+(define *sky-parms* (new 'global 'sky-parms))
+
+(define *sky-upload-data* (new 'global 'sky-upload-data))
+
+;; Generate the oval, repeating the first point at the end.
+(dotimes (i 17)
+  (let ((angle (+ (- PI) (* (/ TWO_PI 16.0) (the float (logand i 15))))))
+    (set! (-> *sky-upload-data* circle data i x) (* 2.2 (sin-rad angle)))
+    (set! (-> *sky-upload-data* circle data i y) (cos-rad angle))
+    (set! (-> *sky-upload-data* circle data i z) 0.0)
+    (set! (-> *sky-upload-data* circle data i w) 0.0)))
+
+(deftype sky-tng-data (basic)
+  ((giftag-base  qword :inline #t)
+   (giftag-roof  qword :inline #t)
+   (giftag-ocean qword :inline #t)
+   (fog          vector :inline #t)
+   (sky          uint32 8)
+   (time         float)
+   (off-s-0      uint16)
+   (off-t-0      uint16)
+   (off-s-1      uint16)
+   (off-t-1      uint16))
+  (:documentation
+   "Rendering state for new renderer.
+    The three tags select the base dome, textured roof, and fogged ocean forms. fog is
+    shared with the sky, boundary, and far-ocean VU paths. The two offset pairs scroll the
+    two cloud layers independently."))
+
+(deftype sky-work (structure)
+  ((adgif-tmpl dma-gif-packet :inline #t)
+   (draw-tmpl  dma-gif-packet :inline #t)
+   (blend-tmpl dma-gif-packet :inline #t)
+   (sky-data   qword 5 :inline #t)
+   (cloud-data qword 5 :inline #t))
+  (:documentation
+   "Ready-to-copy GIF packet headers and five-qword textured-sprite payloads used while
+    compositing the level's sky and cloud textures."))
+
+(deftype sky-vertex (structure)
+  ((pos vector :inline #t)
+   (stq vector :inline #t)
+   (col vector :inline #t))
+  (:documentation "Floating-point position, perspective texture coordinates, and RGBA color."))
+
+;; Set after the first sky or cloud snapshot is copied into the level texture.
+;; Further snapshots alpha-blend over the first instead of replacing it.
+(define *sky-drawn* #f)
+(define *cloud-drawn* #f)
+
+(defun-extern update-sky-tng-data ((time float)) none)

@@ -1,0 +1,82 @@
+(deftype smush-control (structure)
+  ((start-time  time-frame)
+   (period      float)
+   (duration    float)
+   (amp         float)
+   (damp-amp    float)
+   (damp-period float)
+   (ticks       float))
+  (:pad-inline-arrays #f)
+  (:documentation "Damped sine wave for impacts and camera shake.")
+  (:methods
+    (defmethod reset! ((this _type_)) _type_)
+    (defmethod update! ((this _type_)) float)
+    (defmethod sample ((this _type_)) float)
+    (defmethod activate! ((this _type_) (amplitude float) (period-ticks int) (duration-ticks int)
+                          (amplitude-scale float)
+                          (period-scale float)) _type_)
+    (defmethod active? ((this _type_)) symbol)
+    (defmethod stop-after-cycle! ((this _type_)) _type_)))
+
+(defmethod active? ((this smush-control))
+  "True while the amplitude is nonzero."
+  (declare (inline))
+  (!= (-> this amp) 0.0))
+
+(defmethod reset! ((this smush-control))
+  "Stop the oscillation and clear its settings."
+  (set! (-> this period) 0.0)
+  (set! (-> this duration) 0.0)
+  (set! (-> this amp) 0.0)
+  (set! (-> this damp-amp) 0.0)
+  (set! (-> this damp-period) 0.0)
+  (set! (-> this ticks) 0.0)
+  this)
+
+(defmethod update! ((this smush-control))
+  "Apply damping once per cycle and return the current displacement."
+  (cond
+    ((!= 0.0 (-> this amp))
+     (let* ((elapsed (the float (- (current-time) (-> this start-time))))
+            (period (-> this period))
+            (cycle-time (- elapsed (* (the float (the int (/ elapsed period))) period))))
+       (when (>= (- elapsed (-> this ticks)) (-> this period))
+         (set! (-> this amp) (* (-> this amp) (-> this damp-amp)))
+         (set! (-> this period) (* (-> this period) (-> this damp-period)))
+         (set! (-> this ticks) elapsed)
+         (if (< (-> this damp-period) 0.0) (reset! this)))
+       (if (>= elapsed (-> this duration)) (reset! this))
+       (* (sin (/ (* ANGLE_UNITS_PER_TURN cycle-time) (-> this period)))
+          (* (-> this amp) (/ (- (-> this duration) elapsed) (-> this duration))))))
+    (else 0.0)))
+
+(defmethod sample ((this smush-control))
+  "Read the current displacement without advancing the damping."
+  (cond
+    ((!= 0.0 (-> this amp))
+     (let* ((elapsed (the float (- (current-time) (-> this start-time))))
+            (period (-> this period))
+            (cycle-time (- elapsed (* (the float (the int (/ elapsed period))) period))))
+       (* (sin (/ (* ANGLE_UNITS_PER_TURN cycle-time) (-> this period)))
+          (* (-> this amp) (/ (- (-> this duration) elapsed) (-> this duration))))))
+    (else 0.0)))
+
+(defmethod stop-after-cycle! ((this smush-control))
+  "Stop at the end of the current cycle."
+  ;; A negative multiplier tells update! to stop when it next applies damping.
+  (if (!= 0.0 (-> this amp)) (set! (-> this damp-period) -1.0))
+  this)
+
+(defmethod activate! ((this smush-control) (amplitude float) (period-ticks int) (duration-ticks int)
+                      (amplitude-scale float)
+                      (period-scale float))
+  "Start only if the displacement is at most 20% of the current amplitude."
+  (when (>= (abs (* 0.2 (-> this amp))) (abs (sample this)))
+    (set! (-> this amp) amplitude)
+    (set! (-> this period) (the float period-ticks))
+    (set! (-> this duration) (the float duration-ticks))
+    (set! (-> this damp-amp) amplitude-scale)
+    (set! (-> this damp-period) period-scale)
+    (set! (-> this ticks) 0.0)
+    (set-time! (-> this start-time)))
+  this)

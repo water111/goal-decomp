@@ -1,0 +1,328 @@
+(deftype-extern nav-mesh basic)
+
+(defenum nav-control-flags
+  (display-marks
+   display-bounds-sphere
+   display-vertices
+   display-polys
+   display-poly-ids
+   display-active-polys
+   display-travel
+   display-spheres
+   enable-sphere-avoidance
+   current-poly-set
+   gradual-turn-to-target
+   avoid-player
+   stop-at-boundary
+   avoid-static-spheres
+   (blocked 17)
+   (navcf18 18) ;; TODO: name
+   (reached-destination 19)
+   (point-inside-mesh 20)
+   (heading-aligned 21))
+  :bit-list #t
+  :type uint32)
+
+(deftype nav-poly (structure)
+  ((id       uint8)
+   (vertex   uint8 3)
+   (adj-poly uint8 3)
+   (pat      uint8))
+  (:pad-inline-arrays #f)
+  (:documentation "One triangle of a navigation mesh."))
+
+(deftype nav-vertex (vector)
+  ()
+  (:documentation "One mesh-local navigation vertex."))
+
+(deftype nav-sphere (structure)
+  ((trans sphere :inline #t))
+  (:documentation "A world-space obstacle sphere."))
+
+(deftype nav-ray (structure)
+  ((current-pos  vector :inline #t)
+   (dir          vector :inline #t)
+   (dest-pos     vector :inline #t)
+   (current-poly nav-poly)
+   (next-poly    nav-poly)
+   (len          float :print-as meters)
+   (last-edge    int8)
+   (terminated   symbol)
+   (reached-dest symbol)
+   (hit-boundary symbol)
+   (hit-gap      symbol))
+  (:documentation
+   "State for walking an XZ ray across adjacent triangles. The walk terminates on its
+    destination, a mesh boundary, or a gap triangle, recording the last edge and distance
+    traveled."))
+
+(deftype nav-route-portal (structure)
+  ((next-poly  nav-poly)
+   (vertex     nav-vertex 2)
+   (edge-index int8))
+  (:documentation
+   "The shared edge to cross when leaving a triangle along a precomputed route. edge-index
+    is -1 when no intermediate portal is needed or no next edge is available."))
+
+(deftype clip-travel-vector-to-mesh-return-info (structure)
+  ((found-boundary  symbol)
+   (intersection    vector :inline #t)
+   (boundary-normal vector :inline #t)
+   (prev-normal     vector :inline #t)
+   (next-normal     vector :inline #t)
+   (poly            nav-poly)
+   (gap-poly        nav-poly)
+   (edge            int32)
+   (vert-prev       vector :inline #t)
+   (vert-0          vector :inline #t)
+   (vert-1          vector :inline #t)
+   (vert-next       vector :inline #t))
+  (:documentation
+   "Boundary and gap details produced while clipping travel to the navigation mesh."))
+
+(deftype nav-node (structure)
+  ((center-x      float)
+   (center-y      float)
+   (center-z      float)
+   (type          uint16)
+   (parent-offset uint16)
+   (center        vector :inline #t :overlay-at center-x)
+   (radius-x      float)
+   (radius-y      float)
+   (radius-z      float)
+   (left-offset   uint16)
+   (right-offset  uint16)
+   (num-tris      uint32 :overlay-at left-offset)
+   (radius        vector :inline #t :overlay-at radius-x)
+   (scale-x       float)
+   (first-tris    uint8 4)
+   (scale-z       float)
+   (last-tris     uint8 4)
+   (scale         vector :inline #t :overlay-at scale-x))
+  (:documentation "Bounding box with child offsets or up to eight triangle indices in a leaf."))
+
+(deftype nav-lookup-elem (structure)
+  ((vec         vector :inline #t)
+   (y-thresh    float :overlay-at (-> vec w))
+   (time        uint32)
+   (node-offset uint32)
+   (lookup-type uint8)
+   (poly-ind    uint8)
+   (dummy0      uint16)
+   (dummy       uint32))
+  (:documentation "Cached result of a point lookup in the navigation mesh."))
+
+(deftype nav-mesh (basic)
+  ((user-list           engine)
+   (poly-lookup-history uint8 2)
+   (debug-time          uint8)
+   (static-sphere-count uint8)
+   (static-sphere       (inline-array nav-sphere) :print-as hex)
+   (bounds              sphere :inline #t :print-as sphere)
+   (origin              vector :inline #t :print-as vector)
+   (cache               nav-lookup-elem 4 :inline #t)
+   (node-count          int32)
+   (nodes               (inline-array nav-node) :print-as hex)
+   (vertex-count        int32)
+   (vertex              (inline-array nav-vertex) :print-as hex)
+   (poly-count          int32)
+   (poly                (inline-array nav-poly) :print-as hex)
+   (route               (inline-array vector4ub) :print-as hex))
+  (:documentation
+   "A shared mesh of connected triangles. Vertices are relative to origin.
+    The route table stores the next edge to cross for each pair of triangles.
+    find-poly-fast uses a bounding box tree and caches up to four lookups per frame.")
+  (:methods
+    (defmethod tri-centroid-world ((this _type_) (poly nav-poly) (result vector)) vector)
+    (defmethod tri-centroid-local ((this _type_) (poly nav-poly) (result vector)) vector)
+    (defmethod get-adj-poly ((this _type_) (current-poly nav-poly) (target-poly nav-poly)
+                             (vertex-pair symbol)) nav-poly)
+    (defmethod setup-portal ((this _type_) (current-poly nav-poly) (target-poly nav-poly)
+                             (portal nav-route-portal)) object)
+    (defmethod initialize-mesh! ((this _type_)) none)
+    (defmethod move-along-nav-ray! ((this _type_) (ray nav-ray)) none)
+    (defmethod try-move-along-ray ((this _type_) (poly nav-poly) (start-position vector)
+                                   (direction vector)
+                                   (distance float)) float)
+    (defmethod clip-travel-vector-to-mesh ((this _type_) (start-position vector) (poly nav-poly)
+                                           (travel vector) (slide? symbol) (max-length float)
+                                           (info clip-travel-vector-to-mesh-return-info)) none)
+    (defmethod update-route-table ((this _type_)) none)
+    (defmethod build-route-table-recursive ((this _type_) (from-poly int) (source-centroid vector)
+                                            (current-poly int) (visited (pointer int8))
+                                            (depth int)) none)
+    (defmethod compute-bounding-box ((this _type_) (minimum vector) (maximum vector)) none)
+    (defmethod debug-draw-poly ((this _type_) (poly nav-poly) (color rgba)) none)
+    (defmethod point-in-poly? ((this _type_) (poly nav-poly) (point vector)) symbol)
+    (defmethod find-opposite-vertices ((this _type_) (poly-a nav-poly) (poly-b nav-poly)) uint)
+    (defmethod clip-travel-to-poly ((this _type_) (poly nav-poly) (start-position vector)
+                                    (result-travel vector) (desired-travel vector)
+                                    (portal nav-route-portal)) vector)
+    (defmethod closest-point-on-boundary ((this _type_) (poly nav-poly) (result vector) (point vector)) vector)
+    (defmethod project-point-into-tri-3d ((this _type_) (poly nav-poly) (result vector) (point vector)) none)
+    (defmethod project-point-into-tri-2d ((this _type_) (poly nav-poly) (result vector) (point vector)) vector)
+    (defmethod find-poly-fast ((this _type_) (point vector) (y-threshold float)) nav-poly)
+    (defmethod find-poly ((this _type_) (point vector) (y-threshold float)
+                          (flags (pointer nav-control-flags))) nav-poly)
+    (defmethod is-in-mesh? ((this _type_) (center vector) (radius float) (y-threshold float)) symbol)))
+
+(deftype check-vector-collision-with-nav-spheres-info (structure)
+  ((u         float)
+   (intersect vector :inline #t)
+   (normal    vector :inline #t))
+  (:documentation
+   "The nearest obstacle-sphere hit along a travel direction: ray parameter, world-space
+    intersection, and outward normal."))
+
+(deftype nav-gap-info (structure)
+  ((dest vector :inline #t)
+   (poly nav-poly))
+  (:documentation
+   "A landing point and first non-gap triangle found across a chain of gap triangles."))
+
+(deftype nav-control (basic)
+  ((flags               nav-control-flags :print-as hex)
+   (process             basic)
+   (shape               collide-shape)
+   (mesh                nav-mesh)
+   (gap-event           basic)
+   (block-event         basic)
+   (current-poly        nav-poly)
+   (next-poly           nav-poly)
+   (target-poly         nav-poly)
+   (portal              nav-vertex 2)
+   (nearest-y-threshold float :print-as meters)
+   (event-temp          vector :inline #t :print-as vector)
+   (old-travel          vector :inline #t :print-as vector)
+   (blocked-travel      vector :inline #t :print-as vector)
+   (prev-pos            vector :inline #t :print-as vector)
+   (extra-nav-sphere    vector :inline #t :print-as vector)
+   (travel              vector :inline #t :print-as vector)
+   (target-pos          vector :inline #t :print-as vector)
+   (destination-pos     vector :inline #t :print-as vector)
+   (block-time          time-frame)
+   (block-count         float)
+   (user-poly           nav-poly)
+   (nav-cull-radius     float)
+   (num-spheres         int16)
+   (max-spheres         int16)
+   (sphere              sphere :inline #t 0))
+  (:documentation
+   "Per-actor pathfinding and steering state. It tracks the current route, clips travel to
+    the mesh, gathers obstacle spheres, and reports gap, blocked, and destination progress
+    to its owner.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (shape collide-shape) (sphere-count int)) _type_)
+    (defmethod debug-draw ((this _type_)) none)
+    (defmethod point-in-bounds? ((this _type_) (point vector)) symbol)
+    (defmethod navigate! ((this _type_) (destination vector)) vector)
+    (defmethod find-gap-landing ((this _type_) (gap-info nav-gap-info)) symbol)
+    (defmethod compute-travel ((this _type_) (destination vector) (previous-travel vector)) vector)
+    (defmethod set-current-poly! ((this _type_) (poly nav-poly)) none)
+    (defmethod set-target-pos! ((this _type_) (pos vector)) vector)
+    (defmethod find-poly-fast-from-world ((this _type_) (world-point vector)) nav-poly)
+    (defmethod project-onto-nav-mesh ((this _type_) (result vector) (point vector)) vector)
+    (defmethod find-poly ((this _type_) (point vector)) nav-poly)
+    (defmethod steer-toward-point ((this _type_) (result-position vector) (body collide-shape-moving)
+                                   (goal vector)
+                                   (turn-speed float)) none)
+    (defmethod project-point-into-tri-3d ((this _type_) (poly nav-poly) (result vector) (point vector)) vector)
+    (defmethod find-poly-fast-at ((this _type_) (world-point vector)) nav-poly)
+    (defmethod point-on-mesh-below? ((this _type_) (world-point vector) (y-tolerance float)) symbol)
+    (defmethod check-vector-collision-with-nav-spheres ((this _type_) (travel-direction vector)
+                                                        (info check-vector-collision-with-nav-spheres-info)) float)
+    (defmethod clip-travel-to-mesh ((this _type_) (max-distance float)
+                                    (info clip-travel-vector-to-mesh-return-info)) none)
+    (defmethod is-in-mesh? ((this _type_) (point vector) (radius float)) symbol)
+    (defmethod post-relocalize-hook ((this _type_)) none)
+    (defmethod relocalize-in-mesh! ((this _type_)) none)
+    (defmethod gather-nav-spheres! ((this _type_) (collision-mask collide-kind)) none)
+    (defmethod should-display? ((this _type_)) symbol)
+    (defmethod find-deepest-sphere-along-ray ((this _type_) (ray-origin vector)
+                                              (ray-direction vector)
+                                              (hit-position vector)) sphere)
+    (defmethod intersect-ray-line-segment? ((this _type_) (point vector) (direction vector)
+                                            (segment-start vector)
+                                            (segment-end vector)) symbol)
+    (defmethod avoid-spheres ((this _type_) (result-travel vector) (start-position vector)
+                              (desired-travel vector) (fallback-direction vector)
+                              (unused float)) symbol)
+    (defmethod avoid-spheres-and-detect-blocked ((this _type_) (result-travel vector)
+                                                 (start-position vector) (desired-travel vector)
+                                                 (fallback-direction vector)
+                                                 (unused float)) symbol)
+    (defmethod nav-control-method-34 () none)
+    (defmethod avoid-spheres-world ((this _type_) (result-travel vector) (world-position vector)
+                                    (desired-travel vector) (fallback-direction vector)
+                                    (unused float)) none)))
+
+(define-extern *default-nav-mesh* nav-mesh)
+(define-extern process-level-heap kheap)
+
+(defun nav-mesh-connect ((proc process) (trans trsqv) (control nav-control))
+  "Register a user of the actor's mesh. The first user builds the shared route table."
+  (let ((ent (-> proc entity)))
+    (when (zero? (-> ent nav-mesh))
+      (let ((other (entity-actor-lookup ent 'nav-mesh-actor)))
+        (when other
+          (set! ent other))))
+    (let ((mesh (-> ent nav-mesh)))
+      (cond
+        ((nonzero? mesh)
+         (when (zero? (-> mesh user-list))
+           (set! process-level-heap (-> pp entity links level heap))
+           (set! (-> mesh user-list)
+                 (new-with-method 'process-level-heap 'engine 'nav-engine
+                      (res-lump-value ent 'nav-max-users int :default 32)))
+           (initialize-mesh! mesh)
+           (update-route-table mesh))
+         (connect (-> mesh user-list) proc nothing proc control trans))
+        (else
+          (when (and control (-> proc entity))
+            (logior! (-> proc entity links perm status) (entity-perm-status error)))
+          (set! mesh *default-nav-mesh*)))
+      mesh)))
+
+(defmethod new nav-control ((allocation symbol) (type-to-make type) (shape collide-shape) (sphere-count int))
+  "Allocate per-actor navigation state with capacity for sphere-count avoidance spheres,
+   connect it to shape's mesh, and load the nearest-Y threshold from the entity resource."
+  (let ((this (object-new (+ (-> type-to-make size)
+                             (* sphere-count (element-psize-of sphere))))))
+    (check-process-allocation this)
+    (set! (-> this max-spheres) sphere-count)
+    (set! (-> this flags) (nav-control-flags enable-sphere-avoidance avoid-static-spheres))
+    (set! (-> this mesh) (nav-mesh-connect (-> shape process) shape this))
+    (let ((ent (-> shape process entity)))
+      (set! (-> this nearest-y-threshold) (res-lump-float ent 'nearest-y-threshold :default (meters 10))))
+    (set! (-> this shape) shape)
+    (set! (-> this process) (-> shape process))
+    (set! (-> this gap-event) #f)
+    (set! (-> this current-poly) #f)
+    (set! (-> this next-poly) #f)
+    (set! (-> this target-poly) #f)
+    (set! (-> this user-poly) #f)
+    (set! (-> this portal 0) #f)
+    (set! (-> this portal 1) #f)
+    (set! (-> this nav-cull-radius) (meters 10))
+    this))
+
+(defmethod should-display? ((this nav-control))
+  "Return whether global navigation-mark display and this control's display flag
+   are both enabled."
+  (and *display-nav-marks* (logtest? (-> this flags) (nav-control-flags display-marks))))
+
+(defmethod point-in-bounds? ((this nav-control) (point vector))
+  "Return whether point lies inside the navigation mesh's world-space bounding
+   sphere."
+  (let ((bounds (-> this mesh bounds)))
+    ;; w is the sphere radius
+    (>= (-> bounds w) (vector-vector-distance point bounds))))
+
+(defmethod set-target-pos! ((this nav-control) (pos vector))
+  "Copy pos into the steering target position."
+  (vector-copy! (-> this target-pos) pos))
+
+(defun has-nav-mesh? ((ent entity-actor))
+  "Return whether the actor has loaded navigation data or a linked
+   nav-mesh actor resource."
+  (the symbol (or (-> ent nav-mesh) (res-lump-struct ent 'nav-mesh-actor structure))))
