@@ -110,6 +110,14 @@
    (bt-index            uint8 0))
   (:documentation "Vertex count and target index table for one blend fragment."))
 
+(defmacro merc-extra-at (type extra field)
+  "Offsets in the effect's extra data are measured in quadwords."
+  `(the ,type (&+ ,extra (* (-> ,extra ,field) (size-of qword)))))
+
+(defmacro merc-four-size (count)
+  "Size of a MERC row of four-byte entries, padded to whole quadwords."
+  `(logand (* (+ ,count 3) 4) #xfff0))
+
 (defmacro merc-blend-row-size (control)
   "Bytes per shape, including padding. Each vertex has three normal and three position bytes."
   `(logand (+ (* (the uint 6) (-> ,control blend-vtx-count)) 15) #xfff0))
@@ -205,7 +213,7 @@
    (display-triangles      uint8 :overlay-at (-> dummy-bytes 11))
    (death-vertex-skip      uint16 :overlay-at one-mat-count)
    (death-start-vertex     uint16 :overlay-at two-mat-count)
-   (death-effect           uint32 :overlay-at two-mat-reuse-count)
+   (death-effect           part-id :overlay-at two-mat-reuse-count)
    (use-translucent        uint8 :overlay-at three-mat-reuse-count)
    (display-this-fragment  uint8 :overlay-at (-> dummy-bytes 21)))
   (:documentation
@@ -276,4 +284,5 @@
     this))
 
 (defun-extern merc-vu1-init-buffer ((bucket vu1-bucket) (test gs-test) (unused int)) none)
+(defun-extern merc-death-spawn ((effect-id part-id) (position vector) (surface-normal vector)) none)
 (defun-extern ripple-find-height ((drawable process-drawable) (unused int) (point vector)) float)

@@ -3,15 +3,10 @@
 
 use super::asm::{Asm, AsmMath, vu};
 use super::*;
+use crate::definition::{VuLabels, VuUnit};
 use crate::ee::{FixedKind, Operand::Immediate as Imm, ViReg};
 
-#[derive(Clone, Copy, PartialEq)]
-enum Unit {
-    Vu0,
-    Vu1,
-}
-
-impl Unit {
+impl VuUnit {
     fn capacity(self) -> u32 {
         match self {
             Self::Vu0 => 512,
@@ -27,7 +22,7 @@ enum LabelRef {
 
 struct Program {
     origin: u32,
-    unit: Unit,
+    unit: VuUnit,
     words: Vec<u32>,
     registers: BTreeMap<Symbol, Register>,
     labels: BTreeMap<Symbol, u32>,
@@ -46,8 +41,8 @@ impl FileCompiler<'_> {
         let id = name.symi_e()?;
         let unit = args.next_e(&self.goos.heap)?;
         let unit = match unit.symi_e()? {
-            sym!(":vu0") => Unit::Vu0,
-            sym!(":vu1") => Unit::Vu1,
+            sym!(":vu0") => VuUnit::Vu0,
+            sym!(":vu1") => VuUnit::Vu1,
             _ => return Err(unit.err("expected :vu0 or :vu1")),
         };
         let mut origin = 0;
@@ -72,7 +67,7 @@ impl FileCompiler<'_> {
         };
         program.body(self, args)?;
         let bytes = program.finish(form)?;
-        let labels = program
+        let addresses = program
             .labels
             .into_iter()
             .filter_map(|(name, pc)| match name {
@@ -81,7 +76,7 @@ impl FileCompiler<'_> {
             })
             .collect();
         let at = name.span.unwrap_or(form.span_e()?);
-        self.defs.define_vu_labels(id, labels, at)?;
+        self.defs.define_vu_labels(id, VuLabels { unit, addresses }, at)?;
         let ty = self.ty("vu-function");
         self.defs.define_global(id, ty, at)?;
         let value = self.add_static(
@@ -233,7 +228,7 @@ impl Program {
             }
             sym!("xtop") | sym!("xgkick") => {
                 let [reg] = args.collect_exact(heap)?;
-                if self.unit == Unit::Vu0 {
+                if self.unit == VuUnit::Vu0 {
                     return Err(op.err("instruction requires VU1"));
                 }
                 Ok(if name == sym!("xtop") {
@@ -242,22 +237,23 @@ impl Program {
                     0x800006fc | vi(reg)? << 11
                 })
             }
-            sym!("iaddi") | sym!("iaddiu") => {
+            sym!("iaddi") | sym!("iaddiu") | sym!("isubiu") => {
                 let [dst, src, value] = args.collect_exact(heap)?;
                 let regs = vi(dst)? << 16 | vi(src)? << 11;
                 if name == sym!("iaddi") {
                     Ok(0x80000032 | regs | signed(c, value, 5)? << 6)
                 } else {
+                    let code = if name == sym!("isubiu") { 0x12000000 } else { 0x10000000 };
                     if let Value::Pair(p) = value.value
                         && heap.pairs.get(p).car.symi_e().ok() == Some(sym!("label&"))
                     {
                         let [_, target] = it(value).collect_exact(heap)?;
                         self.fixups
                             .push((self.words.len(), target, LabelRef::Address));
-                        return Ok(0x10000000 | regs);
+                        return Ok(code | regs);
                     }
                     let n = unsigned(c, value, 15)?;
-                    Ok(0x10000000 | regs | (n & 0x7800) << 10 | (n & 0x7ff))
+                    Ok(code | regs | (n & 0x7800) << 10 | (n & 0x7ff))
                 }
             }
             sym!("or.l") | sym!("sub") | sym!("add") | sym!("and.l") => {
@@ -303,6 +299,24 @@ impl Program {
                 let [reg] = args.collect_exact(heap)?;
                 Ok(0x48000000 | vi(reg)? << 11)
             }
+            sym!("jalr") => {
+                let [link, target] = args.collect_exact(heap)?;
+                Ok(0x4a000000 | vi(link)? << 16 | vi(target)? << 11)
+            }
+            sym!("fcset") => {
+                let [flags] = args.collect_exact(heap)?;
+                Ok(0x22000000 | unsigned(c, flags, 24)?)
+            }
+            sym!("fcget") => {
+                let [dst] = args.collect_exact(heap)?;
+                Ok(0x38000000 | vi(dst)? << 16)
+            }
+            sym!("fsand") => {
+                let [dst, mask] = args.collect_exact(heap)?;
+                let dst = vi(dst)?;
+                let n = unsigned(c, mask, 12)?;
+                Ok(0x2c000000 | dst << 16 | (n & 0x800) << 10 | (n & 0x7ff))
+            }
             sym!("fcand") | sym!("fcor") => {
                 let [dst, mask] = args.collect_exact(heap)?;
                 if vi(dst)? != 1 {
@@ -321,21 +335,22 @@ impl Program {
             }
             sym!("erleng") => {
                 let [p, src] = args.collect_exact(heap)?;
-                if self.unit != Unit::Vu1 || p.symi_e()? != sym!("P") {
+                if self.unit != VuUnit::Vu1 || p.symi_e()? != sym!("P") {
                     return Err(op.err("erleng requires VU1 and writes P"));
                 }
                 Ok(0x81c0073f | vf(src)? << 11)
             }
-            sym!("sqrt") | sym!("div") => {
+            sym!("sqrt") | sym!("div") | sym!("rsqrt") => {
                 let q = args.next_e(heap)?;
                 if self.register(c, q)? != Register::Vi(ViReg::Q) {
                     return Err(q.err("expected Q"));
                 }
                 let mut word = 0x800003bd;
-                if name == sym!("div") {
+                if name != sym!("sqrt") {
                     let src = args.next_e(heap)?;
                     let lane = args.next_e(heap)?;
-                    word = 0x800003bc | vf(src)? << 11 | (vu::component(lane)? as u32) << 21;
+                    let opcode = if name == sym!("div") { 0x800003bc } else { 0x800003be };
+                    word = opcode | vf(src)? << 11 | (vu::component(lane)? as u32) << 21;
                 }
                 let [src, lane] = args.collect_exact(heap)?;
                 Ok(word | vf(src)? << 16 | (vu::component(lane)? as u32) << 23)
@@ -432,7 +447,7 @@ impl Program {
         let mask = lower_mask(c, &mut args)?;
         let [src] = args.collect_exact(heap)?;
         let code = if src.symi_e()? == sym!("P") {
-            if self.unit != Unit::Vu1 {
+            if self.unit != VuUnit::Vu1 {
                 return Err(src.err("reading P requires VU1"));
             }
             0x8000067c

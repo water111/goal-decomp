@@ -477,7 +477,7 @@ pub enum RegKind {
 /// MIPS operations, but are actually 128-bit registers used by the "multimedia" integer instructions.
 /// These have nicknames shared between GOAL and MIPS assembly, although we suspect that original GOAL
 /// may have renamed t0-t3 to a4-a7 and shuffled other names around.
-#[derive(PartialEq, Eq, Debug, Clone)]
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
 pub struct Gpr(u8);
 
 impl Gpr {
@@ -2014,12 +2014,16 @@ fn drt_srs_imm16(mips_name: &'static str, code: Op, k: ImmediateKind) -> OpcodeI
 }
 
 fn drt_ai16_srs(mips_name: &'static str, code: Op) -> OpcodeInfo {
+    let dst = match code {
+        Op::Ldl | Op::Ldr | Op::Lwl | Op::Lwr => reg(RegAccess::ReadWrite, RegKind::Gpr, RT_FIELD),
+        _ => dst_gpr(RT_FIELD),
+    };
     OpcodeInfo {
         mips_name,
         encoding_mask: mask(&OP_FIELD),
         encoding: encode(&OP_FIELD, code as u32),
         operands: vec![
-            dst_gpr(RT_FIELD),
+            dst,
             OperandInfo {
                 kind: OperandKind::Immediate(AddrOffsetI16),
                 field: LOW16_FIELD,
@@ -2708,6 +2712,7 @@ impl OperandInfo {
                 (u32::from(*x) << 3) | (u32::from(*y) << 2) | (u32::from(*z) << 1) | u32::from(*w)
             }
             (Kind(K::I5), Imm(Immediate::I5(n))) if (-16..16).contains(n) => (*n as u32) & 31,
+            (Kind(K::U15), Imm(Immediate::U15(n))) if *n < 1 << 15 => u32::from(*n),
             (Kind(K::U20), Imm(Immediate::U20(n))) if *n < 1 << 20 => *n,
             (Kind(K::I16), Imm(Immediate::I16(n)))
             | (Kind(K::BranchTarget), Imm(Immediate::BranchTarget(n)))

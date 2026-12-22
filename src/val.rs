@@ -66,6 +66,8 @@ pub struct InlineFunction {
 
 #[derive(Default)]
 pub struct LambdaDeclarations {
+    pub storage: Option<crate::ir::Storage>,
+    pub alignment: Option<usize>,
     pub segment: usize,
     pub inline: Option<InlineMode>,
     pub asm_func: bool,

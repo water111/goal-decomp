@@ -861,9 +861,8 @@ impl<'a> FileCompiler<'a> {
         let name = function.symi_e()?;
         let id = label.symi_e()?;
         if let Some(labels) = self.defs.vu_labels(name, form.span_e()?) {
-            let &address = labels.get(&id).ok_or_else(|| label.err("unknown VU label"))?;
-            let reg = self.new_integer(i64::from(address), LoadKind::Direct, form)?;
-            return Ok(Val::reg(self.ty("int"), reg));
+            let address = labels.address(label)?;
+            return Ok(self.simple_val("int", ValKind::Constant(Constant::Int(address.into()))));
         }
         let target = self.functions.iter().rev()
             .find(|f| f.name == Some(name))
@@ -2514,8 +2513,24 @@ impl<'a> FileCompiler<'a> {
         segment_idx_from_nickname(segment).ok_or_else(|| name.err("unknown segment"))
     }
 
+    fn declared_storage(&mut self, mut args: ListIterator) -> Result<crate::ir::Storage, Error> {
+        let name = args.next_e(&self.goos.heap)?;
+        let reg = asm::gpr_by_name(self.goos.st.lookup(name.symi_e()?))
+            .ok_or_else(|| name.err("expected a storage base register"))?;
+        let base = args.next_e(&self.goos.heap)?;
+        let offset = i16::try_from(self.constant_i64(base)?)
+            .map_err(|_| base.err("storage offset must fit a signed halfword"))?;
+        let limit = args
+            .next(&self.goos.heap)
+            .transpose()?
+            .map(|arg| self.constant_u32(arg))
+            .transpose()?;
+        args.ended_e()?;
+        Ok(crate::ir::Storage { reg, offset, limit })
+    }
+
     fn declarations(
-        &self,
+        &mut self,
         args: &mut ListIterator,
         segment: usize,
     ) -> Result<LambdaDeclarations, Error> {
@@ -2527,6 +2542,25 @@ impl<'a> FileCompiler<'a> {
             let mut parts = it(option);
             let key = parts.next_e(&self.goos.heap)?;
             let flag = match key.symi_e()? {
+                sym!("storage") => {
+                    if declarations.storage.is_some() {
+                        return Err(key.err("duplicate storage declaration"));
+                    }
+                    declarations.storage = Some(self.declared_storage(parts)?);
+                    continue;
+                }
+                sym!("align") => {
+                    if declarations.alignment.is_some() {
+                        return Err(key.err("duplicate alignment declaration"));
+                    }
+                    let [value] = parts.collect_exact(&self.goos.heap)?;
+                    let bits = self.constant_u32(value)?;
+                    if bits < 64 || !bits.is_power_of_two() {
+                        return Err(value.err("expected a power of two of at least 64 bits"));
+                    }
+                    declarations.alignment = Some((bits / 8) as usize);
+                    continue;
+                }
                 sym!("segment") => {
                     declarations.segment = self.declared_segment(parts)?;
                     continue;
@@ -2624,8 +2658,8 @@ impl<'a> FileCompiler<'a> {
 
     fn stack_address(&mut self, ty: TypeSpecId, bytes: u32, form: Object) -> Result<Val, Error> {
         let offset = self.reserve_stack(bytes, STRUCTURE_ALIGNMENT.into(), form)?;
-        let sp = self.simple_val("pointer", ValKind::Hreg(gprr(Gpr::SP)));
-        Ok(Val::new(ty, sp.displaced(offset.into())))
+        let base = self.simple_val("pointer", ValKind::Hreg(gprr(self.current.function.storage.reg)));
+        Ok(Val::new(ty, base.displaced(offset.into())))
     }
 
     fn reserve_stack(&mut self, bytes: u32, align: u32, form: Object) -> Result<i32, Error> {
@@ -2634,8 +2668,8 @@ impl<'a> FileCompiler<'a> {
 
     fn slot_address(&mut self, slot: StackSlot, element: TypeSpecId) -> Val {
         let pointer = self.specs.intern(sym!("pointer"), &[element], None);
-        let sp = Val::new(pointer, ValKind::Hreg(gprr(Gpr::SP)));
-        Val::new(pointer, sp.displaced(self.current.function.stack_offset(slot).into()))
+        let base = Val::new(pointer, ValKind::Hreg(gprr(self.current.function.storage.reg)));
+        Val::new(pointer, base.displaced(self.current.function.stack_offset(slot).into()))
     }
 
     fn bind_stack(&mut self, ty: TypeSpecId, value: Val, form: Object) -> Result<StackSlot, Error> {
@@ -2659,7 +2693,9 @@ impl<'a> FileCompiler<'a> {
             return Err(form.err("immediately applied lambdas do not support &key"));
         }
         let decl = &lambda.declarations;
-        if decl.asm_func || decl.interrupt || decl.no_gp || decl.extern_labels {
+        if decl.asm_func || decl.interrupt || decl.no_gp || decl.extern_labels
+            || decl.storage.is_some() || decl.alignment.is_some()
+        {
             return Err(form.err("unexpected function declaration in let"));
         }
         let mut slots = Vec::new();
@@ -2754,6 +2790,8 @@ impl<'a> FileCompiler<'a> {
             return Err(form.err("stack-reg requires a let binding"));
         }
         self.current.extern_labels = lambda.declarations.extern_labels;
+        self.current.function.storage = lambda.declarations.storage.unwrap_or_default();
+        self.current.function.alignment = lambda.declarations.alignment;
         self.current.function.asm = lambda.declarations.asm_func;
         self.current.function.interrupt = lambda.declarations.interrupt;
         self.current.function.no_gp = lambda.declarations.no_gp;
@@ -2779,6 +2817,11 @@ impl<'a> FileCompiler<'a> {
             self.move_to(IrReg::Hreg(gprr(Gpr::V0)), &value, MovePolicy::Coalesce, form)?;
             ty
         });
+        let function = &mut self.current.function;
+        if function.storage.reg != Gpr::SP {
+            let base = IrReg::Hreg(gprr(function.storage.reg));
+            function.reservations.push((base, 0..function.code.len()));
+        }
         Ok(self
             .specs
             .intern(self.goos.st.intern("function"), &types, lambda.behavior))

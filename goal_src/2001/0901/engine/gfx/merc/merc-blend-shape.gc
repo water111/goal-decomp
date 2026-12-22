@@ -108,10 +108,6 @@
 
 (defconstant BLERC_OVERLAP (offset-of blerc-block header overlap))
 
-(defmacro mmi-nop ()
-  "Fill the second issue slot beside a packed integer instruction."
-  '(m r0 f31))
-
 (defmacro blerc-update-range! (op lanes stats field temp)
   `(begin
      (mer.vl hi ,temp r0 ,lanes)
@@ -490,10 +486,6 @@
     (s.w previous total (offset-of blerc-globals next))
     chain))
 
-(defmacro blerc-four-size (count)
-  "Size of a MERC row of four-byte entries, padded to whole quadwords."
-  `(logand (* (+ ,count 3) 4) #xfff0))
-
 (defun setup-blerc-chains ((merc merc-ctrl) (weights (inline-array int16)) (buf dma-buffer))
   "Queue each effect's blendable fragments. A NEXT tag skips the chains in the display list."
   (let ((effect-count (the uint32 (-> merc header effect-count))))
@@ -518,14 +510,14 @@
                         (blend (-> effect blend-ctrl)))
                     (dotimes (j fragments)
                       ;; The lump sits between the unsigned and floating-point sections.
-                      (let ((lump (&+ geo (blerc-four-size (-> ctrl unsigned-four-count)))))
+                      (let ((lump (&+ geo (merc-four-size (-> ctrl unsigned-four-count)))))
                         (set! chain
                               (setup-blerc-chains-for-one-fragment
                                 targets weights chain deltas blend (the pointer lump)))
 
                         ;; One base row plus a row for each target present in this fragment.
                         (let ((stride (merc-blend-row-size blend)))
-                          (set! geo (&+ lump (blerc-four-size (-> ctrl lump-four-count))
+                          (set! geo (&+ lump (merc-four-size (-> ctrl lump-four-count))
                                              (* (-> ctrl fp-qwc) 16)))
                           (&+! ctrl (+ (* (-> ctrl mat-xfer-count) 2) 4))
                           (&+! deltas (* stride (+ (-> blend nonzero-index-count) 1)))

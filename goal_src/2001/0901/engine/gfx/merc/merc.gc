@@ -55,7 +55,7 @@
     (when (nonzero? extra)
       (when (nonzero? (-> extra shader-offset))
         (merc-login-shader
-         (the adgif-shader (&+ extra (* (-> extra shader-offset) (size-of qword))))))))
+         (merc-extra-at adgif-shader extra shader-offset)))))
 
   (let ((control (-> this frag-ctrl))
         (geometry (-> this frag-geo)))

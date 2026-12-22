@@ -33,7 +33,9 @@ pub(super) enum Asm {
     VuPostInc(Opcode),
     /// `(m.c0 dst src)` between a GPR and a cop0 register.
     MoveCop0,
+    CallVu,
     Move,
+    MoveNoInterlock,
     MoveQuad,
     Branch { likely: bool },
     BranchCop1(bool),
@@ -90,6 +92,7 @@ pub(super) fn fpr_by_name(name: &str) -> Option<Fpr> {
 impl Asm {
     pub(super) fn lookup(name: SymId) -> Option<Self> {
         Some(match name {
+            sym!("call.vu") => Self::CallVu,
             sym!("jalr") => Self::Generic(Opcode::Jalr),
             sym!("mtlo1") => Self::Generic(Opcode::Mtlo1),
             sym!("mflo1") => Self::Generic(Opcode::Mflo1),
@@ -98,9 +101,11 @@ impl Asm {
             sym!("sub.w") => Self::Generic(Opcode::Subu),
             sym!("lui") => Self::Generic(Opcode::Lui),
             sym!("and.q") => Self::Generic(Opcode::Pand),
+            sym!("or.q") => Self::Generic(Opcode::Por),
             sym!("nor.q") => Self::Generic(Opcode::Pnor),
             sym!("and.l") => Self::RegOrImm { immediate: Opcode::Andi, variable: Opcode::And },
             sym!("or.l") => Self::RegOrImm { immediate: Opcode::Ori, variable: Opcode::Or },
+            sym!("xor.l") => Self::RegOrImm { immediate: Opcode::Xori, variable: Opcode::Xor },
             sym!("sl.l") => Self::RegOrImm { immediate: Opcode::Dsll, variable: Opcode::Dsllv },
             sym!("sr.l") => Self::RegOrImm { immediate: Opcode::Dsra, variable: Opcode::Dsrav },
             sym!("sr.ul") => Self::RegOrImm { immediate: Opcode::Dsrl, variable: Opcode::Dsrlv },
@@ -108,9 +113,15 @@ impl Asm {
             sym!("sl.w") => Self::RegOrImm { immediate: Opcode::Sll, variable: Opcode::Sllv },
             sym!("sr.w") => Self::RegOrImm { immediate: Opcode::Sra, variable: Opcode::Srav },
             sym!("sr.uw") => Self::RegOrImm { immediate: Opcode::Srl, variable: Opcode::Srlv },
+            sym!("add.vh") => Self::Generic(Opcode::Paddh),
+            sym!("add.vw") => Self::Generic(Opcode::Paddw),
+            sym!("max.vw") => Self::Generic(Opcode::Pmaxw),
+            sym!("sl.vh") => Self::Generic(Opcode::Psllh),
+            sym!("mfhl.lw") => Self::Generic(Opcode::PmfhlLw),
             sym!("sl.vw") => Self::Generic(Opcode::Psllw),
             sym!("sr.vw") => Self::Generic(Opcode::Psraw),
             sym!("sub.vw") => Self::Generic(Opcode::Psubw),
+            sym!("ceq.vb") => Self::Generic(Opcode::Pceqb),
             sym!("ceq.vw") => Self::Generic(Opcode::Pceqw),
             sym!("cgt.vw") => Self::Generic(Opcode::Pcgtw),
             sym!("mult.uw") => Self::Generic(Opcode::Multu),
@@ -177,8 +188,12 @@ impl Asm {
             sym!("l.bu") => Self::Memory(Opcode::Lbu),
             sym!("l.h") => Self::Memory(Opcode::Lh),
             sym!("l.hu") => Self::Memory(Opcode::Lhu),
+            sym!("l.w.left") => Self::Memory(Opcode::Lwl),
+            sym!("l.w.right") => Self::Memory(Opcode::Lwr),
             sym!("l.w") => Self::Memory(Opcode::Lw),
             sym!("l.wu") => Self::Memory(Opcode::Lwu),
+            sym!("l.l.left") => Self::Memory(Opcode::Ldl),
+            sym!("l.l.right") => Self::Memory(Opcode::Ldr),
             sym!("l.l") => Self::Memory(Opcode::Ld),
             sym!("l.q") => Self::Memory(Opcode::Lq),
             sym!("s.b") => Self::Memory(Opcode::Sb),
@@ -189,7 +204,9 @@ impl Asm {
             sym!("m") => Self::Move,
             sym!("l.q.post-inc") => Self::VuPostInc(Opcode::Vlqi),
             sym!("s.q.post-inc") => Self::VuPostInc(Opcode::Vsqi),
+            sym!("m.nz") => Self::Generic(Opcode::Movn),
             sym!("m.z") => Self::Generic(Opcode::Movz),
+            sym!("m.ni") => Self::MoveNoInterlock,
             sym!("m.q") => Self::MoveQuad,
             sym!("b") => Self::Branch { likely: false },
             sym!("b.likely") => Self::Branch { likely: true },
@@ -200,6 +217,7 @@ impl Asm {
             sym!("b.lt") => Self::BranchSign(BranchCondition::LtZero, false),
             sym!("b.le") => Self::BranchSign(BranchCondition::LeZero, false),
             sym!("b.ge") => Self::BranchSign(BranchCondition::GeZero, false),
+            sym!("b.gt") => Self::BranchSign(BranchCondition::GtZero, false),
             sym!("b.lt.likely") => Self::BranchSign(BranchCondition::LtZero, true),
             sym!("b.le.likely") => Self::BranchSign(BranchCondition::LeZero, true),
             sym!("b.ge.likely") => Self::BranchSign(BranchCondition::GeZero, true),
@@ -432,6 +450,8 @@ impl FileCompiler<'_> {
         let src = self.asm_gpr_src(src)?.operand();
         let value = self.compile_form(rhs, false)?;
         let (op, operand) = if let Some(n) = value.integer() {
+            // There is no subtract-immediate instruction. Use DADDIU with the opposite sign.
+            let n = if matches!(variable, Opcode::Dsubu) { n.wrapping_neg() } else { n };
             if matches!(immediate, Opcode::Dsll | Opcode::Dsra | Opcode::Dsrl) {
                 if !(0..64).contains(&n) {
                     return Err(rhs.err("shift amount out of range"));
@@ -486,25 +506,26 @@ impl FileCompiler<'_> {
                 if let IrReg::Hreg(Register::Vf(reg)) = target {
                     return self.vu_math(op, vu::Destination::Vf(reg), args, form);
                 }
-                let (variable, immediate) = match (target, op) {
-                    (IrReg::Hreg(Register::Vi(_)), AsmMath::Add) => (Opcode::Viadd, Opcode::Viaddi),
-                    (IrReg::Hreg(Register::Vi(_)), AsmMath::Sub) => (Opcode::Visub, Opcode::Viaddi),
-                    (_, AsmMath::Add) => (Opcode::Daddu, Opcode::Daddiu),
-                    (_, AsmMath::Sub) => (Opcode::Dsubu, Opcode::Daddiu),
-                    _ => return Err(dst.err("expected a vector register or acc")),
-                };
                 let [a, b] = args.collect_exact(&self.goos.heap)?;
-                let (b, constant) = self.fold(b)?;
-                if let Some(n) = constant.and_then(|c| c.into_val().integer()) {
-                    // Both the EE and VU implement subtraction of a constant by adding its negative.
-                    let n = if op == AsmMath::Sub { n.wrapping_neg() } else { n };
-                    let specs = &self.codegen.ops().info(immediate).operands;
-                    let dst = self.asm_operand(&specs[0], dst)?;
-                    let lhs = self.asm_operand(&specs[1], a)?;
-                    let rhs = Self::asm_immediate(&specs[2], b, n)?;
-                    Ir::Asm(immediate, [dst, lhs, rhs].into())
+                if !matches!(op, AsmMath::Add | AsmMath::Sub) {
+                    return Err(dst.err("expected a vector register or acc"));
+                }
+                if let IrReg::Hreg(Register::Vi(_)) = target {
+                    let (b, constant) = self.fold(b)?;
+                    if let Some(n) = constant.and_then(|c| c.into_val().integer()) {
+                        let n = if op == AsmMath::Sub { n.wrapping_neg() } else { n };
+                        let specs = &self.codegen.ops().info(Opcode::Viaddi).operands;
+                        let dst = self.asm_operand(&specs[0], dst)?;
+                        let lhs = self.asm_operand(&specs[1], a)?;
+                        let rhs = Self::asm_immediate(&specs[2], b, n)?;
+                        Ir::Asm(Opcode::Viaddi, [dst, lhs, rhs].into())
+                    } else {
+                        let variable = if op == AsmMath::Sub { Opcode::Visub } else { Opcode::Viadd };
+                        self.generic_asm(variable, &[dst, a, b], form)?
+                    }
                 } else {
-                    self.generic_asm(variable, &[dst, a, b], form)?
+                    let variable = if op == AsmMath::Sub { Opcode::Dsubu } else { Opcode::Daddu };
+                    self.gpr_reg_or_imm(Opcode::Daddiu, variable, dst, a, b)?
                 }
             }
             Asm::Merge { lo, hi } => {
@@ -588,7 +609,7 @@ impl FileCompiler<'_> {
                 let reg = &self.codegen.ops().info(opcode).operands[0];
                 let access = match reg.kind {
                     OperandKind::Register { access: RegAccess::Read, .. } => Access::Store,
-                    OperandKind::Register { access: RegAccess::Write, .. } => Access::Load,
+                    OperandKind::Register { access: RegAccess::Write | RegAccess::ReadWrite, .. } => Access::Load,
                     _ => unreachable!("expected a load or store register"),
                 };
                 let (opcode, r) = match opcode {
@@ -611,6 +632,14 @@ impl FileCompiler<'_> {
                 let (base, offset) = self.memory_address(&addr, access, b)?;
                 Ir::Asm(opcode, [r, imm(Immediate::AddrOffsetI16(offset)), base.operand()].into())
             }
+            Asm::CallVu => {
+                let [program, label] = args.collect_exact(&self.goos.heap)?;
+                let labels = self.defs.vu_labels(program.symi_e()?, form.span_e()?)
+                    .filter(|labels| labels.unit == crate::definition::VuUnit::Vu0)
+                    .ok_or_else(|| program.err("expected a VU0 program"))?;
+                let address = labels.address(label)?;
+                Ir::Asm(Opcode::Vcallms, [imm(Immediate::U15(address as u16))].into())
+            }
             Asm::MoveCop0 => {
                 let [dst, src] = args.collect_exact(&self.goos.heap)?;
                 match dst.symi_e()? {
@@ -621,6 +650,20 @@ impl FileCompiler<'_> {
                         self.generic_asm(Opcode::Mtc0, &[src, dst], form)?
                     }
                     _ => self.generic_asm(Opcode::Mfc0, &[dst, src], form)?,
+                }
+            }
+            Asm::MoveNoInterlock => {
+                let [dst, src] = args.collect_exact(&self.goos.heap)?;
+                match self.asm_dst(dst)?.0 {
+                    IrReg::Hreg(Register::Vf(_)) => self.generic_asm(Opcode::Qmtc2ni, &[src, dst], form)?,
+                    IrReg::Hreg(Register::Vi(_)) => self.generic_asm(Opcode::Ctc2ni, &[src, dst], form)?,
+                    _ => {
+                        let op = match self.asm_dst(src)?.0 {
+                            IrReg::Hreg(Register::Vi(_)) => Opcode::Cfc2ni,
+                            _ => Opcode::Qmfc2ni,
+                        };
+                        self.generic_asm(op, &[dst, src], form)?
+                    }
                 }
             }
             Asm::MoveQuad => {

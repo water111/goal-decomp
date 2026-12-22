@@ -396,7 +396,7 @@
       (return height))
 
     (let* ((extra (-> effects 0 extra-info))
-           (grid (the mei-ripple (&+ extra (* (-> extra ripple-offset) (size-of qword)))))
+           (grid (merc-extra-at mei-ripple extra ripple-offset))
            (control (-> draw ripple))
            (waves (-> control waveform)))
       (if (not (-> control waveform)) (return height))

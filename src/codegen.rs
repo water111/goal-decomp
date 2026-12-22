@@ -447,6 +447,7 @@ impl<'a> SegmentBuilder<'a> {
 
 #[derive(Default)]
 struct StackFrame {
+    storage: crate::ir::Storage,
     size: i16,
     save_ra: bool,
     save_fp: bool,
@@ -484,7 +485,12 @@ impl StackFrame {
         // Both stack adjustments and all frame offsets must fit signed immediates.
         let size = i16::try_from(size.next_multiple_of(STACK_ALIGNMENT))
             .map_err(|_| "stack frame too large")?;
+        let storage = function.storage;
+        if let Some(limit) = storage.limit && size as u32 > limit {
+            return Err(format!("frame uses {size} bytes, storage limit is {limit}"));
+        }
         Ok(Self {
+            storage,
             size,
             save_ra,
             save_fp,
@@ -493,6 +499,11 @@ impl StackFrame {
             gpr_base: gpr_base as i16,
             fpr_base: fpr_base as i16,
         })
+    }
+
+    fn address(&self, offset: i16) -> Result<Operand, String> {
+        let offset = self.storage.offset.checked_add(offset).ok_or("storage offset too large")?;
+        Ok(Operand::Immediate(Immediate::AddrOffsetI16(offset)))
     }
 
     fn slots(mask: u32, base: i16, stride: i16) -> impl DoubleEndedIterator<Item = (u8, i16)> {
@@ -540,9 +551,9 @@ impl Codegen {
         Ok(())
     }
 
-    fn start_function(&self, seg: &mut SegmentBuilder) -> u32 {
+    fn start_function(&self, seg: &mut SegmentBuilder, alignment: usize) -> u32 {
         let data = &mut seg.segment.data;
-        data.resize(data.len().next_multiple_of(usize::from(BASIC_ALIGNMENT)), 0);
+        data.resize(data.len().next_multiple_of(alignment), 0);
         let offset = seg.offset();
         seg.type_at("function", OBJECT_METHOD_COUNT, offset);
         seg.segment.data.extend_from_slice(&0u32.to_le_bytes());
@@ -596,33 +607,33 @@ impl Codegen {
             self.emit(seg, Opcode::Daddiu, &[reg(Gpr::SP), reg(Gpr::SP), Imm(Immediate::I16(-frame.size))])?;
         }
         if frame.save_ra {
-            self.emit(seg, Opcode::Sd, &[reg(Gpr::RA), Imm(Immediate::AddrOffsetI16(0)), reg(Gpr::SP)])?;
+            self.emit(seg, Opcode::Sd, &[reg(Gpr::RA), frame.address(0)?, reg(frame.storage.reg)])?;
         }
         if frame.save_fp {
-            self.emit(seg, Opcode::Sd, &[reg(Gpr::FP), Imm(Immediate::AddrOffsetI16(8)), reg(Gpr::SP)])?;
+            self.emit(seg, Opcode::Sd, &[reg(Gpr::FP), frame.address(8)?, reg(frame.storage.reg)])?;
         }
         if let Some(offset) = frame.s7_slot {
             // Interrupts enter without t9 or the GOAL symbol table. Get the PC
             // from bal and follow function -> type -> symbol to recover s7.
-            let slot = Imm(Immediate::AddrOffsetI16(offset));
-            self.emit(seg, Opcode::Sd, &[reg(Gpr::S7), slot, reg(Gpr::SP)])?;
+            let slot = frame.address(offset)?;
+            self.emit(seg, Opcode::Sd, &[reg(Gpr::S7), slot, reg(frame.storage.reg)])?;
             self.emit(seg, Opcode::Bgezal, &[reg(Gpr::R0), Imm(Immediate::BranchTarget(1))])?;
             seg.segment.data.extend_from_slice(&[0; 4]); // nop in the delay slot
             let delta = (seg.offset() - entry) as i16;
             self.emit(seg, Opcode::Daddiu, &[reg(Gpr::FP), reg(Gpr::RA), Imm(Immediate::I16(-delta))])?;
             let type_tag = Imm(Immediate::AddrOffsetI16(-i16::from(BASIC_TAG_OFFSET)));
             self.emit(seg, Opcode::Lw, &[reg(Gpr::S7), type_tag, reg(Gpr::FP)])?;
-            self.emit(seg, Opcode::Lw, &[reg(Gpr::S7), Imm(Immediate::AddrOffsetI16(0)), reg(Gpr::S7)])?;
+            self.emit(seg, Opcode::Lw, &[reg(Gpr::S7), frame.address(0)?, reg(Gpr::S7)])?;
             // The function symbol is two symbols past #f.
             self.emit(seg, Opcode::Daddiu, &[reg(Gpr::S7), reg(Gpr::S7), Imm(Immediate::I16(-16))])?;
         } else if frame.save_fp {
             self.emit(seg, Opcode::Or, &[reg(Gpr::FP), reg(Gpr::T9), reg(Gpr::R0)])?;
         }
         for (r, offset) in frame.gprs() {
-            self.emit(seg, Opcode::Sq, &[reg(r), Imm(Immediate::AddrOffsetI16(offset)), reg(Gpr::SP)])?;
+            self.emit(seg, Opcode::Sq, &[reg(r), frame.address(offset)?, reg(frame.storage.reg)])?;
         }
         for (r, offset) in frame.fprs() {
-            self.emit(seg, Opcode::Swc1, &[Operand::Register(fprr(r)), Imm(Immediate::AddrOffsetI16(offset)), reg(Gpr::SP)])?;
+            self.emit(seg, Opcode::Swc1, &[Operand::Register(fprr(r)), frame.address(offset)?, reg(frame.storage.reg)])?;
         }
         Ok(())
     }
@@ -630,20 +641,20 @@ impl Codegen {
     fn epilogue(&self, seg: &mut SegmentBuilder, frame: &StackFrame) -> Result<(), String> {
         use Operand::Immediate as Imm;
         if frame.save_ra {
-            self.emit(seg, Opcode::Ld, &[reg(Gpr::RA), Imm(Immediate::AddrOffsetI16(0)), reg(Gpr::SP)])?;
+            self.emit(seg, Opcode::Ld, &[reg(Gpr::RA), frame.address(0)?, reg(frame.storage.reg)])?;
         }
         if frame.save_fp {
-            self.emit(seg, Opcode::Ld, &[reg(Gpr::FP), Imm(Immediate::AddrOffsetI16(8)), reg(Gpr::SP)])?;
+            self.emit(seg, Opcode::Ld, &[reg(Gpr::FP), frame.address(8)?, reg(frame.storage.reg)])?;
         }
         for (r, offset) in frame.fprs().rev() {
-            self.emit(seg, Opcode::Lwc1, &[Operand::Register(fprr(r)), Imm(Immediate::AddrOffsetI16(offset)), reg(Gpr::SP)])?;
+            self.emit(seg, Opcode::Lwc1, &[Operand::Register(fprr(r)), frame.address(offset)?, reg(frame.storage.reg)])?;
         }
         for (r, offset) in frame.gprs().rev() {
-            self.emit(seg, Opcode::Lq, &[reg(r), Imm(Immediate::AddrOffsetI16(offset)), reg(Gpr::SP)])?;
+            self.emit(seg, Opcode::Lq, &[reg(r), frame.address(offset)?, reg(frame.storage.reg)])?;
         }
         if let Some(offset) = frame.s7_slot {
-            let slot = Imm(Immediate::AddrOffsetI16(offset));
-            self.emit(seg, Opcode::Ld, &[reg(Gpr::S7), slot, reg(Gpr::SP)])?;
+            let slot = frame.address(offset)?;
+            self.emit(seg, Opcode::Ld, &[reg(Gpr::S7), slot, reg(frame.storage.reg)])?;
             self.emit(seg, Opcode::Syncl, &[])?;
             self.emit(seg, Opcode::Ei, &[])?;
         }
@@ -841,7 +852,8 @@ impl Codegen {
             }
         }
 
-        let entry = self.start_function(seg);
+        let alignment = function.alignment.unwrap_or(usize::from(BASIC_ALIGNMENT));
+        let entry = self.start_function(seg, alignment);
         self.prologue(seg, &frame)?;
         assert_eq!(function.code.len(), allocated.instructions.len());
         // Labels refer to IR positions, some of which may be removed.

@@ -174,6 +174,7 @@ impl BranchCondition {
 
 #[derive(Clone, Copy)]
 pub struct StackSlot {
+    base: Gpr,
     index: usize,
     pub layout: MemoryLayout,
 }
@@ -181,7 +182,7 @@ pub struct StackSlot {
 impl StackSlot {
     pub fn access(self, op: Opcode, reg: IrReg) -> Ir {
         let offset = AsmOperand::StackOffset(self);
-        Ir::Asm(op, [reg.operand(), offset, gpr(Gpr::SP)].into())
+        Ir::Asm(op, [reg.operand(), offset, gpr(self.base)].into())
     }
 
     pub fn load_into(self, dst: &IrReg, function: &Function) -> Option<Ir> {
@@ -194,8 +195,24 @@ impl StackSlot {
 pub const STACK_HEADER_SIZE: u32 = 16;
 pub const STACK_ALIGNMENT: u32 = 16;
 
+/// Frame addresses are relative to reg + offset. The default is sp + 0.
+#[derive(Clone, Copy)]
+pub struct Storage {
+    pub reg: Gpr,
+    pub offset: i16,
+    pub limit: Option<u32>,
+}
+
+impl Default for Storage {
+    fn default() -> Self {
+        Self { reg: Gpr::SP, offset: 0, limit: None }
+    }
+}
+
 #[derive(Default)]
 pub struct Function {
+    pub storage: Storage,
+    pub alignment: Option<usize>,
     pub asm: bool,
     pub interrupt: bool,
     pub no_gp: bool,
@@ -252,7 +269,7 @@ impl Function {
         id
     }
 
-    /// Reserve a stack local or spill and return its byte offset from sp.
+    /// Reserve a stack local or spill and return its byte offset from the storage register.
     pub fn reserve_stack(&mut self, bytes: u32, align: u32) -> Result<i16, &'static str> {
         if self.asm {
             return Err("asm-func manages its own stack frame");
@@ -262,14 +279,17 @@ impl Function {
             .checked_add(bytes)
             .filter(|&n| n <= i16::MAX as u32 - STACK_HEADER_SIZE)
             .ok_or("stack frame too large")?;
-        Ok((STACK_HEADER_SIZE + start) as i16)
+        self.storage
+            .offset
+            .checked_add((STACK_HEADER_SIZE + start) as i16)
+            .ok_or("stack offset too large")
     }
 
     /// Create a slot that IR can reference before its frame offset is known.
     pub fn new_stack_slot(&mut self, layout: MemoryLayout) -> StackSlot {
         let index = self.stack_offsets.len();
         self.stack_offsets.push(None);
-        StackSlot { index, layout }
+        StackSlot { index, layout, base: self.storage.reg }
     }
 
     pub fn place_stack_slot(&mut self, slot: StackSlot) -> Result<(), &'static str> {

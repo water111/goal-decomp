@@ -58,10 +58,31 @@ pub struct FunctionDef {
     pub keywords: Vec<KeywordParam>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum VuUnit {
+    Vu0,
+    Vu1,
+}
+
+#[derive(PartialEq)]
+pub struct VuLabels {
+    pub unit: VuUnit,
+    pub addresses: BTreeMap<SymId, u32>,
+}
+
+impl VuLabels {
+    pub fn address(&self, label: Object) -> Result<u32, Error> {
+        self.addresses
+            .get(&label.symi_e()?)
+            .copied()
+            .ok_or_else(|| label.err("unknown VU label"))
+    }
+}
+
 /// The value contained in a definition.
 enum DefValue {
     Constant(Object),
-    VuLabels(BTreeMap<SymId, u32>),
+    VuLabels(VuLabels),
     Macro(ClosureId),
     Global(TypeSpecId),
     TypeParent(Option<SymId>),
@@ -278,13 +299,13 @@ impl DefinitionContext<'_> {
     pub fn define_vu_labels(
         &mut self,
         name: SymId,
-        labels: BTreeMap<SymId, u32>,
+        labels: VuLabels,
         at: SpanRef,
     ) -> Result<(), Error> {
         self.define(name, DefValue::VuLabels(labels), at)
     }
 
-    pub fn vu_labels(&mut self, name: SymId, at: SpanRef) -> Option<&BTreeMap<SymId, u32>> {
+    pub fn vu_labels(&mut self, name: SymId, at: SpanRef) -> Option<&VuLabels> {
         match self.try_lookup(DefKey::VuLabels(name), Some(at))? {
             DefValue::VuLabels(labels) => Some(labels),
             _ => unreachable!(),

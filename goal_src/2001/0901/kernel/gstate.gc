@@ -153,13 +153,21 @@
      (when (!= (-> pp top-thread name) 'post)
        (set! (-> (the (pointer function) sp) 0) return-from-thread)))))
 
-(defmacro send-event (dest message)
-  "Send a message with no parameters from the current process."
+(defmacro send-event (dest message &rest params)
+  "Send an event from the current process with up to seven parameters."
+  (if (> (length params) 7)
+      (error "Too many event parameters")
+      #f)
   (with-gensyms (msg)
     `(let ((,msg (new 'stack-no-clear 'event-message-block)))
        (set! (-> ,msg from) pp)
-       (set! (-> ,msg num-params) 0)
+       (set! (-> ,msg num-params) ,(length params))
        (set! (-> ,msg message) ,message)
+       ,@(let ((i -1))
+           (map (lambda (param)
+                  (+! i 1)
+                  `(set! (-> ,msg param ,i) ,param))
+                params))
        (send-event-function ,dest ,msg))))
 
 (defun send-event-function ((proc process-tree) (msg event-message-block))

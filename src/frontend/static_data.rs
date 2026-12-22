@@ -597,6 +597,17 @@ impl FileCompiler<'_> {
             let index = (f.offset / 64) as usize;
             let half = &mut regs[index];
             let (arg, folded) = self.fold_field(arg)?;
+            // Only folded fields join the constant mask. A runtime expression can still
+            // produce an integer literal during compilation, for example a VU label.
+            let expected = self.value_type(f.ty)?;
+            if let (Some(v), Some(value)) = (expected, &folded)
+                && (v.integer || v.fpr)
+                && matches!(value.kind, ValKind::Constant(_) | ValKind::Quadword(_))
+            {
+                let unsigned = self.is_unsigned(value.ty)?;
+                constant |= constant_bits(value, unsigned, v, f.size, arg)? << f.offset;
+                continue;
+            }
             let value = if let Some(value) = folded {
                 value
             } else {
@@ -609,15 +620,6 @@ impl FileCompiler<'_> {
                 }
                 self.compile_form(arg, false)?
             };
-            let expected = self.value_type(f.ty)?;
-            if let Some(v) = expected
-                && (v.integer || v.fpr)
-                && matches!(value.kind, ValKind::Constant(_) | ValKind::Quadword(_))
-            {
-                let unsigned = self.is_unsigned(value.ty)?;
-                constant |= constant_bits(&value, unsigned, v, f.size, arg)? << f.offset;
-                continue;
-            }
             let actual = self.value_type(value.ty)?;
             let numeric = expected
                 .zip(actual)
