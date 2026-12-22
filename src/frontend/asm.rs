@@ -34,8 +34,9 @@ pub(super) enum Asm {
     Move,
     MoveQuad,
     Branch { likely: bool },
+    BranchCop1(bool),
     BranchZero(fn(IrReg) -> BranchCondition),
-    BranchSign(fn(IrReg) -> BranchCondition),
+    BranchSign(fn(IrReg) -> BranchCondition, bool),
 }
 
 pub(super) fn gpr_by_name(name: &str) -> Option<Gpr> {
@@ -100,14 +101,17 @@ impl Asm {
             sym!("sr.l") => Self::RegOrImm { immediate: Opcode::Dsra, variable: Opcode::Dsrav },
             sym!("plzc.w") => Self::Generic(Opcode::Plzcw),
             sym!("sl.w") => Self::RegOrImm { immediate: Opcode::Sll, variable: Opcode::Sllv },
+            sym!("sr.w") => Self::RegOrImm { immediate: Opcode::Sra, variable: Opcode::Srav },
             sym!("sr.uw") => Self::RegOrImm { immediate: Opcode::Srl, variable: Opcode::Srlv },
             sym!("sl.vw") => Self::Generic(Opcode::Psllw),
             sym!("sr.vw") => Self::Generic(Opcode::Psraw),
             sym!("sub.vw") => Self::Generic(Opcode::Psubw),
             sym!("ceq.vw") => Self::Generic(Opcode::Pceqw),
+            sym!("cgt.vw") => Self::Generic(Opcode::Pcgtw),
             sym!("pack.vh") => Self::Generic(Opcode::Ppach),
             sym!("rot3.vw") => Self::Generic(Opcode::Prot3w),
             sym!("add.s") => Self::Generic(Opcode::Adds),
+            sym!("c.lt.s") => Self::Generic(Opcode::Clts),
             sym!("sub.s") => Self::Generic(Opcode::Subs),
             sym!("mul.s") => Self::Generic(Opcode::Muls),
             sym!("div.s") => Self::Generic(Opcode::Divs),
@@ -169,11 +173,16 @@ impl Asm {
             sym!("m.q") => Self::MoveQuad,
             sym!("b") => Self::Branch { likely: false },
             sym!("b.likely") => Self::Branch { likely: true },
+            sym!("bc1t") => Self::BranchCop1(true),
+            sym!("bc1f") => Self::BranchCop1(false),
             sym!("b.z") => Self::BranchZero(BranchCondition::Zero),
             sym!("b.nz") => Self::BranchZero(BranchCondition::Nonzero),
-            sym!("b.lt") => Self::BranchSign(BranchCondition::LtZero),
-            sym!("b.le") => Self::BranchSign(BranchCondition::LeZero),
-            sym!("b.ge") => Self::BranchSign(BranchCondition::GeZero),
+            sym!("b.lt") => Self::BranchSign(BranchCondition::LtZero, false),
+            sym!("b.le") => Self::BranchSign(BranchCondition::LeZero, false),
+            sym!("b.ge") => Self::BranchSign(BranchCondition::GeZero, false),
+            sym!("b.lt.likely") => Self::BranchSign(BranchCondition::LtZero, true),
+            sym!("b.le.likely") => Self::BranchSign(BranchCondition::LeZero, true),
+            sym!("b.ge.likely") => Self::BranchSign(BranchCondition::GeZero, true),
             sym!("m.c0") => Self::MoveCop0,
             _ => return None,
         })
@@ -563,6 +572,11 @@ impl FileCompiler<'_> {
                 self.move_to(dst, &value, policy, form)?;
                 return Ok(result);
             }
+            Asm::BranchCop1(truth) => {
+                let [name] = args.collect_exact(&self.goos.heap)?;
+                let target = self.label_reference(name, form.span_e()?)?;
+                Ir::branch(BranchCondition::Cop1(truth), target, false)
+            }
             Asm::Branch { likely } => {
                 let first = args.next_e(&self.goos.heap)?;
                 let (condition, name) = if !likely && args.ended() {
@@ -574,9 +588,9 @@ impl FileCompiler<'_> {
                 let target = self.label_reference(name, form.span_e()?)?;
                 Ir::branch(condition, target, likely)
             }
-            Asm::BranchZero(condition) | Asm::BranchSign(condition) => {
+            Asm::BranchZero(condition) | Asm::BranchSign(condition, _) => {
                 let reg = self.asm_gpr_src(args.next_e(&self.goos.heap)?)?;
-                if matches!(op, Asm::BranchSign(_)) {
+                if matches!(op, Asm::BranchSign(..)) {
                     let rhs = args.next_e(&self.goos.heap)?;
                     if self.constant_i64(rhs)? != 0 {
                         return Err(rhs.err("only comparisons with zero are implemented"));
@@ -585,7 +599,7 @@ impl FileCompiler<'_> {
                 let condition = condition(reg);
                 let [name] = args.collect_exact(&self.goos.heap)?;
                 let target = self.label_reference(name, form.span_e()?)?;
-                Ir::branch(condition, target, false)
+                Ir::branch(condition, target, matches!(op, Asm::BranchSign(_, true)))
             }
         };
         self.emit(ir, form)?;

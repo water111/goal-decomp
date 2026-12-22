@@ -29,7 +29,7 @@
   (with-gensyms (a)
     `(let ((,a ,addr))
        (logior (logand ,a #xfffffff)
-               (if (= (logand ,a #x70000000) #x70000000)
+               (if (= (logand ,a SPR_BASE) SPR_BASE)
                    #x80000000
                    0)))))
 

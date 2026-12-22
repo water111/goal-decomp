@@ -72,9 +72,8 @@ impl FileCompiler<'_> {
         self.current.function.new_reg(VRegDef::new(kind))
     }
 
-    /// Write `value` into `dst`, like the `m` form. A constant is computed straight into a
-    /// virtual destination. A load into a hardware register must stand on its own in a
-    /// jump delay slot, so it also writes the destination directly.
+    /// Write directly to the destination when possible. A load in a delay slot
+    /// cannot rely on a later move into a hardware register.
     pub(super) fn move_to(
         &mut self,
         dst: IrReg,
@@ -97,10 +96,10 @@ impl FileCompiler<'_> {
             {
                 return self.load_memory(dst, layout, addr, form);
             }
-            (IrReg::VReg(reg), ValKind::Constant(Constant::Int(n)))
-                if self.current.function.regs[reg.index()].kind == RegKind::Gpr =>
+            (_, ValKind::Constant(Constant::Int(n)))
+                if self.current.function.reg_kind(&dst) == Some(RegKind::Gpr) =>
             {
-                return self.load_integer(*reg, *n, form);
+                return self.load_integer(dst, *n, form);
             }
             (_, ValKind::Constant(Constant::Float(n)))
                 if dst == IrReg::None || self.current.function.reg_kind(&dst).is_some() =>
@@ -154,30 +153,30 @@ impl FileCompiler<'_> {
         }
     }
 
-    pub(super) fn load_integer(&mut self, dst: VRegId, n: i64, form: Object) -> Result<(), Error> {
+    fn load_integer(&mut self, dst: IrReg, n: i64, form: Object) -> Result<(), Error> {
         use Immediate::{I16, ShiftAmount, U16};
-        let zero = || gpr(Gpr::R0);
+        let out = || dst.clone().operand();
         if let Ok(x) = i16::try_from(n) {
-            self.asm(Opcode::Addiu, [VReg(dst), zero(), imm(I16(x))], form)
+            self.asm(Opcode::Addiu, [out(), gpr(Gpr::R0), imm(I16(x))], form)
         } else if let Ok(x) = u16::try_from(n) {
-            self.asm(Opcode::Ori, [VReg(dst), zero(), imm(U16(x))], form)
+            self.asm(Opcode::Ori, [out(), gpr(Gpr::R0), imm(U16(x))], form)
         } else if i32::try_from(n).is_ok() || (u32::try_from(n).is_ok() && n as u16 == 0) {
             let hi = (n >> 16) as u16;
             let lo = n as u16;
             // BUG: Early GOAL zero-extended negative constants that didn't fit in i16.
             if hi <= i16::MAX as u16 || (n < 0 && self.settings.bugfix_negative_constant) {
-                self.asm(Opcode::Lui, [VReg(dst), imm(I16(hi as i16))], form)?;
+                self.asm(Opcode::Lui, [out(), imm(I16(hi as i16))], form)?;
             } else {
-                self.asm(Opcode::Ori, [VReg(dst), zero(), imm(U16(hi))], form)?;
-                self.asm(Opcode::Dsll, [VReg(dst), VReg(dst), imm(ShiftAmount(16))], form)?;
+                let upper = self.new_integer(i64::from(hi), form)?;
+                self.asm(Opcode::Dsll, [out(), VReg(upper), imm(ShiftAmount(16))], form)?;
             }
             if lo == 0 {
                 return Ok(());
             }
-            self.asm(Opcode::Ori, [VReg(dst), VReg(dst), imm(U16(lo))], form)
+            self.asm(Opcode::Ori, [out(), out(), imm(U16(lo))], form)
         } else if n as u32 == 0 {
-            self.load_integer(dst, (n as u64 >> 32) as i64, form)?;
-            self.asm(Opcode::Dsll32, [VReg(dst), VReg(dst), imm(ShiftAmount(0))], form)
+            self.load_integer(dst.clone(), (n as u64 >> 32) as i64, form)?;
+            self.asm(Opcode::Dsll32, [out(), out(), imm(ShiftAmount(0))], form)
         } else {
             self.emit(Ir::Integer(dst, n), form)
         }
@@ -193,8 +192,6 @@ impl FileCompiler<'_> {
     }
 
     pub(super) fn scaled_index(&mut self, index: &Val, scale: i32, form: Object) -> Result<VRegId, Error> {
-        let ty = index.ty;
-
         if scale == 1 {
             return self.to_vreg(index, RegKind::Gpr, form);
         }
@@ -202,12 +199,21 @@ impl FileCompiler<'_> {
             let reg = self.to_vreg(index, RegKind::Gpr, form)?;
             return self.shift_gpr(reg, Opcode::Dsll, scale.trailing_zeros() as u8, form);
         }
-        let op = match self.math_mode(ty, form)? {
+        let factor = self.new_integer(scale.into(), form)?;
+        self.multiply_index(index, factor, form)
+    }
+
+    pub(super) fn multiply_index(
+        &mut self,
+        index: &Val,
+        factor: VRegId,
+        form: Object,
+    ) -> Result<VRegId, Error> {
+        let op = match self.math_mode(index.ty, form)? {
             MathMode::Int | MathMode::Bint => Opcode::Mult,
             MathMode::Uint => Opcode::Multu,
-            MathMode::Float => unreachable!(),
+            MathMode::Float => return Err(form.err("expected an integer index")),
         };
-        let factor = self.new_integer(scale.into(), form)?;
         let reg = self.to_vreg(index, RegKind::Gpr, form)?;
         self.gpr_op(op, [VReg(factor), VReg(reg)], form)
     }
@@ -296,7 +302,7 @@ impl FileCompiler<'_> {
 
     pub(super) fn new_integer(&mut self, n: i64, form: Object) -> Result<VRegId, Error> {
         let dst = self.new_gpr();
-        self.load_integer(dst, n, form)?;
+        self.load_integer(IrReg::VReg(dst), n, form)?;
         Ok(dst)
     }
 

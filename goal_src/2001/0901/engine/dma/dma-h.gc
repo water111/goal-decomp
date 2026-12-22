@@ -236,6 +236,7 @@
 
 (defconstant VIF1_DMA_BANK (the dma-bank-vif #x10009000))
 (defconstant GIF_DMA_BANK (the dma-bank-source #x1000a000))
+(defconstant SPR_BASE #x70000000)
 (defconstant SPR_FROM_BANK (the dma-bank-spr #x1000d000))
 (defconstant SPR_TO_BANK (the dma-bank-spr #x1000d400))
 

@@ -27,6 +27,19 @@
    (hi uint64))
   (:documentation "16-byte sound name, contains characters"))
 
+(defmacro static-sound-name (str)
+  "Pack a literal name into two little-endian words, padding with zeros."
+  (if (> (string-length str) 16)
+      (error "sound name exceeds 16 bytes")
+      #f)
+  (let ((lo #x0)
+        (hi #x0))
+    (dotimes (i (string-length str))
+      (if (< i 8)
+          (+! lo (ash (string-ref str i) (* 8 i)))
+          (+! hi (ash (string-ref str i) (* 8 (- i 8))))))
+    `(new 'static 'sound-name :lo ,lo :hi ,hi)))
+
 ;; command to sound-player on IOP
 (defenum sound-command
   (load-bank
@@ -234,7 +247,8 @@
    (auto-from       int32))
   (:documentation "GOAL-side options for playing a sound."))
 
-(define *current-sound-id* (the sound-id #x10000))
+(defconstant FIRST_SOUND_ID #x10000)
+(define *current-sound-id* (the sound-id FIRST_SOUND_ID))
 
 (deftype-extern entity)
 
@@ -269,4 +283,4 @@
 (define *music-bank* #f)
 
 (defun-extern string->sound-name ((str string)) sound-name)
-(defun-extern sound-set-ear-trans ((ear vector) (camera vector) (angle float)) int)
+(defun-extern sound-set-ear-trans ((ear vector) (camera vector) (angle float)) none)

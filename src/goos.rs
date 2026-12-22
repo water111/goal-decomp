@@ -200,6 +200,7 @@ impl Goos {
             sym!("*") => Self::eval_mul,
             sym!("-") => Self::eval_sub,
             sym!("/") => Self::eval_div,
+            sym!("ash") => Self::eval_ash,
             sym!("=") => Self::eval_num_equal,
             sym!("<") => Self::eval_num_less,
             sym!(">") => Self::eval_num_greater,
@@ -215,6 +216,8 @@ impl Goos {
             sym!("keyword->symbol") => Self::eval_keyword_to_symbol,
             sym!("symbol->string") => Self::eval_symbol_to_string,
             sym!("string->symbol") => Self::eval_string_to_symbol,
+            sym!("string-length") => Self::eval_string_length,
+            sym!("string-ref") => Self::eval_string_ref,
             sym!("string-append") => Self::eval_string_append,
             sym!("current-method-type") => return self.eval_current_method_type(car, rest, env),
             sym!("current-method-name") => return self.eval_current_method_name(car, rest, env),
@@ -652,6 +655,27 @@ impl Goos {
         self.fold_num(r, e, i64::checked_div, u64::checked_div, flt, Some(recip_number))
     }
 
+    fn eval_ash(&mut self, _: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+        let [value, count] = it(rest).collect_exact_eval(self, env)?;
+        let shift = match count.value {
+            Value::SInteger(n) if (-63..=63).contains(&n) => n,
+            Value::UInteger(n) if n < 64 => n as i64,
+            Value::SInteger(_) | Value::UInteger(_) => {
+                return Err(count.err("shift amount out of range"));
+            }
+            _ => return Err(count.err("expected an integer shift count")),
+        };
+        let result = match value.value {
+            Value::SInteger(x) => Value::SInteger(if shift < 0 { x >> -shift } else { x << shift }),
+            Value::UInteger(x) => Value::UInteger(if shift < 0 { x >> -shift } else { x << shift }),
+            _ => return Err(value.err("ash requires an integer")),
+        };
+        Ok(Object {
+            value: result,
+            span: None,
+        })
+    }
+
     fn eval_num_equal(&mut self, _: Object, r: Object, e: EnvId) -> Result<Object, Error> {
         self.eval_compare(r, e, std::cmp::Ordering::is_eq)
     }
@@ -777,6 +801,32 @@ impl Goos {
         let [text] = it(rest).collect_exact_eval(self, env)?;
         let id = self.st.intern(self.heap.strings.get(text.str_e()?));
         Ok(Object::make_symbol(id, car.span_e()?))
+    }
+
+    fn eval_string_length(
+        &mut self,
+        car: Object,
+        rest: Object,
+        env: EnvId,
+    ) -> Result<Object, Error> {
+        let [text] = it(rest).collect_exact_eval(self, env)?;
+        let len = self.heap.strings.get(text.str_e()?).len();
+        Ok(Object::make_sinteger(len as i64, car.span))
+    }
+
+    fn eval_string_ref(&mut self, car: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+        let [text, index] = it(rest).collect_exact_eval(self, env)?;
+        let bytes = self.heap.strings.get(text.str_e()?).as_bytes();
+        let i = match index.value {
+            Value::SInteger(i) => usize::try_from(i),
+            Value::UInteger(i) => usize::try_from(i),
+            _ => return Err(index.err("expected an integer index")),
+        };
+        let byte = i
+            .ok()
+            .and_then(|i| bytes.get(i))
+            .ok_or_else(|| index.err("string index out of bounds"))?;
+        Ok(Object::make_uinteger(u64::from(*byte), car.span_e()?))
     }
 
     fn eval_string_append(
@@ -1050,10 +1100,7 @@ impl Goos {
 
     // inspect
     // error
-    // ash
     // fmt
-    // string-ref
-    // string-length
     // int->string
     // string-starts-with?
     // string-ends-with?

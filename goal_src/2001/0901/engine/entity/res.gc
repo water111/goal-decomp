@@ -457,9 +457,10 @@
             (else (res-count-object! block id name data)))))))
   (the res-lump 0))
 
-(defmacro res-lump-data (lump name type &key (tag-ptr #f) &key (time 'RES_BASE_TIME))
+(defmacro res-lump-data (lump name type &key (tag-ptr #f) &key (time 'RES_BASE_TIME)
+                                        &key (mode ''interp))
   "Look up a property and optionally copy its tag to tag-ptr."
-  `(the ,type ((method res-lump get-data) ,lump ,name 'interp ,time
+  `(the ,type ((method res-lump get-data) ,lump ,name ,mode ,time
               (the pointer #f) (the (pointer res-tag) ,tag-ptr) *res-static-buf*)))
 
 (defmacro res-lump-value (lump name type &key (default 0) &key (time 'RES_BASE_TIME))
@@ -472,9 +473,10 @@
   `((method res-lump get-float) ,lump ,name 'interp ,time
     ,default (the (pointer res-tag) #f) *res-static-buf*))
 
-(defmacro res-lump-struct (lump name type &key (default #f) &key (time 'RES_BASE_TIME))
+(defmacro res-lump-struct (lump name type &key (default #f) &key (time 'RES_BASE_TIME)
+                                          &key (mode ''interp))
   "Look up a structure by property name."
-  `(the ,type ((method res-lump get-struct) ,lump ,name 'interp ,time
+  `(the ,type ((method res-lump get-struct) ,lump ,name ,mode ,time
               (the structure ,default) (the (pointer res-tag) #f) *res-static-buf*)))
 
 (define *res-static-buf* (malloc 'global 128))

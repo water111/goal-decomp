@@ -136,6 +136,7 @@ struct FunctionEnv {
     params: Vec<(VRegId, TypeSpecId)>,
     blocks: Vec<BlockFrame>,
     labels: Vec<LabelScope>,
+    extern_labels: bool,
 }
 
 // Stop the Scheme printer early, even for a large generated form.
@@ -625,6 +626,7 @@ impl<'a> FileCompiler<'a> {
                 let condition = self.compile_condition(form, false)?;
                 self.comparison_value(condition, form)
             }
+            sym!("label&") => self.label_offset(args, form),
             sym!("label") => self.define_label(args).map(|()| self.none()),
             sym!("goto") | sym!("branch") => self.compile_branch(op, args, form, at),
             sym!("rlet") => self.compile_rlet(args, statement_position),
@@ -850,11 +852,34 @@ impl<'a> FileCompiler<'a> {
         self.field_value(Val::reg(pair, base), op, None, form)
     }
 
+    // CPU label offsets count instructions from the function entry. Only
+    // unqualified references to exported labels in this file are supported.
+    fn label_offset(&mut self, mut args: ListIterator, form: Object) -> Result<Val, Error> {
+        let [function, label] = args.collect_exact(&self.goos.heap)?;
+        let name = function.symi_e()?;
+        let id = label.symi_e()?;
+        let target = self.functions.iter().rev()
+            .find(|f| f.name == Some(name))
+            .ok_or_else(|| function.err("expected a function defined earlier in this file"))?;
+        if !target.exported_labels.iter().any(|&(sym, _)| sym == id) {
+            return Err(label.err("unknown label or missing (declare (extern-labels))"));
+        }
+        let reg = self.gpr_ir(|dst| Ir::LabelOffset(dst, name, id), form)?;
+        Ok(Val::reg(self.ty("int"), reg))
+    }
+
     fn define_label(&mut self, mut args: ListIterator) -> Result<(), Error> {
         let [name] = args.collect_exact(&self.goos.heap)?;
+        let symbol = name.sym_e()?;
+        if self.current.extern_labels && let Symbol::Interned(id) = symbol {
+            let function = &mut self.current.function;
+            let label = function.new_label();
+            function.bind_label(label);
+            function.exported_labels.push((id, label));
+        }
         let pos = self.current.function.code.len();
         let scope = self.current.labels.last_mut().unwrap();
-        if scope.definitions.insert(name.sym_e()?, pos).is_some() {
+        if scope.definitions.insert(symbol, pos).is_some() {
             return Err(name.err("duplicate label"));
         }
         Ok(())
@@ -1629,6 +1654,13 @@ impl<'a> FileCompiler<'a> {
         value: Val,
         form: Object,
     ) -> Result<(Opcode, IrReg), Error> {
+        // cvt.w.s leaves the integer in an FPR. A word store can use it directly.
+        if layout.size() == 4
+            && let ValKind::Reg(reg) | ValKind::Local(reg) = value.kind
+            && self.current.function.regs[reg.index()].kind == RegKind::Fpr
+        {
+            return Ok((Opcode::Swc1, IrReg::VReg(reg)));
+        }
         if layout.size() == 16 {
             self.quad_store_source(value, form)
         } else if layout == MemoryLayout::Float && matches!(value.kind, ValKind::Constant(_)) {
@@ -1770,14 +1802,27 @@ impl<'a> FileCompiler<'a> {
                     continue;
                 }
             };
-            let index = self.compile_form(field, false)?;
-            value = self.index_value(value, slot, index, field)?;
+            value = self.index_value(value, slot, field)?;
         }
         Ok(value)
     }
 
-    fn index_value(&mut self, base: Val, slot: Slot, index: Val, arg: Object) -> Result<Val, Error> {
+    fn index_value(&mut self, base: Val, slot: Slot, arg: Object) -> Result<Val, Error> {
         let stride = self.field_layout(slot.ty, slot.inline, arg)?.stride;
+        let (expr, constant) = self.fold(arg)?;
+
+        // A named index can stay part of the address until the load or store.
+        // For a computed index, load the multiplier before evaluating the
+        // expression. Power-of-two strides use an immediate shift instead.
+        let factor = if constant.is_none() && matches!(expr.value, Value::Pair(_)) && !stride.is_power_of_two() {
+            Some(self.new_integer(stride.into(), arg)?)
+        } else {
+            None
+        };
+        let index = match constant {
+            Some(c) => c.into_val(),
+            None => self.compile_form(expr, false)?,
+        };
         if self.math_mode(index.ty, arg)? == MathMode::Float {
             return Err(arg.err("expected an integer index"));
         }
@@ -1794,8 +1839,12 @@ impl<'a> FileCompiler<'a> {
                 .ok_or_else(|| arg.err("array offset out of range"))?;
             base.displaced(offset)
         } else {
-            let scale = i32::try_from(stride).map_err(|_| arg.err("array stride out of range"))?;
-            let index = Val::new(index.ty, ValKind::Scale(Box::new(index), scale));
+            let index = if let Some(reg) = factor {
+                Val::reg(index.ty, self.multiply_index(&index, reg, arg)?)
+            } else {
+                let scale = i32::try_from(stride).map_err(|_| arg.err("array stride out of range"))?;
+                Val::new(index.ty, ValKind::Scale(Box::new(index), scale))
+            };
             base.plus(index, slot.array.is_some().then_some(offset))
         };
         if slot.inline {
@@ -1859,8 +1908,7 @@ impl<'a> FileCompiler<'a> {
         {
             let mut arg = args.next_e(&self.goos.heap)?;
             arg.span = arg.span.or(form.span);
-            let index = self.compile_form(arg, false)?;
-            return self.index_value(base, slot, index, arg);
+            return self.index_value(base, slot, arg);
         }
         let kind = base.displaced(slot.offset);
         if slot.array.is_some() {
@@ -1992,8 +2040,8 @@ impl<'a> FileCompiler<'a> {
         let Member::Slot(slot @ Slot { array: Some(_), .. }) = self.member(global.ty, table, form)? else {
             return Err(form.err("expected a method-table array"));
         };
-        let index = self.simple_val("int", ValKind::Constant(Constant::Int(id as i64)));
-        let mut value = self.index_value(global, slot, index, form)?;
+        let index = Object::make_sinteger(id as i64, form.span);
+        let mut value = self.index_value(global, slot, index)?;
         if self.specs.get(value.ty).base != sym!("function") {
             return Err(form.err("expected an array of functions in method-table"));
         }
@@ -2486,6 +2534,7 @@ impl<'a> FileCompiler<'a> {
                     });
                     continue;
                 }
+                sym!("extern-labels") => &mut declarations.extern_labels,
                 sym!("asm-func") => &mut declarations.asm_func,
                 sym!("interrupt-func") => &mut declarations.interrupt,
                 sym!("no-gp") => &mut declarations.no_gp,
@@ -2611,7 +2660,7 @@ impl<'a> FileCompiler<'a> {
             return Err(form.err("immediately applied lambdas do not support &key"));
         }
         let decl = &lambda.declarations;
-        if decl.asm_func || decl.interrupt || decl.no_gp {
+        if decl.asm_func || decl.interrupt || decl.no_gp || decl.extern_labels {
             return Err(form.err("unexpected function declaration in let"));
         }
         let mut slots = Vec::new();
@@ -2705,6 +2754,7 @@ impl<'a> FileCompiler<'a> {
         if lambda.declarations.stack_reg {
             return Err(form.err("stack-reg requires a let binding"));
         }
+        self.current.extern_labels = lambda.declarations.extern_labels;
         self.current.function.asm = lambda.declarations.asm_func;
         self.current.function.interrupt = lambda.declarations.interrupt;
         self.current.function.no_gp = lambda.declarations.no_gp;

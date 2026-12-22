@@ -6,6 +6,7 @@ use crate::ee::{
     fprr, gprr,
 };
 use crate::intern::{SymId, SymbolTable};
+use std::collections::BTreeMap;
 use crate::ir::{
     Address, AsmOperand, BranchCondition, DataLink, FloatLoad, Function, Ir, IrReg, MemoryLayout,
     MovePolicy, MoveWidth, RegKind, STACK_ALIGNMENT, STACK_HEADER_SIZE, StaticData, VRegDef,
@@ -85,11 +86,11 @@ impl Ir {
                 src.push(IrReg::Hreg(gprr(Gpr::S7)));
                 Some(dst.clone())
             }
-            Ir::Float(dst, ..) => {
+            Ir::Float(dst, ..) | Ir::Integer(dst, _) => {
                 src.push(IrReg::Hreg(gprr(Gpr::FP)));
                 Some(dst.clone())
             }
-            Ir::Integer(dst, _) | Ir::Static(dst, _) => {
+            Ir::Static(dst, _) => {
                 src.push(IrReg::Hreg(gprr(Gpr::FP)));
                 Some(VReg(*dst))
             }
@@ -97,7 +98,7 @@ impl Ir {
                 src.push(IrReg::Hreg(gprr(Gpr::S7)));
                 Some(VReg(*dst))
             }
-            Ir::AddressHi(dst, _) => Some(VReg(*dst)),
+            Ir::LabelOffset(dst, ..) | Ir::AddressHi(dst, _) => Some(VReg(*dst)),
             Ir::Branch { condition, .. } => {
                 match condition {
                     BranchCondition::Always | BranchCondition::Cop1(_) => (),
@@ -277,6 +278,7 @@ impl ConstantLoad {
 struct SegmentBuilder<'a> {
     segment: &'a mut Segment,
     st: &'a SymbolTable,
+    label_loads: Vec<(u32, SymId, SymId)>,
     address_links: Vec<(u32, Address)>,
     static_loads: Vec<(Address, ConstantLoad)>,
     pointers: Vec<(u32, Address)>,
@@ -291,6 +293,7 @@ impl<'a> SegmentBuilder<'a> {
         Self {
             segment: seg,
             st,
+            label_loads: Vec::new(),
             address_links: Vec::new(),
             static_loads: Vec::new(),
             pointers: Vec::new(),
@@ -371,11 +374,23 @@ impl<'a> SegmentBuilder<'a> {
         segment: usize,
         functions: &[(usize, u32)],
         objects: &[(usize, u32)],
+        labels: &BTreeMap<(SymId, SymId), i32>,
     ) -> Result<(), String> {
         let address = |target| match target {
             Address::Function(id) => functions[id],
             Address::Data(id) => objects[id],
         };
+        // Functions are emitted in reverse order. The target of label& may
+        // only have acquired its final instruction offsets after this load.
+        for (pos, function, label) in self.label_loads {
+            let offset = labels.get(&(function, label)).ok_or_else(|| {
+                format!("unknown label {} in {}", self.st.lookup(label), self.st.lookup(function))
+            })?;
+            let value = i16::try_from(*offset)
+                .map_err(|_| "label offset does not fit in a signed immediate")?;
+            let pos = pos as usize;
+            self.segment.data[pos..pos + 2].copy_from_slice(&value.to_le_bytes());
+        }
         for (id, load) in self.static_loads {
             load.patch(&mut self.segment.data, address(id).1)?;
         }
@@ -786,7 +801,12 @@ impl Codegen {
     }
 
     /// Return the byte offset of the function's first instruction in its segment.
-    fn function(&self, seg: &mut SegmentBuilder, function: &mut Function) -> Result<u32, String> {
+    fn function(
+        &self,
+        seg: &mut SegmentBuilder,
+        function: &mut Function,
+        labels: &mut BTreeMap<(SymId, SymId), i32>,
+    ) -> Result<u32, String> {
         use Operand::Immediate as Imm;
         // GOALC_DUMP_RA=name prints the allocation of a function, or of all with *.
         let dump = std::env::var("GOALC_DUMP_RA").is_ok_and(|want| {
@@ -824,6 +844,15 @@ impl Codegen {
             }
         }
         positions.push(word as i32);
+
+        if let Some(name) = function.name {
+            for &(id, label) in &function.exported_labels {
+                let offset = positions[function.label_pos(label)] - (entry / 4) as i32;
+                if labels.insert((name, id), offset).is_some() {
+                    return Err(format!("ambiguous exported label {}", seg.st.lookup(id)));
+                }
+            }
+        }
 
         let mut operands = Vec::new();
         for (i, (ir, inst)) in function
@@ -953,6 +982,10 @@ impl Codegen {
                         &[inst.src(0), Imm(Immediate::AddrOffsetI16(0)), reg(Gpr::S7)],
                     )?;
                 }
+                Ir::LabelOffset(_, function, label) => {
+                    seg.label_loads.push((seg.offset(), *function, *label));
+                    self.emit(seg, Opcode::Addiu, &[inst.dst(), reg(Gpr::R0), Imm(Immediate::I16(0))])?;
+                }
                 Ir::AddressHi(_, id) => {
                     seg.address_links.push((seg.offset(), *id));
                     self.emit(seg, Opcode::Lui, &[inst.dst(), Imm(Immediate::I16(0))])?;
@@ -999,9 +1032,10 @@ impl Codegen {
                 };
             }
         }
+        let mut labels = BTreeMap::new();
         for (i, function) in functions.iter_mut().enumerate().rev() {
             let segment = function.segment;
-            entries[i] = (segment, self.function(&mut segments[segment], function)?);
+            entries[i] = (segment, self.function(&mut segments[segment], function, &mut labels)?);
         }
         // Lay out all segments before resolving references between them.
         let mut addresses = vec![(0, 0); objects.len()];
@@ -1009,7 +1043,7 @@ impl Codegen {
             addresses[id] = (obj.segment, segments[obj.segment].static_data(obj)?);
         }
         for (id, segment) in segments.into_iter().enumerate() {
-            segment.finish(id, &entries, &addresses)?;
+            segment.finish(id, &entries, &addresses, &labels)?;
         }
         Ok(object.write())
     }
@@ -1030,7 +1064,7 @@ mod tests {
                 let result = f.new_reg(VRegDef::new(RegKind::Gpr));
                 let end = f.new_label();
                 for n in 0..paths {
-                    f.code.push(Ir::Integer(result, n));
+                    f.code.push(Ir::Integer(VReg(result), n));
                     let arg = if n == 0 { Gpr::A0 } else { Gpr::A1 };
                     let test = BranchCondition::Zero(Hreg(gprr(arg)));
                     f.code.push(Ir::branch(test, end, false));
@@ -1042,7 +1076,7 @@ mod tests {
                 // This definition has an edge to the return, but the jump
                 // above has no edge to this definition.
                 let dead = f.code.len();
-                f.code.push(Ir::Integer(result, 3));
+                f.code.push(Ir::Integer(VReg(result), 3));
                 if explicit_branch {
                     f.code.push(Ir::branch(BranchCondition::Always, end, false));
                     f.code.push(Ir::nop());

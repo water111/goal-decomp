@@ -200,6 +200,7 @@ pub struct Function {
     /// Registers reserved by rlet over a range of IR instructions.
     pub reservations: Vec<(IrReg, std::ops::Range<usize>)>,
     labels: Vec<Option<usize>>,
+    pub exported_labels: Vec<(SymId, LabelId)>,
 }
 
 impl Function {
@@ -354,12 +355,13 @@ pub enum Ir {
         likely: bool,
     },
     Call(u8),
-    Integer(VRegId, i64),
+    Integer(IrReg, i64),
     Float(IrReg, f32, FloatLoad),
     Symbol(VRegId, SymId),
     Static(VRegId, Address),
     LoadGlobal(IrReg, SymId),
     StoreGlobal(SymId, IrReg),
+    LabelOffset(VRegId, SymId, SymId),
     AddressHi(VRegId, Address),
     AddressLo(VRegId, VRegId),
     // TODO: consider if this can be consolidated with other loads?

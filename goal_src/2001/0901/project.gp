@@ -54,9 +54,6 @@
       ("dma-disasm" "dma-buffer"))
     ("pad" "types-h" "trigonometry-h")
     ("gs" "video-h" "dma-buffer" "math" "vector-h"))
-  (library load
-    ("file-io" kernel)
-    ("loader-h" "types-h"))
   (library level
     ("level-h" "loader-h" "texture-h" "vu1-user-h"))
   (library gfx
@@ -171,4 +168,13 @@
   ("progress-h" "hud-h" "settings-h")
   ("rpc-h" "types-h" "vector-h")
   ("path-h" "main-h" "actor-link-h" "vector-h")
-  ("navigate-h" "main-h" "actor-link-h" "collide-shape-h" "vector-h"))
+  ("navigate-h" "main-h" "actor-link-h" "collide-shape-h" "vector-h")
+  (library load
+    ("file-io" kernel)
+    ("loader-h" "types-h" "file-io")
+    ("load-dgo" "rpc-h" "gsound-h" "display-h" "dma-buffer")
+    ("ramdisk" "rpc-h" "gsound-h"))
+  ("gsound" "gsound-h" "rpc-h" "settings-h" "cam-update-h" "main-h" "entity-h" "effect-control-h" "font-h")
+  ("transformq" "transformq-h" "geometry" "vector" "display-h" "dynamics-h")
+  ("collide-func" "collide-func-h" "collide-cache-h" "vector")
+  ("joint" "joint-h" "transformq" "memory-usage-h" "process-drawable-h" "file-io" "loader-h" "res" "math-camera" "subdivide-h"))

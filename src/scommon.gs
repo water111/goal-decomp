@@ -39,6 +39,21 @@
     `(let ,(map (lambda (name) `(,name (gensym))) names)
        ,@body)))
 
+(define +!
+  (macro (var amount)
+    `(set! ,var (+ ,var ,amount))))
+
+(define dotimes
+  (macro (binding &rest body)
+    (let ((i (car binding)))
+      (with-gensyms (end)
+        `(let ((,end ,(cadr binding))
+               (,i 0))
+           (while (< ,i ,end)
+             ,@body
+             (+! ,i 1))
+           ,(if (null? (cddr binding)) #f (caddr binding)))))))
+
 (define append
   (lambda (xs ys)
     (if (null? xs) ys (cons (car xs) (append (cdr xs) ys)))))
