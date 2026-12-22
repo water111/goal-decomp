@@ -153,10 +153,10 @@
 (define *mem-usage* (new 'debug 'memory-usage-block))
 (define *dma-mem-usage* (new 'debug 'memory-usage-block))
 
-(defmacro with-dma-mem-usage (kind &rest body)
-  "Charge the bytes written to the global DMA buffer to this renderer."
+(defmacro with-dma-mem-usage (kind &key (buf '(-> (calc-frame *display*) global-buf)) &rest body)
+  "Charge the bytes written to the DMA buffer to this renderer."
   (with-gensyms (start result usage)
-    `(let* ((,start (-> (calc-frame *display*) global-buf base))
+    `(let* ((,start (-> ,buf base))
             (,result (begin ,@body))
             (,usage *dma-mem-usage*))
        (when (nonzero? ,usage)
@@ -164,7 +164,7 @@
          (set! (-> ,usage data (mem-usage-id ,kind) name) ,(symbol->string kind))
          (+! (-> ,usage data (mem-usage-id ,kind) count) 1)
          (+! (-> ,usage data (mem-usage-id ,kind) used)
-             (&- (-> (calc-frame *display*) global-buf base) ,start))
+             (&- (-> ,buf base) ,start))
          (set! (-> ,usage data (mem-usage-id ,kind) total)
                (-> ,usage data (mem-usage-id ,kind) used)))
        ,result)))

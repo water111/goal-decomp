@@ -202,7 +202,7 @@
   "Select the next bucket and counter pair, then start the whole-frame sample."
   (let ((frame (1+ (-> *perf-stats* data (perf-stat-bucket all-code) frame-number))))
     (set! (-> *perf-stats* data (perf-stat-bucket all-code) frame-number) frame)
-    (let ((selection (the uint (logand frame (1- (* 2 (enum-size perf-stat-bucket)))))))
+    (let ((selection (mod frame (* 2 (enum-size perf-stat-bucket)))))
       (when GSH_ENABLE
         (let ((bucket GSH_BUCKET)
               (pair GSH_WHICH_STAT))

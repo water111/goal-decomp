@@ -59,26 +59,26 @@
    "Movement parameters for a ground material or a player state. Numeric modifiers multiply
     the material values."))
 
-;; The old drag equations still use 60 Hz even though vel-tick now uses game ticks.
-(defmacro vel-frame (velocity)
-  `(* (/ 1.0 NTSC_FRAMES_PER_SECOND) ,velocity))
-
-;; these calc-terminal functions are unused.
+;; These unused drag equations assume 60 Hz.
 (defun calc-terminal-vel ((acceleration float) (constant-drag float) (drag-coefficient float))
   "Compute the final velocity for the legacy linear drag equation from per-second
    acceleration, constant drag, and the linear drag coefficient."
-  (- (* (/ (- (vel-frame acceleration) constant-drag) drag-coefficient) (- 1.0 drag-coefficient)) constant-drag))
+  (- (* (/ (- (* (/ 1.0 NTSC_FRAMES_PER_SECOND) acceleration) constant-drag) drag-coefficient)
+        (- 1.0 drag-coefficient))
+     constant-drag))
 
 (defun calc-terminal2-vel ((acceleration float) (constant-drag float) (drag-coefficient float)
                            (reserved float))
   "Terminal velocity under constant and quadratic drag."
-  (let ((speed (sqrtf (/ (- (vel-frame acceleration) constant-drag) drag-coefficient))))
+  (let ((speed (sqrtf (/ (- (* (/ 1.0 NTSC_FRAMES_PER_SECOND) acceleration) constant-drag)
+                         drag-coefficient))))
     (- speed (+ constant-drag (* drag-coefficient (* speed speed))))))
 
 (defun calc-terminal4-vel ((acceleration float) (constant-drag float) (drag-coefficient float))
   "Compute the final velocity for the legacy fourth-power drag equation from
    per-second acceleration, constant drag, and the drag coefficient."
-  (let ((speed (sqrtf (sqrtf (/ (- (vel-frame acceleration) constant-drag) drag-coefficient)))))
+  (let ((speed (sqrtf (sqrtf (/ (- (* (/ 1.0 NTSC_FRAMES_PER_SECOND) acceleration) constant-drag)
+                                drag-coefficient)))))
     (- speed (+ constant-drag (* drag-coefficient (* (* speed speed) speed speed))))))
 
 (defmethod print ((this surface))

@@ -16,7 +16,7 @@
          (extra (-> effect extra-info))
          (scroll (merc-extra-at mei-texture-scroll extra texture-scroll-offset)))
     (when (< count TEXSCROLL_MAX_REQUESTS)
-      (let* ((clock (current-time))
+      (let* ((clock (integral-current-time))
              (shift (-> scroll time-factor))
              (mask (1- (ash 1 shift))))
         (when (zero? (-> scroll scroll-dir))

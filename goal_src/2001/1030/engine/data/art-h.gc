@@ -252,7 +252,7 @@
    (death-timer              uint8)
    (death-timer-org          uint8)
    (death-vertex-skip        uint16)
-   (death-effect             uint32)
+   (death-effect             part-id)
    (sink-group               dma-foreground-sink-group)
    (process                  process)
    (shadow                   shadow-geo)

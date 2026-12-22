@@ -1,7 +1,9 @@
+(defconstant BONES_PER_BANK 16)
+
 (deftype bone-buffer (structure)
-  ((joint    joint-anim-compressed-hdr 16 :inline #t)
-   (bone     bone 16 :inline #t)
-   (output   merc-matrix 16 :inline #t))
+  ((joint    joint-anim-compressed-hdr BONES_PER_BANK :inline #t)
+   (bone     bone BONES_PER_BANK :inline #t)
+   (output   merc-matrix BONES_PER_BANK :inline #t))
   (:documentation
    "One batch of joints and parent bones, with space for the resulting merc matrices."))
 
@@ -49,13 +51,12 @@
 
 (defun invalidate-cache-line ((address object))
   "Write back and invalidate both ways of a data cache line."
-  (declare (asm-func))
+  (declare (inline))
   (sync.l)
   (cache.dxwbin address 0)
   (sync.l)
   (cache.dxwbin address 1)
   (sync.l)
-  (m v0 r0)
   (none))
 
 (deftype merc-globals (structure)

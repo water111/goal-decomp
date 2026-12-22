@@ -93,10 +93,12 @@
     foreground engine.")
   (:align-inline #f))
 
+(defconstant MAX_SHADOW_RUNS 15)
+
 (deftype shadow-queue (structure)
   ((num-runs uint32)
    (cur-run  uint32)
-   (run      shadow-run 15 :inline #t))
+   (run      shadow-run MAX_SHADOW_RUNS :inline #t))
   (:documentation "queue of things to draw shadows for."))
 
 (defun shadow-queue-append ((queue shadow-queue))

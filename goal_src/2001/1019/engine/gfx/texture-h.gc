@@ -213,3 +213,4 @@
 (define *ocean-base-page* 0)
 
 (define-extern *shadow-middot-texture* texture)
+(define-extern *generic-envmap-texture* texture)

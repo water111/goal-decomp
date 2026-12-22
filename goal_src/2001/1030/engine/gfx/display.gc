@@ -3,10 +3,10 @@
 
 (defun get-current-time ()
   "Get the current in-game time in time-frames."
-  (-> *display* base-frame-counter))
+  (current-time))
 
 (defun get-integral-current-time ()
-  (-> *display* integral-frame-counter))
+  (integral-current-time))
 
 (defmethod time-ratio-set! ((this display) (ratio float))
   "adjust the game rate if we are lagging. ratio is the number of vsyncs it took to

@@ -234,9 +234,15 @@
   (:inspector #t)
   (:documentation "VIF command."))
 
+(defconstant VIF_STCYCL_4_4
+  (new 'static 'vif-tag :cmd (vif-tag-type stcycl)
+    :imm (new 'static 'vif-stcycl-imm :cl 4 :wl 4)))
+
+(defconstant VIF0_DMA_BANK (the dma-bank-vif #x10008000))
 (defconstant VIF1_DMA_BANK (the dma-bank-vif #x10009000))
 (defconstant GIF_DMA_BANK (the dma-bank-source #x1000a000))
 (defconstant SPR_BASE #x70000000)
+(defconstant DMA_CONTROL_BANK (the dma-bank-control #x1000e000))
 (defconstant SPR_FROM_BANK (the dma-bank-spr #x1000d000))
 (defconstant SPR_TO_BANK (the dma-bank-spr #x1000d400))
 
@@ -244,26 +250,33 @@
 
 (defconstant DMA_CHCR_STR (new 'static 'dma-chcr :str 1))
 
+;; MATCH this is very suspicious but the dma-sync-fast below alignment seems to prevent
+;; normal inlining.
+(defmacro dma-poll-channel (channel status)
+  "Wait for the channel to finish. Space out reads of the DMA control register."
+  (with-gensyms (poll ready)
+    `(begin
+       (label ,poll)
+       (l.w ,status ,channel)
+       (unroll 3 (nop))
+       (and.l ,status ,status DMA_CHCR_STR)
+       (nop)
+       (b.z ,status ,ready)
+       (nop)
+
+       ;; Give the DMA some bus time before reading CHCR again.
+       (unroll 10 (nop))
+       (b ,poll)
+       (nop)
+
+       (label ,ready))))
+
 (defun dma-sync-fast ((bank dma-bank))
   "Wait for the channel to finish."
   (declare (inline))
   (rlet ((status :type dma-chcr))
     (aop-align 64)
-    (label poll)
-    (l.w status bank)                          (nop)
-    (nop)                                      (nop)
-    (set! status (logand DMA_CHCR_STR status)) (nop)
-    (b.z status done)                          (nop)
-
-    ;; Give the DMA some bus time before reading CHCR again.
-    (nop)                                      (nop)
-    (nop)                                      (nop)
-    (nop)                                      (nop)
-    (nop)                                      (nop)
-    (nop)                                      (nop)
-    (b poll)                                   (nop)
-
-    (label done))
+    (dma-poll-channel bank status))
   (none))
 
 (defun dma-send-no-scratch ((bank dma-bank) (addr uint) (qwc uint))
@@ -289,6 +302,7 @@
 
 (defun dma-sync-with-count ((bank dma-bank) (poll-count (pointer int32)))
   "Count polls only if the channel is busy."
+  (declare (inline))
   (rlet ((status :type dma-chcr))
     (l.w status bank)
     (set! status (logand DMA_CHCR_STR status))

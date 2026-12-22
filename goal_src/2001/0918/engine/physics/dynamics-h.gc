@@ -11,22 +11,22 @@
     Subtract it from velocity to accelerate downward."))
 
 (defmacro vel-tick (velocity)
-  "Convert a rate per second to a change per game frame."
-  `(* (/ 1.0 NTSC_FRAMES_PER_SECOND) ,velocity))
+  "Convert a rate per second to a change per game tick."
+  `(* (/ 1.0 TIME_FRAMES_PER_SECOND) ,velocity))
 
 (defun time-to-apex ((velocity float) (acceleration float))
-  "Frames until a rising object stops moving upward. Acceleration is negative."
+  "Ticks until a rising object stops moving upward. Acceleration is negative."
   (the int (/ velocity (- (vel-tick acceleration)))))
 
 (defun time-to-ground ((velocity float) (gravity float) (height float))
-  "Frames until landing. Update velocity before position, just as in the game."
+  "Ticks until landing. Update velocity before position, just as in the game."
   (let ((displacement 0.0)
-        (frames 0))
+        (ticks 0))
     (while (< (- height) displacement)
       (set! velocity (- velocity (vel-tick gravity)))
       (+! displacement (vel-tick velocity))
-      (+! frames 1))
-    frames))
+      (+! ticks 1))
+    ticks))
 
 (define *standard-dynamics*
   (new 'static 'dynamics

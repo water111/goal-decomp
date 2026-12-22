@@ -55,13 +55,13 @@
    (unknown-21          21)
    (unknown-22          22)
    (unknown-23          23)
-   (unknown-24          24)
+   (generic-shrub0      24)
    (shrub-tex1          25)
    (unknown-26          26)
    (unknown-27          27)
    (unknown-28          28)
    (unknown-29          29)
-   (unknown-30          30)
+   (generic-shrub1      30)
    (alpha-tex0          31)
    (unknown-32          32)
    (unknown-33          33)
@@ -105,13 +105,20 @@
 ;; TYPO: This is the number of VU1 buckets.
 (defconstant *num-vu1-user* (enum-size vu1-bucket))
 
+;; Index into a level's foreground-sink-group array.
+(defenum foreground-texture-page
+  (tfrag
+   pris
+   water)
+  :type int8)
+
 ;; These sink types tell renderers where to build their chains.
 ;; The generic renderer has additional state that must be shared across draws,
 ;; tracked in the generic-bucket-state.
 
 (deftype dma-foreground-sink (basic)
   ((bucket                   vu1-bucket)
-   (foreground-texture-page  int8)
+   (foreground-texture-page  foreground-texture-page)
    (foreground-texture-level int8)
    (foreground-output-bucket int8))
   (:documentation "Where to send foreground DMA for a level."))

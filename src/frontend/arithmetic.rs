@@ -294,17 +294,28 @@ impl FileCompiler<'_> {
         let lhs = self.to_vreg(&result, kind, first)?;
         let rhs = right(self)?;
         let ty = if address { rhs.ty } else { ty };
-        // DSRA rounds negative dividends down, unlike DIV which truncates toward zero.
-        if op == MathOp::Div
-            && mode != MathMode::Float
-            && let Some(n) = rhs.integer()
+        if let Some(n) = rhs.integer()
             && n > 0
             && (n as u64).is_power_of_two()
         {
-            if n == 1 {
-                return Ok(Val::reg(ty, lhs));
+            // DSRA rounds negative dividends down, unlike DIV which truncates toward zero.
+            if op == MathOp::Div && mode != MathMode::Float {
+                if n == 1 {
+                    return Ok(Val::reg(ty, lhs));
+                }
+                return self.fixed_ash(Val::reg(ty, lhs), mode, -i64::from(n.trailing_zeros()), form);
             }
-            return self.fixed_ash(Val::reg(ty, lhs), mode, -i64::from(n.trailing_zeros()), form);
+            // For signed dividends the remainder can be negative.
+            if op == MathOp::Rem && mode == MathMode::Uint && n <= u32::MAX as i64 {
+                let mask = n - 1;
+                let dst = if let Ok(bits) = u16::try_from(mask) {
+                    self.gpr_op(Opcode::Andi, [VReg(lhs), imm(Immediate::U16(bits))], form)?
+                } else {
+                    let bits = self.new_integer(mask, LoadKind::Operand, form)?;
+                    self.gpr_op(Opcode::And, [VReg(lhs), VReg(bits)], form)?
+                };
+                return Ok(Val::reg(ty, dst));
+            }
         }
         self.emit_math(op, mode, ty, lhs, rhs, form)
     }

@@ -419,9 +419,9 @@
          (if times
              (begin
                (set! (-> this time-base)
-                     (the int (* (the float TIME_FRAMES_PER_SECOND) (-> times 0))))
+                     (the int (fseconds (-> times 0))))
                (set! (-> this time-random)
-                     (the int (* (the float TIME_FRAMES_PER_SECOND) (-> times 1)))))
+                     (the int (fseconds (-> times 1)))))
              (set! (-> this time-base) -1))
          (vector-copy! (-> this trans) pos)
          this))

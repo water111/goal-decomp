@@ -25,7 +25,10 @@
   "Convert a literal number of seconds to whole game frames."
   `(the time-frame ,(* 1 (* x 60))))
 
-(defconstant TIME_FRAMES_PER_SECOND (seconds 1))
+(defconstant TIME_FRAMES_PER_SECOND (the float (seconds 1)))
+
+(defmacro fseconds (seconds)
+  `(* TIME_FRAMES_PER_SECOND ,seconds))
 
 (defun-extern get-current-time () time-frame)
 

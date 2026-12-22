@@ -87,7 +87,7 @@
    (water-page                texture-page :overlay-at (-> texture-page 4) :print-as nothing)
    (loaded-texture-page       texture-page 16)
    (loaded-texture-page-count int32)
-   (foreground-sink-group     dma-foreground-sink-group 3 :inline #t)
+   (foreground-sink-group     dma-foreground-sink-group (enum-size foreground-texture-page) :inline #t)
    (foreground-draw-engine    engine 3)
    (entity                    entity-links-array)
    (ambient                   entity-ambient-data-array)
@@ -188,11 +188,11 @@
   `(new 'static 'dma-foreground-sink-group
         :merc-sink (new 'static 'dma-foreground-sink
                         :bucket (vu1-bucket ,merc)
-                        :foreground-texture-page ,page
+                        :foreground-texture-page (foreground-texture-page ,page)
                         :foreground-texture-level ,index)
         :generic-sink (new 'static 'generic-dma-foreground-sink
                            :bucket (vu1-bucket ,generic)
-                           :foreground-texture-page ,page
+                           :foreground-texture-page (foreground-texture-page ,page)
                            :foreground-texture-level ,index
                            :foreground-output-bucket 1)))
 
@@ -203,10 +203,10 @@
         :index ,index
         :status ,status
         :foreground-sink-group
-        (new 'static 'inline-array dma-foreground-sink-group 3
-             (level-sinks ,index 0 ,@tfrag)
-             (level-sinks ,index 1 ,@pris)
-             (level-sinks ,index 2 ,@water))
+        (new 'static 'inline-array dma-foreground-sink-group (enum-size foreground-texture-page)
+             (level-sinks ,index tfrag ,@tfrag)
+             (level-sinks ,index pris ,@pris)
+             (level-sinks ,index water ,@water))
         :inside-sphere? #f
         :inside-boxes? #f
         :force-inside? #f))

@@ -25,13 +25,13 @@
   "Advance the frame by the given rate, animation speed, and display
    time adjustment."
   (set! (-> channel frame-num)
-        (+ (-> channel frame-num) (* rate (* (-> channel frame-group speed) (-> *display* time-adjust-ratio))))))
+        (+ (-> channel frame-num) (* rate (* (-> channel frame-group speed) (time-ratio))))))
 
 (defun num-func--! ((channel joint-control-channel) (rate float) (unused float))
   "Move the frame backward by the given rate, animation speed, and display
    time adjustment."
   (set! (-> channel frame-num)
-        (- (-> channel frame-num) (* rate (* (-> channel frame-group speed) (-> *display* time-adjust-ratio))))))
+        (- (-> channel frame-num) (* rate (* (-> channel frame-group speed) (time-ratio))))))
 
 (defun num-func-loop! ((channel joint-control-channel) (rate float) (unused float))
   "Advance the frame and wrap it across the animation duration. Adding
@@ -39,7 +39,7 @@
   (let* ((duration (the float (+ (-> channel frame-group data 0 length) -1)))
          ;; Bias the value positive before the truncating divide so a small backward step near
          ;; frame zero wraps from the end instead of producing a negative remainder.
-         (after-inc (+ (-> channel frame-num) duration (* rate (* (-> channel frame-group speed) (-> *display* time-adjust-ratio)))))
+         (after-inc (+ (-> channel frame-num) duration (* rate (* (-> channel frame-group speed) (time-ratio)))))
          (wrapped (rem after-inc duration)))
     (set! (-> channel frame-num) wrapped)
     wrapped))
@@ -47,7 +47,7 @@
 (defun num-func-seek! ((channel joint-control-channel) (target-frame float) (rate float))
   "Move the frame toward the target by at most the given rate,
    animation speed, and display time adjustment."
-  (let ((frame (seek (-> channel frame-num) target-frame (* rate (* (-> channel frame-group speed) (-> *display* time-adjust-ratio))))))
+  (let ((frame (seek (-> channel frame-num) target-frame (* rate (* (-> channel frame-group speed) (time-ratio))))))
     ;; The game stores the result twice, here and in num-func-blend-in!.
     (set! (-> channel frame-num) frame)
     (set! (-> channel frame-num) frame)
@@ -56,7 +56,7 @@
 (defun num-func-blend-in! ((channel joint-control-channel) (rate float) (unused float))
   "Move the frame interpolation toward one by the given rate and
    display time adjustment, resetting the channel when the blend completes."
-  (let ((blend (seek (-> channel frame-interp) 1.0 (* rate (-> *display* time-adjust-ratio)))))
+  (let ((blend (seek (-> channel frame-interp) 1.0 (* rate (time-ratio)))))
     (set! (-> channel frame-interp) blend)
     (set! (-> channel frame-interp) blend)
     (if (= 1.0 blend) (joint-control-reset! (-> channel parent) channel))

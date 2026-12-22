@@ -381,7 +381,7 @@
     (m v0 time)
 
     (label miss)
-    (m v0 (the-as int COLLISION_MISS))
+    (m v0 (the-as uint COLLISION_MISS))
     (label done)
     (the-as float v0)))
 
@@ -640,7 +640,7 @@
       (m v0 0))
 
     (label miss)
-    (m v0 (the-as int COLLISION_MISS))
+    (m v0 (the-as uint COLLISION_MISS))
     (label done)
     (the-as float v0)))
 

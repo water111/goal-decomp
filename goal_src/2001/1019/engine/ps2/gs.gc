@@ -253,6 +253,10 @@
 (defconstant *gs-atest-default*
   (new 'static 'gs-test :atst (gs-atest notequal) :zte 1 :ztst (gs-ztest gequal)))
 
+(defconstant *gs-atest-cutout*
+  (new 'static 'gs-test :ate 1 :atst (gs-atest gequal) :aref #x26
+                        :zte 1 :ztst (gs-ztest gequal)))
+
 (defconstant *gs-atest-always*
   (new 'static 'gs-test :zte 1 :ztst (gs-ztest always)))
 

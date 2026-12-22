@@ -27,3 +27,11 @@
    (flush       qword :inline #t)
    (stores      qword :inline #t))
   (:documentation "Fog, projection and clipping parameters and GIF packet templates for VU1."))
+
+;; VU1 data addresses in quadwords. The first nine slots of each input
+;; bank are reserved for strip 0. The header buffers follow the three banks.
+(defconstant GENERIC_VU1_INBUF_FIRST 9)
+(defconstant GENERIC_VU1_INBUF_SIZE 279)
+(defconstant GENERIC_VU1_HEADER_A (* 3 GENERIC_VU1_INBUF_SIZE))
+
+(defun-extern generic-init-buf ((buf dma-buffer) (alpha-blend int) (zbuf gs-zbuf)) none)

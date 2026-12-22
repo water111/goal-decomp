@@ -182,15 +182,19 @@ impl FileCompiler<'_> {
     ) -> Result<(), Error> {
         use Immediate::{I16, ShiftAmount, U16};
         let out = || dst.clone().operand();
+        // A full unsigned word takes three instructions. Use the pool for a
+        // temporary, but build it in place for a hardware register.
+        let inline_word = n as u16 == 0 || matches!(dst, IrReg::Hreg(_));
         if let Ok(x) = i16::try_from(n) {
             self.asm(Opcode::Addiu, [out(), gpr(Gpr::R0), imm(I16(x))], form)
         } else if let Ok(x) = u16::try_from(n) {
             self.asm(Opcode::Ori, [out(), gpr(Gpr::R0), imm(U16(x))], form)
-        } else if i32::try_from(n).is_ok() || (u32::try_from(n).is_ok() && n as u16 == 0) {
+        } else if i32::try_from(n).is_ok() || (inline_word && u32::try_from(n).is_ok()) {
             let hi = (n >> 16) as u16;
             let lo = n as u16;
-            // BUG: Early GOAL zero-extended negative constants that didn't fit in i16.
-            if hi <= i16::MAX as u16 || (n < 0 && self.settings.bugfix_negative_constant) {
+            // BUG: Early GOAL zero-extended the upper half of negative constants
+            // when loading both halves. A single lui still sign-extended correctly.
+            if hi <= i16::MAX as u16 || (n < 0 && (lo == 0 || self.settings.bugfix_negative_constant)) {
                 self.asm(Opcode::Lui, [out(), imm(I16(hi as i16))], form)?;
             } else {
                 let upper = self.new_integer(i64::from(hi), kind, form)?;

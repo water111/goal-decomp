@@ -279,21 +279,18 @@
   (set! (-> v w) 1.0)
   v)
 
-(defmacro fsec (seconds)
-  `(* NTSC_FRAMES_PER_SECOND ,seconds))
-
 (defun vector-seconds ((dst vector) (src vector))
   "Convert xyz from seconds to frames at 60 Hz. Leave w alone."
-  (set! (-> dst x) (fsec (-> src x)))
-  (set! (-> dst y) (fsec (-> src y)))
-  (set! (-> dst z) (fsec (-> src z)))
+  (set! (-> dst x) (fseconds (-> src x)))
+  (set! (-> dst y) (fseconds (-> src y)))
+  (set! (-> dst z) (fseconds (-> src z)))
   dst)
 
 (defun vector-seconds! ((v vector))
   "Convert xyz from seconds to frames in place. Leave w alone."
-  (set! (-> v x) (fsec (-> v x)))
-  (set! (-> v y) (fsec (-> v y)))
-  (set! (-> v z) (fsec (-> v z)))
+  (set! (-> v x) (fseconds (-> v x)))
+  (set! (-> v y) (fseconds (-> v y)))
+  (set! (-> v z) (fseconds (-> v z)))
   v)
 
 ;; Integrate a velocity over the current frame.

@@ -158,9 +158,6 @@
     (vector3s-copy-macro! dst temp))
   dst)
 
-(defmacro mmi-nop ()
-  `(m r0 f31))
-
 (defun matrix-transpose! ((dst matrix) (src matrix))
   "Transpose src into dst. The two matrices may be the same."
   (rlet ((x) (y) (z) (w)

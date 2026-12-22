@@ -183,7 +183,7 @@
                   :maxu (1- SCREEN_SX) :maxv (-> *video-parms* screen-masky))
     :alpha-1 (new 'static 'gs-alpha :b 1 :d 1))
   (dma-buffer-add-ref-vif2 buf DISTORT_TABLE_QWC (-> *sprite-distorter-sine-tables* entry)
-    SPRITE_STCYCL (sprite-unpack DISTORT_VU_TABLES DISTORT_TABLE_QWC))
+    VIF_STCYCL_4_4 (sprite-unpack DISTORT_VU_TABLES DISTORT_TABLE_QWC))
   (dma-buffer-add-vu-function buf sprite-distort-vu1-block 1)
   (none))
 

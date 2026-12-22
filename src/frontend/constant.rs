@@ -163,6 +163,9 @@ impl FileCompiler<'_> {
         if head.symi_e()? == sym!("the-as") {
             let float = self.value_type(ty)?.is_some_and(|v| v.fpr);
             c.value = match (c.value, float) {
+                (Constant::Float(x), false) if self.numeric_mode(ty)? == Some(MathMode::Uint) => {
+                    Constant::Int(i64::from(x.to_bits()))
+                }
                 (Constant::Float(x), false) => Constant::Int(x.to_bits() as i32 as i64),
                 (Constant::Int(x), true) => Constant::Float(f32::from_bits(x as u32)),
                 (value, _) => value,

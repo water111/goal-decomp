@@ -1,0 +1,60 @@
+;; MERC and TIE can both submit geometry to the same generic bucket.
+;; They share a sink so each draw picks up where the last one left off
+;; in the rotation of VU1 input and GIF header buffers.
+
+(defenum generic-sink-id
+  (tfrag0
+   pris0
+   tfrag1
+   pris1
+   alpha
+   pris-common
+   shrub
+   water0
+   water1)
+  :type int32)
+
+(define *generic-foreground-sinks*
+  (new 'static 'array generic-dma-foreground-sink (enum-size generic-sink-id)))
+
+(defmacro set-level-sink! (id level page)
+  `(set! (-> *generic-foreground-sinks* (generic-sink-id ,id))
+         (-> *level* ,level foreground-sink-group (foreground-texture-page ,page) generic-sink)))
+
+(set-level-sink! tfrag0      level0        tfrag)
+(set-level-sink! pris0       level0        pris)
+(set-level-sink! tfrag1      level1        tfrag)
+(set-level-sink! pris1       level1        pris)
+(set-level-sink! alpha       level-default tfrag)
+(set-level-sink! pris-common level-default pris)
+
+(set! (-> *generic-foreground-sinks* (generic-sink-id shrub))
+      (new 'static 'generic-dma-foreground-sink :bucket (vu1-bucket generic-shrub1)))
+
+(set-level-sink! water0      level0        water)
+(set-level-sink! water1      level1        water)
+
+(defun generic-dma-foreground-sink-init ((sink generic-dma-foreground-sink))
+  "Start the bucket at the first GIF header and input buffer."
+  (set! (-> sink state gifbuf-adr) GENERIC_VU1_HEADER_A)
+  (set! (-> sink state inbuf-adr) GENERIC_VU1_INBUF_FIRST))
+
+(defun generic-init-buffers ()
+  "Set up the lights and start each generic bucket for this frame."
+  (vu-lights-default! *default-lights*)
+  (let ((zbuf *gs-zbuf-on*)
+        (water-zbuf *gs-zbuf-off*))
+    (dotimes (i (enum-size generic-sink-id))
+      (let ((sink (-> *generic-foreground-sinks* i)))
+        (when sink
+          (let ((bucket (-> sink bucket)))
+            (with-dma-buffer-add-bucket ((buf (-> (calc-frame *display*) global-buf)) bucket)
+              ;; Water tests depth but leaves the depth buffer unchanged.
+              (if (>= i (generic-sink-id water0))
+                  (generic-init-buf buf 1 water-zbuf)
+                  (generic-init-buf buf 1 zbuf))
+              (generic-dma-foreground-sink-init sink))))))))
+
+(defun generic-sink ((id generic-sink-id))
+  "Return the shared sink for this texture group."
+  (-> *generic-foreground-sinks* id))

@@ -5,12 +5,6 @@
 
 (defconstant COLLISION_MISS -100000000.0)
 
-;; MATCH: This object still has the zero-extended 0901 load for the miss value.
-(defmacro load-collision-miss (dst)
-  `(begin
-     (m ,dst (logand #xffff0000 (the-as int COLLISION_MISS)))
-     (or.l ,dst ,dst (logand #xffff (the-as int COLLISION_MISS)))))
-
 (defun raw-ray-sphere-intersect ((radius float))
   "Intersect a segment with a sphere centered at zero. The caller supplies
    the relative origin in vf1 and the direction in vf2."
@@ -387,7 +381,7 @@
     (m v0 time)
 
     (label miss)
-    (load-collision-miss v0)
+    (m v0 (the-as uint COLLISION_MISS))
     (label done)
     (the-as float v0)))
 
@@ -646,7 +640,7 @@
       (m v0 0))
 
     (label miss)
-    (load-collision-miss v0)
+    (m v0 (the-as uint COLLISION_MISS))
     (label done)
     (the-as float v0)))
 

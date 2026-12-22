@@ -1085,17 +1085,13 @@
     (set! (-> quat w) (sqrtf (- 1.0 (* x x) (* y y) (* z z)))))
   quat)
 
-(defconstant SPRITE_STCYCL
-  (new 'static 'vif-tag :cmd (vif-tag-type stcycl)
-       :imm (new 'static 'vif-stcycl-imm :cl 4 :wl 4)))
-
 (defmacro sprite-unpack (addr count &key (relative 0))
   `(new 'static 'vif-tag :cmd (vif-tag-type unpack-v4-32)
         :imm (new 'static 'vif-unpack-imm :addr ,addr :flg ,relative)
         :num ,count))
 
 (defmacro sprite-matrix-upload (buf addr qwc)
-  `(dma-buffer-add-cnt-vif2 ,buf ,qwc SPRITE_STCYCL
+  `(dma-buffer-add-cnt-vif2 ,buf ,qwc VIF_STCYCL_4_4
      (new 'static 'vif-tag :cmd (vif-tag-type unpack-v4-32) :num ,qwc
           :imm (the uint (new 'static 'vif-unpack-imm :addr ,addr)))))
 
@@ -1141,14 +1137,14 @@
 (defun sprite-add-frame-data ((buf dma-buffer) (tbp-offset int))
   "Upload the constants shared by the world and screen passes."
   (let ((qwc (/ (size-of sprite-frame-data) 16)))
-    (dma-buffer-add-cnt-vif2 buf qwc SPRITE_STCYCL (sprite-unpack SPRITE_VU_FRAME_DATA qwc))
+    (dma-buffer-add-cnt-vif2 buf qwc VIF_STCYCL_4_4 (sprite-unpack SPRITE_VU_FRAME_DATA qwc))
     (sprite-setup-frame-data (the sprite-frame-data (-> buf base)) tbp-offset)
     (&+! (-> buf base) (* qwc 16))))
 
 (defmacro sprite-add-header (buf count)
   (with-gensyms (qwc)
     `(let ((,qwc (/ (size-of sprite-header) 16)))
-       (dma-buffer-add-cnt-vif2 ,buf ,qwc SPRITE_STCYCL (sprite-unpack 0 ,qwc :relative 1))
+       (dma-buffer-add-cnt-vif2 ,buf ,qwc VIF_STCYCL_4_4 (sprite-unpack 0 ,qwc :relative 1))
        (sprite-setup-header (the sprite-header (-> ,buf base)) ,count)
        (&+! (-> ,buf base) (* ,qwc 16)))))
 

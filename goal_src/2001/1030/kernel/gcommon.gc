@@ -651,6 +651,10 @@
   "Trap with an unaligned store."
   `(s.l r0 r0 2))
 
+(defmacro mmi-nop ()
+  "Fill the second issue slot beside a packed integer instruction."
+  '(m r0 f31))
+
 (defmacro unroll (count &rest body)
   "Repeat body count times."
   (let ((result '()))
@@ -1238,6 +1242,7 @@
 
 (defun qmem-copy<-! ((destination pointer) (source pointer) (byte-count int))
   "Copy aligned quadwords in ascending order, rounding byte-count up to 16."
+  (declare (allow-inline))
   (let ((result destination))
     (countdown (remaining (div-up byte-count 16))
                (set! (-> (the (pointer uint128) destination))
@@ -1280,6 +1285,7 @@
 
 (defun quad-copy! ((dst pointer) (src pointer) (count int))
   "Copy aligned quadwords in ascending order, four at a time."
+  (declare (allow-inline))
   (rlet ((dcur :type pointer)
          (scur :type pointer)
          (rem0)

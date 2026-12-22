@@ -177,8 +177,15 @@
                                   ,bucket ,start ,end))))))
 
 (defmacro current-time ()
-  "Current game time in frames."
+  "Current game time in ticks."
   `(-> *display* game-frame-counter))
+
+(defmacro integral-current-time ()
+  "Game time in whole frames."
+  `(current-time))
+
+(defmacro time-ratio ()
+  `(-> *display* time-ratio))
 
 (defmacro set-time! (place)
   `(set! ,place (current-time)))

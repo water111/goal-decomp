@@ -102,10 +102,6 @@
      (l.q BACKGROUND_REGS_PROJECT_2 camera (offset-of math-camera camera-temp vector 2))
      (l.q BACKGROUND_REGS_PROJECT_3 camera (offset-of math-camera camera-temp vector 3))))
 
-(defconstant *merc-test*
-  (new 'static 'gs-test :ate 1 :atst (gs-atest gequal) :aref #x26
-                        :zte 1 :ztst (gs-ztest gequal)))
-
 (defconstant *merc-water-test*
   (new 'static 'gs-test :ate 1 :atst (gs-atest gequal) :aref #x80 :afail 1
                         :zte 1 :ztst (gs-ztest gequal)))
@@ -140,12 +136,12 @@
       (draw trees trees frame))
     (add-ee-profile-frame 'draw :r #x80 :g #xc0)) ;; TODO color constants
   (when (logtest? *vu1-enable-user* (vu1-user merc))
-    (merc-vu1-init-buffer (vu1-bucket merc-tfrag-tex0) *merc-test* 0)
-    (merc-vu1-init-buffer (vu1-bucket merc-pris0) *merc-test* 0)
-    (merc-vu1-init-buffer (vu1-bucket merc-tfrag-tex1) *merc-test* 0)
-    (merc-vu1-init-buffer (vu1-bucket merc-pris1) *merc-test* 0)
-    (merc-vu1-init-buffer (vu1-bucket merc-alpha-tex) *merc-test* 0)
-    (merc-vu1-init-buffer (vu1-bucket merc-pris-common) *merc-test* 0)
+    (merc-vu1-init-buffer (vu1-bucket merc-tfrag-tex0) *gs-atest-cutout* 0)
+    (merc-vu1-init-buffer (vu1-bucket merc-pris0) *gs-atest-cutout* 0)
+    (merc-vu1-init-buffer (vu1-bucket merc-tfrag-tex1) *gs-atest-cutout* 0)
+    (merc-vu1-init-buffer (vu1-bucket merc-pris1) *gs-atest-cutout* 0)
+    (merc-vu1-init-buffer (vu1-bucket merc-alpha-tex) *gs-atest-cutout* 0)
+    (merc-vu1-init-buffer (vu1-bucket merc-pris-common) *gs-atest-cutout* 0)
     (merc-vu1-init-buffer (vu1-bucket merc-water0) *merc-water-test* 0)
     (merc-vu1-init-buffer (vu1-bucket merc-water1) *merc-water-test* 0))
   ;; Each actor connects to the engine for its foreground texture page.

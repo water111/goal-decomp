@@ -1,0 +1,530 @@
+;; BLERC animates faces by blending the positions and normals in a MERC mesh.
+;; The animation stores one byte per target per frame. A sample of 64 means
+;; no change. A sample of 192 applies the full delta (8192 in fixed point).
+;; Each fragment stores a base shape and signed byte deltas for the targets
+;; that affect it. The six bytes per vertex are nx, px, ny, py, nz, pz.
+;;
+;; Without DMA or packed arithmetic, the whole operation looks like this:
+;;
+;;   frame = floor(frame_num)
+;;   next = min(frame + 1, last_frame)
+;;   b = 64 * (frame_num - frame)
+;;   a = 64 - b
+;;   for each target t:
+;;     weight[t] = trunc(a * (anim[frame][t] - 64) + b * (anim[next][t] - 64))
+;;
+;;   for each blendable fragment in the highest detail mesh:
+;;     active = targets with deltas in this fragment and weight[t] != 0
+;;     for each vertex v in the fragment:
+;;       for axis in x, y, z:
+;;         for field in normal, position:
+;;           sum = base[v][axis][field] << 13
+;;           for t in active:
+;;             sum += delta[t][v][axis][field] * weight[t]
+;;           mesh[v][axis][field] = clamp(sum >> 13, 0, 255)
+;;
+;; The EE builds a DMA chain for each block of vertices. While it blends
+;; one block, DMA loads the next into the other half of the scratchpad.
+;; Each output word keeps its low halfword from the original mesh. Only
+;; the two high bytes (normal and position) change. When blending stops,
+;; one last pass with all weights zero restores the base shape.
+
+(define *stats-blerc* #f)
+
+(defconstant BLERC_MAX_TARGETS 40)
+(defconstant BLERC_BUFFER_SIZE 8192)
+(defconstant BLERC_OUTPUT_SIZE 848)
+(defconstant BLERC_FRACTION_BITS 13)
+(defconstant BLERC_ONE (ash 1 BLERC_FRACTION_BITS))
+
+(deftype blerc-block-header (structure)
+  ((tag       generic-merc-tag :inline #t)
+   (vtx-count uint32)
+   (overlap   uint32)
+   (lump-dest uint32)
+   (lump-qwc  uint32))
+  (:documentation "The tag links to the next block. Overlap counts the active targets in this block.
+    Lump-dest and lump-qwc specify where and how much to write back to the mesh."))
+
+(deftype blerc-block (structure)
+  ((output uint8 BLERC_OUTPUT_SIZE)
+   (header blerc-block-header :inline #t))
+  (:documentation "Scratchpad output and control data. The base, delta and original mesh rows follow."))
+
+(deftype blerc-dcache (structure)
+  ((repl-mult vector BLERC_MAX_TARGETS :inline #t))
+  (:documentation "Eight copies of each active target's 16-bit weight."))
+
+(deftype blerc-globals (structure)
+  ((first            uint32 :print-as hex)
+   (next             uint32 :print-as hex)
+   (min-val          int16)
+   (max-val          int16)
+   (fragment-count   int32)
+   (vtx-count        int32)
+   (target-vtx-count int32))
+  (:documentation "First chain and last link in the queue, plus per-frame blend statistics."))
+
+(define *blerc-globals* (new 'global 'blerc-globals))
+
+(deftype blerc-context (structure)
+  ((block-a blerc-block :inline #t)
+   (dummy   uint8 (- BLERC_BUFFER_SIZE (size-of blerc-block)))
+   (block-b blerc-block :inline #t))
+  (:documentation "Two alternating scratchpad buffers."))
+
+(defun-debug blerc-stats-init ()
+  "Print and reset blend statistics for the previous frame."
+  (when *stats-blerc*
+    (when (nonzero? (-> *blerc-globals* fragment-count))
+      (format *stdcon* "~%BLERC (merc blend target) STATS~%")
+      (format *stdcon* "  ~D fragments, ~D vertices~%"
+              (-> *blerc-globals* fragment-count) (-> *blerc-globals* vtx-count))
+      (format *stdcon*
+              "  ~D blend target computations (~F average)~%"
+              (-> *blerc-globals* target-vtx-count)
+              (/ (the float (-> *blerc-globals* target-vtx-count))
+                 (the float (-> *blerc-globals* vtx-count))))
+      (if (< (-> *blerc-globals* min-val) 0)
+          (format *stdcon* "MINIMUM OUT OF RANGE: ~D~%" (-> *blerc-globals* min-val)))
+      (if (< 255 (-> *blerc-globals* max-val))
+          (format *stdcon* "MAXIMUM OUT OF RANGE: ~D~%" (-> *blerc-globals* max-val))))
+    (let ((stats *blerc-globals*))
+      (set! (-> stats min-val) 255)
+      (set! (-> stats max-val) 0)
+      (set! (-> stats fragment-count) 0)
+      (set! (-> stats vtx-count) 0)
+      (set! (-> stats target-vtx-count) 0)
+      stats))
+  (none))
+
+(defun blerc-init ()
+  "Start a new queue of blend shapes."
+  (blerc-stats-init)
+  (let ((state *blerc-globals*))
+    (set! (-> state first) 0)
+    (set! (-> state next) 0)
+    (none)))
+
+(defconstant BLERC_OVERLAP (offset-of blerc-block header overlap))
+
+(defmacro blerc-update-range! (op lanes stats field temp)
+  `(begin
+     (mer.vl hi ,temp r0 ,lanes)
+     (,op ,lanes ,lanes ,temp)
+     (sr.ul ,temp ,lanes 32)
+     (,op ,lanes ,lanes ,temp)
+     (sr.ul ,lanes ,lanes 16)
+     (l.h ,temp ,stats (offset-of blerc-globals ,field))
+     (,op ,lanes ,lanes ,temp)
+     (s.h ,lanes ,stats (offset-of blerc-globals ,field))))
+
+(defun blerc-a-fragment ((block blerc-block))
+  "Blend eight bytes at a time and merge them with the original MERC halfwords."
+  (declare (inline))
+  (rlet ((overlap :bind 'lexical) (block :reg block :bind 'lexical)
+         (cache :bind 'lexical) (dst :bind 'lexical)
+         (stride :bind 'lexical) (cache-end)
+         (limit) (row) (minimum) (maximum)
+         (value) (packed) (even)
+         (base) (remaining) (original) (weight) (delta))
+    (aop-align 64)
+
+    ;; The first row is the base shape, followed by one row per active target.
+    ;; Each row starts with its DMA tag. The weight is in the last word.
+    ;; Broadcast each weight once and keep the results in the GSF buffer.
+    (rlet ((next :reg minimum) (out :reg limit))
+      (m cache *gsf-buffer*)                        (add row block (size-of blerc-block))
+      (l.b stride row)                              (nop)
+      (m dst block)                                 (l.w overlap block BLERC_OVERLAP)
+      (add stride stride 1)                         (m out cache)
+      (sl.w stride stride 4)                        (sl.w cache-end overlap 4)
+      (add cache-end cache-end cache)               (add next row stride)
+      (b.z overlap weights-done)                    (add base row 16)
+      (l.h value next 12)                           (add row next stride)
+      (b broadcast)                                 (nop)
+
+      (label next-weight)
+      (l.h value row 12)                            (add row row stride)
+      (s.q packed out)                              (add out out 16)
+
+      (label broadcast)
+      (m.vh value value)                            (mmi-nop)
+      (b (!= out cache-end) next-weight)            (mer.vl lo packed value value)
+      (sub next row stride)                         (nop))
+
+    ;; The last row contains the original MERC words. Set up the clamp and scale.
+    (label weights-done)
+    (add.w limit r0 255)                          (add.w row r0 BLERC_ONE)
+    (l.b remaining minimum)                       (add original minimum 16)
+    (m.vh limit limit)                            (mmi-nop)
+    (mer.vl lo limit limit limit)                 (mmi-nop)
+    (m.vh row row)                                (mmi-nop)
+    (mer.vl lo row row row)                       (mmi-nop)
+    (m.q minimum limit)                           (mmi-nop)
+    (m.q maximum r0)                              (mmi-nop)
+
+    ;; Start the eight accumulators with the unsigned base bytes times BLERC_ONE.
+    (label blend)
+    (l.l packed base)                             (add delta base stride)
+    (add base base 8)                             (m weight cache)
+    (mer.vb lo packed r0 packed)                  (mmi-nop)
+    (mul.vh even packed row)                      (l.l value delta)
+    (add remaining remaining -1)                  (nop)
+    (b test-target)                               (add delta delta stride)
+
+    ;; Sign-extend the deltas and accumulate each row with its broadcast weight.
+    (label accumulate)
+    (madd.vh even value packed)                   (l.l value delta)
+    (add delta delta stride)                      (add weight weight 16)
+
+    (label test-target)
+    (l.q packed weight)                           (mer.vb lo value value r0)
+    (b (!= weight cache-end) accumulate)          (sr.vh value value 8)
+
+    ;; Combine odd and even results, clamp to bytes and restore the low halfwords.
+    (mfhl.uw value)                               (mmi-nop)
+    (sr.vw even even BLERC_FRACTION_BITS)         (mmi-nop)
+    (sr.vw value value BLERC_FRACTION_BITS)       (mmi-nop)
+    (inte.vh value value even)                    (mmi-nop)
+    (min.vh minimum minimum value)                (mmi-nop)
+    (max.vh maximum maximum value)                (mmi-nop)
+    (min.vh value value limit)                    (mmi-nop)
+    (max.vh value value r0)                       (l.q even original)
+    (pack.vb value r0 value)                      (mmi-nop)
+    (pack.vh even r0 even)                        (mmi-nop)
+    (mer.vh lo value value even)                  (mmi-nop)
+    (s.q value dst)                               (add dst dst 16)
+    (b.nz remaining blend)                        (add original original 16)
+
+    ;; Count the work and reduce the unclamped minima and maxima across lanes.
+    (rlet ((stats :reg cache) (fragments :reg cache-end) (vertices :reg stride)
+           (total :reg dst) (count :reg block) (work :reg overlap))
+      (m stats *stats-blerc*)
+      (b (= stats s7) done)
+      (m stats *blerc-globals*)
+      (l.w fragments stats (offset-of blerc-globals fragment-count))
+      (l.w vertices stats (offset-of blerc-globals vtx-count))
+      (l.w total stats (offset-of blerc-globals target-vtx-count))
+      (l.w count block (offset-of blerc-block header vtx-count))
+      (mult.uw work overlap count)
+      (add fragments fragments 1)
+      (add count vertices count)
+      (add work total work)
+      (s.w fragments stats (offset-of blerc-globals fragment-count))
+      (s.w count stats (offset-of blerc-globals vtx-count))
+      (s.w work stats (offset-of blerc-globals target-vtx-count))
+      (blerc-update-range! min.vh minimum stats min-val work)
+      (blerc-update-range! max.vh maximum stats max-val work))
+
+    (label done)
+    (none)))
+
+(defconstant BLERC_CHAIN_START (new 'static 'dma-chcr :mod 1 :tte 1 :str 1))
+
+(defmacro blerc-wait-spr (bank address offset status)
+  "Wait for the scratchpad channel. The caller supplies the branch delay slot."
+  (with-gensyms (wait base)
+    `(begin
+       (aop-align 64)
+       (rlet ((,base))
+         (lui ,base (ash (the uint ,address) -16))              (nop)
+         (or.l ,bank ,base (logand (the uint ,address) #xffff)) (and.l ,offset ,offset #x3fff))
+       (label ,wait)
+       (l.w ,status ,bank)                        (nop)
+       (nop)                                      (nop)
+       (and.l ,status ,status DMA_CHCR_STR)       (nop)
+       (b.nz ,status ,wait))))
+
+(defun dma-from-spr ((dest uint) (src blerc-block) (qwc uint))
+  "Write the completed vertices back to the MERC fragment."
+  (declare (inline))
+  (rlet ((bank) (status) (start))
+    (blerc-wait-spr bank SPR_FROM_BANK src status)
+    (nop)
+
+    (s.w src bank (offset-of dma-bank-spr sadr))   (add.w start r0 DMA_CHCR_STR)
+    (s.w dest bank (offset-of dma-bank-spr madr))  (nop)
+    (s.w qwc bank (offset-of dma-bank-spr qwc))    (sync.l)
+    (s.w start bank)                               (sync.l))
+  (none))
+
+(defun merc-dma-chain-to-spr ((dst blerc-block-header) (chain (pointer uint32)))
+  "Wait for the previous load, then follow its link if there is another block."
+  (declare (inline))
+  (rlet ((bank) (status) (next) (start))
+    (blerc-wait-spr bank SPR_TO_BANK dst status)
+    (l.w next chain)
+
+    (b.z next done)                                (s.w dst bank (offset-of dma-bank-spr sadr))
+    (add.w start r0 BLERC_CHAIN_START)             (s.w next bank (offset-of dma-bank-spr tadr))
+    (s.w r0 bank (offset-of dma-bank-spr qwc))     (sync.l)
+    (s.w start bank)                               (sync.l)
+    (label done))
+  (none))
+
+(defmacro blerc-spr (type &rest path)
+  (with-gensyms (bytes base)
+    `(let ((,bytes (offset-of blerc-context ,@path))
+           (,base SPR_BASE))
+       (the ,type (+ ,bytes ,base)))))
+
+(defun blerc-execute ()
+  "Run the queued blend shapes, alternating between scratchpad buffers."
+  (let ((chain (-> *blerc-globals* first)))
+    (when (nonzero? chain)
+      ;; The counters and cache pointer are unused in this build.
+      (let ((fragments 0)
+            (index 0)
+            (vertices 0)
+            (cache *gsf-buffer*))
+        (flush-cache 0)
+        (merc-dma-chain-to-spr (blerc-spr blerc-block-header block-a header)
+                               (&-> *blerc-globals* first))
+        (while (nonzero? chain)
+          (let* ((current (if (zero? index)
+                              (-> (the blerc-context SPR_BASE) block-a)
+                              (blerc-spr blerc-block block-b)))
+                 (other (if (zero? index)
+                            (blerc-spr blerc-block block-b)
+                            (-> (the blerc-context SPR_BASE) block-a)))
+                 (header (-> current header))
+                 (output (-> current output)))
+            ;; Start the next transfer before touching the current block.
+            (merc-dma-chain-to-spr (-> other header) (&-> header tag next-ptr))
+            (blerc-a-fragment current)
+            (dma-from-spr (-> current header lump-dest) current (-> current header lump-qwc))
+            (set! index (- 1 index))
+            (set! chain (-> header tag next-ptr)))))))
+  (none))
+
+(defun-extern setup-blerc-chains ((merc merc-ctrl) (weights (inline-array int16)) (buf dma-buffer)) none)
+
+(defun merc-blend-shape-hack ((drawable process-drawable))
+  "Interpolate the root animation's blend weights for the highest detail mesh."
+  (let* ((root-channel (-> drawable skel root-channel 0))
+         (anim-group (-> root-channel frame-group)))
+    (when (and anim-group
+               (> (-> drawable skel active-channels) 0)
+               (zero? (-> drawable draw cur-lod))
+               (logtest? (-> drawable skel status) (janim-status blerc)))
+      (rlet ((frame-weights :type (pointer uint8))
+             (frame :type float :class gpr))
+        (l.w frame-weights anim-group (offset-of art-joint-anim blerc-data))
+        (when frame-weights
+          (let* ((merc (-> drawable draw mgeo))
+                 (count (-> merc header blend-target-count)))
+            (set! frame (-> root-channel frame-num))
+            (let* ((index (the int frame))
+                   (samples (&+ frame-weights (* (the uint index) count))))
+              (let ((weights (new 'stack-no-clear 'inline-array 'int16 BLERC_MAX_TARGETS))
+                    (targets (-> merc header blend-target-count)))
+                (cond
+                  ((< index (- (-> anim-group data 0 length) 1))
+                   ;; Interpolate the two samples before truncating to a signed weight.
+                   (rlet ((next :type (pointer uint8))
+                          (a :type float :class gpr)
+                          (b :type float :class gpr))
+                     (m next samples)
+                     (&+! next targets)
+                     (set! b (* 64.0 (- frame (the float index))))
+                     (set! a (- 64.0 b))
+                     (dotimes (i targets)
+                       (set! (-> weights i)
+                             (the int (+ (* (the float (- (-> samples i) 64)) a)
+                                         (* (the float (- (-> next i) 64)) b)))))))
+                  (else
+                   (dotimes (i targets)
+                     (set! (-> weights i) (* (- (-> samples i) 64) 64)))))
+                (setup-blerc-chains merc weights (-> (calc-frame *display*) global-buf))
+                (logior! (-> drawable skel status) (janim-status blerc-done))
+                (return #f))))))))
+
+  ;; Restore the base shape even if the drawable has switched LODs.
+  (when (logtest? (-> drawable skel status) (janim-status blerc-done))
+    (logclear! (-> drawable skel status) (janim-status blerc-done))
+    ;; The static reset table only has 32 weights.
+    (setup-blerc-chains (-> drawable draw lod-set lod 0 geo)
+                        (new 'static 'inline-array int16 32)
+                        (-> (calc-frame *display*) global-buf)))
+  (none))
+
+(defconstant BLERC_INPUT_QWC (/ (- BLERC_BUFFER_SIZE (size-of blerc-block)) 16))
+
+(defun setup-blerc-chains-for-one-fragment ((target-count uint) (weights (inline-array int16))
+                                            (chain dma-packet) (deltas merc-blend-data)
+                                            (control merc-blend-ctrl) (lump pointer))
+  "Append one or more scratchpad loads for this fragment. Return the next free packet."
+  (rlet ((total) (start) (previous) (count)
+         (row-qwc) (stride) (tag) (lump-qwc)
+         (overlap) (dest) (left) (weight-ptr)
+         (indices) (packet) (data) (present) (weight))
+    (l.b total control)
+    (add.w start r0 0)
+    (m.q tag r0)
+    (m previous *blerc-globals*)
+    (l.w previous previous (offset-of blerc-globals next))
+    (m count total)
+
+    ;; Link the previous block to this CNT tag and reserve a quadword for the header.
+    (label begin-block)
+    (lui tag (ash (dma-tag-id cnt) 12))
+    (nop)
+    (add tag tag 1)
+    (nop)
+    (b.z previous first-block)
+    (s.q tag chain)
+
+    (s.w chain previous 12)
+    (nop)
+
+    (label first-block)
+    ;; Six bytes per vertex per blend row, twelve per vertex in the mesh.
+    (m previous chain)
+    (add stride count count)
+    (add row-qwc total total)
+    (add stride stride count)
+    (add tag row-qwc total)
+    (add row-qwc stride stride)
+    (add stride tag tag)
+    (add tag row-qwc row-qwc)
+    (add stride stride 15)
+    (add row-qwc row-qwc 15)
+    (and.l stride stride #xfff0)
+    (sr.ul row-qwc row-qwc 4)
+    (add lump-qwc start start)
+    (add tag tag 15)
+    (add overlap lump-qwc start)
+    (sr.ul lump-qwc tag 4)
+    (add dest overlap overlap)
+    (add.w overlap r0 0)
+    (add tag dest dest)
+    (add packet chain (size-of blerc-block-header))
+    (add data dest deltas)
+    (add dest tag lump)
+    (lui tag (ash (dma-tag-id ref) 12))
+    (add left target-count -1)
+    (add tag tag row-qwc)
+    (m weight-ptr weights)
+    (s.q tag packet)
+    (add indices control 2)
+    (s.w data packet 4)
+    (add data data stride)
+    (add packet packet 16)
+    (nop)
+
+    ;; Missing targets have no row. Zero weights consume a row but emit no tag.
+    (label next-target)
+    (l.b present indices)
+    (add indices indices 1)
+    (l.h weight weight-ptr)
+    (add weight-ptr weight-ptr 2)
+    (b.z present skip-target)
+    (s.q tag packet)
+
+    (s.w data packet 4)
+    (add data data stride)
+    (b.z weight skip-target)
+    (s.w weight packet 12)
+
+    (add packet packet 16)
+    (add overlap overlap 1)
+
+    (label skip-target)
+    (b.nz left next-target)
+    (add left left -1)
+
+    ;; The last REF copies the original vertex words. END terminates this load.
+    (s.q tag packet)
+    (m.q stride r0)
+    (s.w dest packet 4)
+    (lui stride (ash (dma-tag-id end) 12))
+    (s.b lump-qwc packet)
+    (nop)
+    (s.q stride packet 16)
+    (add stride packet 32)
+
+    (s.w overlap chain (offset-of blerc-block-header overlap))
+    (nop)
+    (s.w count chain (offset-of blerc-block-header vtx-count))
+    (nop)
+    (s.w dest chain (offset-of blerc-block-header lump-dest))
+    (nop)
+    (s.w lump-qwc chain (offset-of blerc-block-header lump-qwc))
+    (nop)
+
+    ;; If the full fragment is too large, retry in batches of 24 vertices.
+    (b (!= count total) accept-block)
+    (add row-qwc row-qwc 1)
+
+    (add tag overlap 3)
+    (mult.uw row-qwc row-qwc tag)
+    (add row-qwc row-qwc (- BLERC_INPUT_QWC))
+    (nop)
+    (b.le row-qwc 0 accept-block)
+    (nop)
+
+    (b begin-block)
+    (add.w count r0 24)
+
+    (label accept-block)
+    (m chain stride)
+    (add start start count)
+    (b (= start total) done)
+    (add row-qwc start count)
+
+    (sub row-qwc row-qwc total)
+    (nop)
+    (b.le row-qwc 0 begin-block)
+    (nop)
+
+    (b begin-block)
+    (sub count total start)
+
+    (label done)
+    (m total *blerc-globals*)
+    (s.w previous total (offset-of blerc-globals next))
+    chain))
+
+(defun setup-blerc-chains ((merc merc-ctrl) (weights (inline-array int16)) (buf dma-buffer))
+  "Queue each effect's blendable fragments. A NEXT tag skips the chains in the display list."
+  (let ((effect-count (the uint32 (-> merc header effect-count))))
+    (declare (stack-reg))
+    (let ((targets (-> merc header blend-target-count))
+          (base (-> buf base)))
+      (let ((header (the dma-packet (&+ base 0))))
+        (declare (stack-reg))
+        (let ((chain (the dma-packet (&+ base (size-of dma-packet)))))
+          (when (zero? (-> *blerc-globals* first))
+            (set! (-> *blerc-globals* first) (the uint chain)))
+
+          (dotimes (i effect-count)
+            (let ((effect (-> merc effect i)))
+              (declare (stack-reg))
+              (let ((fragments (the uint16 (-> effect blend-frag-count))))
+                (declare (stack-reg))
+                (when (nonzero? fragments)
+                  (let ((geo (-> effect frag-geo))
+                        (ctrl (-> effect frag-ctrl))
+                        (deltas (-> effect blend-data))
+                        (blend (-> effect blend-ctrl)))
+                    (dotimes (j fragments)
+                      ;; The lump sits between the unsigned and floating-point sections.
+                      (let ((lump (&+ geo (merc-four-size (-> ctrl unsigned-four-count)))))
+                        (set! chain
+                              (setup-blerc-chains-for-one-fragment
+                                targets weights chain deltas blend (the pointer lump)))
+
+                        ;; One base row plus a row for each target present in this fragment.
+                        (let ((stride (merc-blend-row-size blend)))
+                          (set! geo (&+ lump (merc-four-size (-> ctrl lump-four-count))
+                                             (* (-> ctrl fp-qwc) 16)))
+                          (&+! ctrl (+ (* (-> ctrl mat-xfer-count) 2) 4))
+                          (&+! deltas (* stride (+ (-> blend nonzero-index-count) 1)))
+                          (&+! blend (+ targets 2))))))))))
+
+          (set! (-> header dma) (new 'static 'dma-tag :id (dma-tag-id next) :addr (the uint chain)))
+          (set! (-> header vif0) 0)
+          (set! (-> header vif1) 0)
+          (set! (-> buf base) (the pointer chain))))))
+  (none))

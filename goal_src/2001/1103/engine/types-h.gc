@@ -27,6 +27,9 @@
 
 (defconstant TIME_FRAMES_PER_SECOND (the float (seconds 1)))
 
+(defmacro fseconds (seconds)
+  `(* TIME_FRAMES_PER_SECOND ,seconds))
+
 (defun-extern get-current-time () time-frame)
 (defun-extern get-integral-current-time () time-frame)
 

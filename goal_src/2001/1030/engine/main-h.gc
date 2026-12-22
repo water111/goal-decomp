@@ -132,4 +132,5 @@
     (defmethod draw ((this _type_)) none))
   (:documentation "A colored quad covering the entire screen."))
 
+(defun-extern paused? () symbol)
 (defun-extern movie? () symbol)

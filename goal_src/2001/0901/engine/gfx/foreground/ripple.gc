@@ -44,13 +44,13 @@
 
 (defun ripple-update-waveform-offs ((wave-set ripple-wave-set))
   "Advance each phase once per elapsed frame and wrap it to one turn."
-  (let ((elapsed (the float (- (current-time) (-> wave-set frame-save)))))
+  (let ((elapsed (the float (- (integral-current-time) (-> wave-set frame-save)))))
     (when (!= 0.0 elapsed)
       (dotimes (i (-> wave-set count))
         (let ((wave (-> wave-set wave i)))
           (+! (-> wave offs) (* elapsed (-> wave delta)))
           (set! (-> wave offs) (the float (logand (the int (-> wave offs)) #xffff)))))
-      (set! (-> wave-set frame-save) (current-time))))
+      (set! (-> wave-set frame-save) (integral-current-time))))
   (none))
 
 (defun ripple-execute-init ()

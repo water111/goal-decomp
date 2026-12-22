@@ -196,4 +196,5 @@
   ("generic" "generic-vu1-h" "level-h" "lights" "display-h")
   ("generic-vu1" "generic-work-h" "math-camera-h" "vu1-user-h" "gs" "dma-buffer" "vector")
   ("generic-effect" "generic-vu0" "generic-vu1" "bones-h" "subdivide-h" "texture" "display" "lights-h")
-  ("generic-merc" "generic-effect" "bones" "lights" "subdivide"))
+  ("generic-merc" "generic-effect" "bones" "lights" "subdivide")
+  ("generic-tie" "generic-effect" "subdivide" "lights" "time-of-day-h"))

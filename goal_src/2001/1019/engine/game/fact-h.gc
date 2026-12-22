@@ -157,7 +157,7 @@
               (set! (-> this pickup-amount) amount)))))
       (set! (-> this options) (res-lump-value ent 'options fact-options))
       (when (logtest? (fact-options fade respawn) (-> this options))
-        (set! (-> this fade-time) (the int (* TIME_FRAMES_PER_SECOND (res-lump-float ent 'timeout)))))
+        (set! (-> this fade-time) (the int (fseconds (res-lump-float ent 'timeout)))))
       this)))
 
 (defmethod pickup-collectable! ((this fact-info) (kind pickup-type) (amount float) (source-handle handle))

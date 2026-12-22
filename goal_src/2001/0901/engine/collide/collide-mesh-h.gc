@@ -38,7 +38,7 @@
     (defmethod transform-verts-2-matrix! ((this _type_) (arg1 matrix) (arg2 matrix)
                                           (arg3 (pointer uint8))) none)))
 
-(defconstant COLLIDE_MESH_CACHE_SIZE 31736)
+(defconstant COLLIDE_MESH_CACHE_SIZE (- (* 31 1024) 8))
 
 (deftype collide-mesh-cache (basic)
   ((used-size uint32)
