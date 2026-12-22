@@ -1,0 +1,98 @@
+(deftype tr-stat (structure)
+  ((groups    uint16)
+   (fragments uint16)
+   (tris      uint32)
+   (dverts    uint32)
+   (instances uint16)
+   (pad       uint16))
+  (:documentation "Geometry counts for one rendering pass."))
+
+(deftype merc-global-stats (structure)
+  ((merc      tr-stat :inline #t)
+   (mercneric tr-stat :inline #t))
+  (:documentation "Separate geometry counts for merc and mercneric."))
+
+(defenum perf-counter-pair
+  (cycles-instructions
+   icache-dcache)
+  :type uint32)
+
+(deftype perf-stat (structure)
+  ((frame-number   uint32)
+   (count          uint32)
+   (cycles         uint32)
+   (instructions   uint32)
+   (icache         uint32)
+   (dcache         uint32)
+   (select         perf-counter-pair)
+   (ctrl           uint32)
+   (accum0         uint32)
+   (accum1         uint32)
+   (to-vu0-waits   uint32)
+   (to-spr-waits   uint32)
+   (from-spr-waits uint32))
+  (:pad-inline-arrays #f)
+  (:documentation
+   "Accumulated EE performance counters, sample count and DMA wait totals for a section of
+    code.")
+  (:methods
+    (defmethod perf-stat-method-9 ((this _type_)) none)
+    (defmethod print-to-stream ((this _type_) (name string) (stream basic)) none)
+    (defmethod reset! ((this _type_)) none)
+    (defmethod read! ((this _type_)) none)
+    (defmethod update-wait-stats ((this _type_) (vu0-waits uint) (to-scratchpad-waits uint)
+                                  (from-scratchpad-waits uint)) none)))
+
+(make-inline-array-class perf-stat)
+
+(defmethod reset! ((this perf-stat))
+  "Count the sample and restart the selected pair of EE counters."
+  (declare (segment debug))
+  (let ((control (-> this ctrl)))
+    (+! (-> this count) 1)
+    (b.z control done) (nop)
+
+    (mtps r0)
+    (sync.l)
+    (sync.p)
+    (mtpc r0 PCR0)
+    (mtpc r0 PCR1)
+    (sync.l)
+    (sync.p)
+    (mtps control)
+    (sync.l)
+    (sync.p))
+  (label done)
+  (none))
+
+(defmethod read! ((this perf-stat))
+  "Stop both counters and add their values to the totals."
+  (declare (segment debug))
+  (b.z (-> this ctrl) done) (nop)
+
+  (mtps r0)
+  (sync.l)
+  (sync.p)
+  (rlet ((count))
+    (mfpc count PCR0)
+    (+! (-> this accum0) count)
+    (mfpc count PCR1)
+    (+! (-> this accum1) count))
+  (label done)
+  (none))
+
+(defmethod update-wait-stats ((this perf-stat) (vu0-waits uint) (to-scratchpad-waits uint)
+                              (from-scratchpad-waits uint))
+  "Add the waits spent transferring data to VU0, to scratchpad, and from scratchpad while this
+   performance bucket is enabled."
+  (declare (segment debug))
+  (when (nonzero? (-> this ctrl))
+    (+! (-> this to-vu0-waits) vu0-waits)
+    (+! (-> this to-spr-waits) to-scratchpad-waits)
+    (+! (-> this from-spr-waits) from-scratchpad-waits))
+  (none))
+
+(when (not *debug-segment*)
+  (set! (method perf-stat reset!) nothing)
+  (set! (method perf-stat read!) nothing)
+  (set! (method perf-stat update-wait-stats) nothing))

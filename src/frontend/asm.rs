@@ -2,7 +2,7 @@ mod vu;
 
 use super::*;
 pub(super) use vu::vu_register;
-use crate::ee::{Cop0Reg, Fpr, ImmediateKind, OperandInfo, OperandKind, RegAccess, ViReg};
+use crate::ee::{Cop0Reg, Fpr, ImmediateKind, OperandInfo, OperandKind, PcReg, RegAccess, ViReg};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum AsmMath {
@@ -123,6 +123,10 @@ impl Asm {
             sym!("cvt.w.s") => Self::Unary { scalar: Opcode::Cvtws, vector: Opcode::Vftoi0 },
             sym!("s.s") => Self::Memory(Opcode::Swc1),
             sym!("l.s") => Self::Memory(Opcode::Lwc1),
+            sym!("mtps") => Self::Generic(Opcode::Mtps),
+            sym!("mtpc") => Self::Generic(Opcode::Mtpc),
+            sym!("mfpc") => Self::Generic(Opcode::Mfpc),
+            sym!("cache.dxwbin") => Self::Generic(Opcode::CacheDxwbin),
             sym!("sync.l") => Self::Generic(Opcode::Syncl),
             sym!("sync.p") => Self::Generic(Opcode::Syncp),
             sym!("eret") => Self::Generic(Opcode::Eret),
@@ -322,6 +326,11 @@ impl FileCompiler<'_> {
                 } else {
                     self.asm_reg_dst(arg, kind)?.operand()
                 }
+            }
+            OperandKind::Register { kind: Kind::Pc, .. } => {
+                let reg = PcReg::from_name(self.goos.st.lookup(arg.symi_e()?))
+                    .ok_or_else(|| arg.err("unknown performance counter"))?;
+                Ee(Operand::Register(Register::Pc(reg)))
             }
             OperandKind::Register { kind: Kind::Cop0, .. } => {
                 let reg = Cop0Reg::from_name(self.goos.st.lookup(arg.symi_e()?))

@@ -16,8 +16,7 @@
   (:inspector #f))
 
 (deftype drawable-inline-array-ambient (drawable-inline-array)
-  ((data drawable-ambient 1 :inline #t)
-   (pad  uint32))
+  ((data drawable-ambient 1 :inline #t))
   (:documentation "inline storage of drawable ambients.")
   (:inspector #f))
 

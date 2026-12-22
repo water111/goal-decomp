@@ -1,0 +1,62 @@
+(defenum projectile-options
+  ((force-down   0)  ;; Override vertical velocity with -10 m/s.
+   (tween        1)  ;; Increase steering toward the target as the shot approaches.
+   (unknown-3    3)  ;; TODO: name
+   (single-hit   4)
+   (first-person 5)
+   (billy-game   6)
+   (racer        7)
+   (flut         8))
+  :bit-list #t
+  :type uint64)
+
+(defenum projectile-mode
+  ((yellow 1)
+   (blue   2))
+  :type int32)
+
+(deftype projectile (process-drawable)
+  ((base-trans      vector :inline #t :print-as vector)
+   (target          vector :inline #t :print-as vector)
+   (target-base     vector :inline #t :print-as vector)
+   (parent-base     vector :inline #t :print-as vector)
+   (parent-quat     quaternion :inline #t :print-as vector)
+   (base-vector     vector :inline #t :print-as vector)
+   (timeout         time-frame)
+   (options         projectile-options)
+   (last-target     handle)
+   (notify-handle   handle)
+   (max-speed       float)
+   (max-turn        float)
+   (old-dist        float 16)
+   (old-dist-count  int32)
+   (hits            int32)
+   (max-hits        int32)
+   (tween           float)
+   (attack-mode     symbol)
+   (update-velocity (function projectile none))
+   (counter         int32)
+   (target-count    int32)
+   (sound-id        sound-id))
+  (:documentation "Motion, targeting and collision state shared by projectile processes.")
+  (:state-methods
+    projectile-die
+    projectile-dissipate
+    projectile-impact
+    projectile-moving)
+  (:methods
+    (defmethod update-projectile-effects! ((this _type_)) none)
+    (defmethod go-moving! ((this _type_)) none)
+    (defmethod init-projectile-collision! ((this _type_)) none)
+    (defmethod init-projectile-settings! ((this _type_)) none)
+    (defmethod update-target! ((this _type_)) none)))
+
+(deftype projectile-yellow (projectile)
+  ((mode  projectile-mode)
+   (angle float))
+  (:documentation "Yellow eco projectile."))
+
+(deftype projectile-blue (projectile)
+  ((mode      projectile-mode)
+   (joint-num int32))
+  (:documentation "Blue eco projectile."))

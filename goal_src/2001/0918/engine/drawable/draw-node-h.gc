@@ -13,8 +13,7 @@
    "bounding-volume-hierarchy node, pointing to an inline array of children."))
 
 (deftype drawable-inline-array-node (drawable-inline-array)
-  ((data draw-node 1 :inline #t)
-   (pad  uint32))
+  ((data draw-node 1 :inline #t))
   (:inspector #f)
   (:documentation "Nodes at one depth in the tree."))
 

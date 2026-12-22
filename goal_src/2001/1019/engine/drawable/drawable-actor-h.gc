@@ -8,8 +8,7 @@
   (:documentation "top-level tree containing drawable-actors."))
 
 (deftype drawable-inline-array-actor (drawable-inline-array)
-  ((data drawable-actor 1 :inline #t)
-   (pad  uint32))
+  ((data drawable-actor 1 :inline #t))
   (:inspector #f)
   (:documentation "inline storage of drawable-actor."))
 

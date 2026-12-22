@@ -6,6 +6,14 @@
 (deftype-extern merc-eye-anim-block structure)
 (deftype-extern res-lump)
 
+(define-extern process-drawable-art-error state)
+
+(defmacro check-process-allocation (obj)
+  "Enter the art error state and return null if the process ran out of memory."
+  `(when (zero? ,obj)
+     (go process-drawable-art-error "memory")
+     (return (the ,(current-method-type) 0))))
+
 (deftype joint-anim (basic)
   ((name   string)
    (number int16)

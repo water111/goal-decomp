@@ -114,8 +114,7 @@
    (reserve-buffer-count int32)
    (active-stream        string)
    (preload-stream       spool-anim :inline #t)
-   (last-preload-stream  spool-anim :inline #t)
-   (end-pad              uint32 :print-as nothing))
+   (last-preload-stream  spool-anim :inline #t))
   (:documentation "Pick which animation requests get the two streaming buffers.")
   (:methods
     (defmethod new ((allocation symbol) (type-to-make type)) _type_)

@@ -253,6 +253,10 @@
   ((r float :overlay-at w))
   (:documentation "sphere as x, y, z origin + radius in w."))
 
+(defmacro static-spherem (x y z radius)
+  "Construct a sphere from a center and radius in meters."
+  `(new 'static 'sphere :x (meters ,x) :y (meters ,y) :z (meters ,z) :w (meters ,radius)))
+
 (deftype isphere (vec4s)
   (:documentation "sphere with int32 x, y, z, radius, packed into a uint128."))
 

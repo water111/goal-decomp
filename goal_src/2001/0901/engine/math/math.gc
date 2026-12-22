@@ -70,6 +70,7 @@
 
 (defun lerp ((y0 float) (y1 float) (x float))
   "Linearly interpolate from y0 to y1 by the unclamped x."
+  (declare (allow-inline))
   (+ y0 (* x (- y1 y0))))
 
 (defun lerp-scale ((y0 float) (y1 float) (x float) (x0 float) (x1 float))

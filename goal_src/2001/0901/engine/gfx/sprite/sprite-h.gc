@@ -1,0 +1,81 @@
+(defenum sprite-matrix-mode
+  (camera
+   screen)
+  :type int32)
+
+(deftype sprite-vec-data-2d (structure)
+  ((x-y-z-sx    vector :inline #t)
+   (flag-rot-sy vector :inline #t)
+   (r-g-b-a     vector :inline #t)
+   (x           float :overlay-at (-> x-y-z-sx x))
+   (y           float :overlay-at (-> x-y-z-sx y))
+   (z           float :overlay-at (-> x-y-z-sx z))
+   (sx          float :overlay-at (-> x-y-z-sx w))
+   (sy          float :overlay-at (-> flag-rot-sy w))
+   (rot         float :overlay-at (-> flag-rot-sy z))
+   (flag        int32 :overlay-at (-> flag-rot-sy x))
+   (matrix      sprite-matrix-mode :overlay-at (-> flag-rot-sy y))
+   (warp-turns  int32 :overlay-at (-> flag-rot-sy x))
+   (r           float :overlay-at (-> r-g-b-a x))
+   (g           float :overlay-at (-> r-g-b-a y))
+   (b           float :overlay-at (-> r-g-b-a z))
+   (a           float :overlay-at (-> r-g-b-a w))
+   (trans       vector3s :inline #t :overlay-at (-> x-y-z-sx x))
+   (color       rgbaf :inline #t :overlay-at (-> r-g-b-a x))
+   (data        uint128 1 :overlay-at (-> x-y-z-sx quad))
+   (data64      uint64 6 :overlay-at (-> x-y-z-sx x)))
+  (:documentation
+   "data uploaded to the VU1 sprite renderer per sprite. contains position, scale, color,
+    and flags. The 2D sprites always face the camera and rotation controls their
+    rotation along the camera view direction."))
+
+(deftype sprite-array-2d (basic)
+  ((num-sprites int32 2)
+   (num-valid   int32 2)
+   (vec-data    (inline-array sprite-vec-data-2d) :print-as hex)
+   (adgif-data  (inline-array adgif-shader) :print-as hex)
+   (pad         uint128 4)
+   (data        uint128 1))
+  (:documentation
+   "Array of data uploaded to VU1 for 2d sprites vec-data holds one sprite-vec-data-2d per
+    sprite adgif-data holds one adgif-shader (texture/blending settings) per sprite. There
+    are two groups: camera and screen.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (group-0-size int) (group-1-size int)) _type_)))
+
+(deftype sprite-vec-data-3d (structure)
+  ((x-y-z-sx    vector :inline #t)
+   (qx-qy-qz-sy vector :inline #t)
+   (r-g-b-a     vector :inline #t)
+   (x           float :overlay-at (-> x-y-z-sx x))
+   (y           float :overlay-at (-> x-y-z-sx y))
+   (z           float :overlay-at (-> x-y-z-sx z))
+   (sx          float :overlay-at (-> x-y-z-sx w))
+   (sy          float :overlay-at (-> qx-qy-qz-sy w))
+   (qx          float :overlay-at (-> qx-qy-qz-sy x))
+   (qy          float :overlay-at (-> qx-qy-qz-sy y))
+   (qz          float :overlay-at (-> qx-qy-qz-sy z))
+   (r           float :overlay-at (-> r-g-b-a x))
+   (g           float :overlay-at (-> r-g-b-a y))
+   (b           float :overlay-at (-> r-g-b-a z))
+   (a           float :overlay-at (-> r-g-b-a w))
+   (trans       vector3s :inline #t :overlay-at (-> x-y-z-sx x))
+   (rot         vector3s :inline #t :overlay-at (-> qx-qy-qz-sy x))
+   (color       rgbaf :inline #t :overlay-at (-> r-g-b-a x))
+   (data        uint128 1 :overlay-at (-> x-y-z-sx quad)))
+  (:documentation
+   "data uploaded to the VU1 sprite renderer per sprite. contains position, scale, color,
+    flags, and orientation. orientation is a quaternion. By convention, sprite quaternions
+    always have +w, so the w can be recovered from sqrt(1 - x^2 - y^2 - z^2)"))
+
+(deftype sprite-array-3d (basic)
+  ((num-sprites int32 2)
+   (num-valid   int32 2)
+   (vec-data    (inline-array sprite-vec-data-3d) :print-as hex)
+   (adgif-data  (inline-array adgif-shader) :print-as hex)
+   (data        uint128 1))
+  (:documentation
+   "Array of data uploaded to VU1 for 3d sprites. There are two groups, but only the first
+    is used. (doing screen-space 3d sprites was never needed)")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (group-0-size int) (group-1-size int)) _type_)))

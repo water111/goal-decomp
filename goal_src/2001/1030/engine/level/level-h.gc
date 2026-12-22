@@ -160,8 +160,7 @@
    (data             level 3 :inline #t :overlay-at level)
    (level0           level :inline #t :overlay-at (-> level 0) :print-as level)
    (level1           level :inline #t :overlay-at (-> level 1) :print-as level)
-   (level-default    level :inline #t :overlay-at (-> level 2) :print-as level)
-   (pad              uint32 :print-as nothing)) ;; MATCH
+   (level-default    level :inline #t :overlay-at (-> level 2) :print-as level))
   (:allow-array-access #t)
   (:documentation "Manage the two gameplay levels and the default level.")
   (:methods

@@ -254,12 +254,18 @@ impl FileCompiler<'_> {
             if address { c.address_arg(arg) } else { c.math_arg(arg, mode) }
         };
 
-        // Keep a constant displacement or scale as part of the address.
         if let Some(n) = result.integer() {
             match (op, i32::try_from(n)) {
                 (MathOp::Add, Ok(_)) => {
                     let rhs = right(self)?;
-                    return Ok(Val::new(rhs.ty, rhs.displaced(n)));
+                    let ty = rhs.ty;
+                    // &+ extends the address. Integer + starts a new sum.
+                    let sum = if address {
+                        rhs.displaced(n)
+                    } else {
+                        ValKind::Sum { terms: vec![rhs], constant: Some(n) }
+                    };
+                    return Ok(Val::new(ty, sum));
                 }
                 (MathOp::Mul, Ok(scale)) => {
                     let rhs = right(self)?;

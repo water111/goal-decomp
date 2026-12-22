@@ -461,7 +461,7 @@
   `(/ (the uint (min (the int (-> ,segment size)) (+ ,size 4095))) 4096))
 
 (defun upload-vram-pages ((pool texture-pool) (segment texture-pool-segment)
-                          (page texture-page) (mode texture-upload-mode) (bucket bucket-id))
+                          (page texture-page) (mode texture-upload-mode) (bucket vu1-bucket))
   "Upload runs of missing chunks and return the number of bytes sent."
   (let ((total 0))
     (with-dma-buffer-add-bucket ((buf (-> (calc-frame *display*) global-buf)) bucket)
@@ -521,7 +521,7 @@
   (none))
 
 (defun upload-vram-pages-pris ((pool texture-pool) (segment texture-pool-segment)
-                               (page texture-page) (bucket bucket-id) (mask int))
+                               (page texture-page) (bucket vu1-bucket) (mask int))
   "Upload only the chunks selected by mask."
   (let ((total 0))
     (with-dma-buffer-add-bucket ((buf (-> (calc-frame *display*) global-buf)) bucket)
@@ -751,7 +751,7 @@
   "Queue uploads for one kind of level texture, based on the nearest visible object."
   (when (= tex-page-kind (tpage-kind tfrag))
     (let ((tfrag-page (-> lev tfrag-page))
-          (tfrag-bucket (if (zero? (-> lev index)) (bucket-id tfrag-tex0) (bucket-id tfrag-tex1)))
+          (tfrag-bucket (if (zero? (-> lev index)) (vu1-bucket tfrag-tex0) (vu1-bucket tfrag-tex1)))
           (distance (min (min (-> lev closest-tfrag)
                               (if (and (< 0.0 (-> lev level-distance))
                                        (< (+ (meters 100) (-> lev level-distance)) (-> lev closest-tie)))
@@ -778,7 +778,7 @@
   (when (= tex-page-kind (tpage-kind pris))
     (let ((pris-page (-> lev pris-page)))
       (when (and pris-page (nonzero? pris-page))
-        (let ((pris-bucket (if (zero? (-> lev index)) (bucket-id merc-pris0) (bucket-id merc-pris1))))
+        (let ((pris-bucket (if (zero? (-> lev index)) (vu1-bucket merc-pris0) (vu1-bucket merc-pris1))))
           (set! (-> lev upload-size (tpage-kind pris))
                 (upload-vram-pages-pris this (-> this segment-common) pris-page pris-bucket
                                         (-> lev texture-mask 7)))))))
@@ -786,7 +786,7 @@
     (let ((shrub-page (-> lev shrub-page))
           (shrub-closest (-> lev closest-shrub)))
       (when (and shrub-page (nonzero? shrub-page))
-        (let ((shrub-bucket (if (zero? (-> lev index)) (bucket-id shrub-tex0) (bucket-id shrub-tex1)))
+        (let ((shrub-bucket (if (zero? (-> lev index)) (vu1-bucket shrub-tex0) (vu1-bucket shrub-tex1)))
               (shrub-mode (cond
                             ((= (meters 999999) shrub-closest) (texture-upload-mode skip))
                             ((< (meters 25) shrub-closest) (texture-upload-mode segment-0))
@@ -798,7 +798,7 @@
     (let ((alpha-page (-> lev alpha-page))
           (alpha-closest (-> lev closest-alpha)))
       (when (and alpha-page (nonzero? alpha-page))
-        (let ((alpha-bucket (if (zero? (-> lev index)) (bucket-id alpha-tex0) (bucket-id alpha-tex1)))
+        (let ((alpha-bucket (if (zero? (-> lev index)) (vu1-bucket alpha-tex0) (vu1-bucket alpha-tex1)))
               (alpha-mode (cond
                             ((< (meters 85) alpha-closest) (texture-upload-mode segment-0))
                             ((< (meters 40) alpha-closest) (texture-upload-mode common))
@@ -808,7 +808,7 @@
   (when (= tex-page-kind (tpage-kind water))
     (let ((water-page (-> lev water-page)))
       (when (and water-page (nonzero? water-page))
-        (let ((water-bucket (if (zero? (-> lev index)) (bucket-id merc-water0) (bucket-id merc-water1))))
+        (let ((water-bucket (if (zero? (-> lev index)) (vu1-bucket merc-water0) (vu1-bucket merc-water1))))
           (set! (-> lev upload-size (tpage-kind water))
                 (upload-vram-pages-pris this (-> this segment-common) water-page water-bucket
                                         (-> lev texture-mask 8)))))))
@@ -820,11 +820,11 @@
     (let ((page (-> this common-page i)))
       (when (and (nonzero? page) (logtest? (-> this common-page-mask) (ash 1 i)))
         (upload-vram-pages this (-> this segment-common) page
-                           (texture-upload-mode common) (bucket-id common-page-tex))
+                           (texture-upload-mode common) (vu1-bucket common-page-tex))
         (return #f)))))
 
 (defmacro texture-bucket-irq (bucket)
-  `(with-dma-buffer-add-bucket ((buf (-> (calc-frame *display*) global-buf)) (bucket-id ,bucket))
+  `(with-dma-buffer-add-bucket ((buf (-> (calc-frame *display*) global-buf)) (vu1-bucket ,bucket))
      (dma-buffer-add-cnt-vif2 buf 0 (new 'static 'vif-tag) (new 'static 'vif-tag :irq 1))))
 
 (defmethod add-irq-to-tex-buckets! ((this level))

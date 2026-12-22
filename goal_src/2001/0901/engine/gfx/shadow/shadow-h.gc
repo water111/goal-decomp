@@ -1,0 +1,27 @@
+(deftype fake-shadow (structure)
+  ((px    float)
+   (py    float)
+   (pz    float)
+   (scale float)
+   (qx    float)
+   (qy    float)
+   (qz    float)
+   (flags int32))
+  (:pad-inline-arrays #f)
+  (:documentation "Fake shadow record: location, orientation, and size."))
+
+(deftype fake-shadow-buffer (basic)
+  ((num-shadows int32)
+   (data        fake-shadow 32 :inline #t))
+  (:documentation
+   "Double-buffered fake shadows. It doesn't seem like this is needed at all, since
+    sprite.gc ends up copying these into the DMA buffer directly, this may be a leftover
+    from an earlier rendering implementation."))
+
+(define *fake-shadow-buffer-1* (new 'global 'fake-shadow-buffer))
+
+(define *fake-shadow-buffer-2* (new 'global 'fake-shadow-buffer))
+
+(define *fake-shadow-buffer* *fake-shadow-buffer-1*)
+
+(none)

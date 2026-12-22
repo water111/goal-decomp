@@ -682,6 +682,10 @@ impl PcReg {
     pub const COUNT: usize = 2;
     pub const NAMES: &'static [&'static str] = &["PCR0", "PCR1"];
 
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::NAMES.iter().position(|&n| n == name).map(|i| Self(i as u8))
+    }
+
     pub fn from_index(idx: usize) -> Result<PcReg, String> {
         if idx < Self::COUNT {
             Ok(PcReg(idx as u8))
@@ -2672,6 +2676,9 @@ impl OperandInfo {
             }
             (OperandKind::Register { kind: RegKind::Fpr, .. }, Operand::Register(Register::Fpr(r))) => {
                 u32::from(r.index())
+            }
+            (OperandKind::Register { kind: RegKind::Pc, .. }, Operand::Register(Register::Pc(r))) => {
+                u32::from(r.0)
             }
             (OperandKind::Register { kind: RegKind::Cop0, .. }, Operand::Register(Register::Cop0(r))) => {
                 u32::from(r.0)

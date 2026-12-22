@@ -74,6 +74,20 @@ impl MathMode {
     }
 }
 
+struct BoundArg {
+    form: Object,
+    method_default: bool,
+}
+
+impl BoundArg {
+    fn explicit(form: Object) -> Self {
+        Self {
+            form,
+            method_default: false,
+        }
+    }
+}
+
 // Short-circuit forms forward ordinary values, branch on unary tests,
 // and materialize binary comparisons as GOAL booleans.
 enum Test {
@@ -273,7 +287,7 @@ impl<'a> FileCompiler<'a> {
         })
     }
 
-    fn quoted_symbol(&self, form: Object) -> Option<SymId> {
+    pub(crate) fn quoted_symbol(&self, form: Object) -> Option<SymId> {
         let [op, value] = it(form).collect_exact(&self.goos.heap).ok()?;
         if op.symi_e().ok()? == sym!("quote") {
             value.symi_e().ok()
@@ -761,6 +775,7 @@ impl<'a> FileCompiler<'a> {
         if name == sym!("array")
             && let Some(element) = args.next()
         {
+            let element = element.form;
             let content = match self.quoted_symbol(element) {
                 Some(id) => self.global(id, element.span_e()?)?,
                 None => self.compile_form(element, false)?,
@@ -918,19 +933,21 @@ impl<'a> FileCompiler<'a> {
         mut args: ListIterator,
         implicit: usize,
         form: Object,
-    ) -> Result<Vec<Object>, Error> {
-        let keywords = match &target.kind {
-            ValKind::Global(name) => {
-                let Some(f) = self.defs.try_lookup_function(*name, form.span_e()?) else {
-                    return args.collect_vec(&self.goos.heap);
-                };
-                &f.keywords
-            }
+    ) -> Result<Vec<BoundArg>, Error> {
+        let keywords: &[KeywordParam] = match &target.kind {
+            ValKind::Global(name) => self
+                .defs
+                .try_lookup_function(*name, form.span_e()?)
+                .map_or(&[], |f| f.keywords.as_slice()),
             ValKind::Method(_, keywords) => keywords,
-            _ => return args.collect_vec(&self.goos.heap),
+            _ => &[],
         };
         if keywords.is_empty() {
-            return args.collect_vec(&self.goos.heap);
+            let mut forms = Vec::new();
+            while let Some(arg) = args.next(&self.goos.heap) {
+                forms.push(BoundArg::explicit(arg?));
+            }
+            return Ok(forms);
         }
 
         // Exclude the return type and any arguments already supplied by method dispatch.
@@ -956,7 +973,7 @@ impl<'a> FileCompiler<'a> {
                 }
                 supplied[i] = value;
             } else if forms.len() < plain {
-                forms.push(arg);
+                forms.push(BoundArg::explicit(arg));
             } else {
                 return Err(arg.err(format!("expected {plain} positional arguments")));
             }
@@ -966,14 +983,17 @@ impl<'a> FileCompiler<'a> {
                 form.err(format!("expected {plain} positional arguments, got {}", forms.len()))
             );
         }
-        for (key, value) in keywords.iter().zip(supplied) {
-            let Some(value) = value.or(key.default_value) else {
+        for (key, supplied) in keywords.iter().zip(supplied) {
+            let Some(value) = supplied.or(key.default_value) else {
                 return Err(form.err(format!(
                     "missing keyword argument :{}",
                     key.name.to_string(&self.goos.st)
                 )));
             };
-            forms.push(value);
+            forms.push(BoundArg {
+                form: value,
+                method_default: supplied.is_none() && matches!(target.kind, ValKind::Method(..)),
+            });
         }
         Ok(forms)
     }
@@ -1024,13 +1044,20 @@ impl<'a> FileCompiler<'a> {
         &mut self,
         func: (VRegId, TypeSpecId),
         mut values: Vec<VRegId>,
-        args: impl IntoIterator<Item = Object>,
+        args: impl IntoIterator<Item = BoundArg>,
         form: Object,
         statement_position: bool,
     ) -> Result<Val, Error> {
         for arg in args {
-            let value = self.compile_form(arg, false)?;
-            values.push(self.call_arg(func.1, values.len(), value, arg, form)?);
+            // BUG: GOAL appears to load literal boolean method defaults as globals.
+            let value = if arg.method_default
+                && let Ok(name @ (sym!("#f") | sym!("#t"))) = arg.form.symi_e()
+            {
+                self.simple_val("symbol", ValKind::Global(name))
+            } else {
+                self.compile_form(arg.form, false)?
+            };
+            values.push(self.call_arg(func.1, values.len(), value, arg.form, form)?);
         }
         self.call(func, &values, form, statement_position)
     }
@@ -1522,11 +1549,19 @@ impl<'a> FileCompiler<'a> {
             field.offset += outer.offset;
             base = *parent;
         }
-        if self.memory_layout(base.ty)?.size() > 8 {
-            return Err(form.err("128-bit field assignment is not implemented"));
+        let wide = self.memory_layout(base.ty)?.size() == 16;
+        let high = field.offset >= 64;
+        field.offset %= 64;
+        if field.offset + field.size > 64 {
+            return Err(form.err("bit-field crosses a 64-bit boundary"));
         }
         // Preserve the other bits before evaluating the right hand side.
-        let old = self.to_vreg(&base, RegKind::Gpr, form)?;
+        let (original, _) = self.copy_to_gpr(&base, form)?;
+        let old = if high {
+            self.gpr_op(Opcode::Pcpyud, [VReg(original), gpr(Gpr::R0)], form)?
+        } else {
+            original
+        };
         let mask = (u64::MAX >> (64 - field.size)) << field.offset;
         let clear = self.new_integer(!mask as i64, form)?;
         let kept = self.gpr_op(Opcode::And, [VReg(old), VReg(clear)], form)?;
@@ -1542,6 +1577,14 @@ impl<'a> FileCompiler<'a> {
                 let bits = self.place_bits(src, &field, form)?;
                 self.gpr_op(Opcode::Or, [VReg(kept), VReg(bits)], form)?
             }
+        };
+        let updated = if high {
+            self.gpr_op(Opcode::Pcpyld, [VReg(updated), VReg(original)], form)?
+        } else if wide {
+            let upper = self.gpr_op(Opcode::Pcpyud, [VReg(original), gpr(Gpr::R0)], form)?;
+            self.gpr_op(Opcode::Pcpyld, [VReg(upper), VReg(updated)], form)?
+        } else {
+            updated
         };
         // GOALENV: setting a field returns the entire bit-field object.
         let ty = base.ty;
@@ -1564,8 +1607,9 @@ impl<'a> FileCompiler<'a> {
                 Ok(result)
             }
             ValKind::Stack { slot, element } => {
-                let addr = self.slot_address(slot, element);
-                self.store_memory(addr, element, value, form)
+                let (op, src) = self.store_source(slot.layout, value, form)?;
+                self.emit(slot.access(op, src.clone()), form)?;
+                Ok(Val::in_reg(self.register_type(element), src))
             }
             ValKind::Deref { addr, element } => self.store_memory(*addr, element, value, form),
             _ => unreachable!(),
@@ -1579,6 +1623,24 @@ impl<'a> FileCompiler<'a> {
         }
     }
 
+    fn store_source(
+        &mut self,
+        layout: MemoryLayout,
+        value: Val,
+        form: Object,
+    ) -> Result<(Opcode, IrReg), Error> {
+        if layout.size() == 16 {
+            self.quad_store_source(value, form)
+        } else if layout == MemoryLayout::Float && matches!(value.kind, ValKind::Constant(_)) {
+            let dst = IrReg::VReg(self.new_reg(RegKind::Fpr));
+            self.move_to(dst.clone(), &value, MovePolicy::Coalesce, form)?;
+            Ok((Opcode::Swc1, dst))
+        } else {
+            let op = layout.store_op().map_err(|e| form.err(e))?;
+            Ok((op, self.to_reg_of(&value, layout.reg_kind(), form)?))
+        }
+    }
+
     fn store_memory(
         &mut self,
         addr: Val,
@@ -1587,16 +1649,7 @@ impl<'a> FileCompiler<'a> {
         form: Object,
     ) -> Result<Val, Error> {
         let layout = self.memory_layout(ty)?;
-        let (op, src) = if layout.size() == 16 {
-            self.quad_store_source(value, form)?
-        } else if layout == MemoryLayout::Float && matches!(value.kind, ValKind::Constant(_)) {
-            let dst = IrReg::VReg(self.new_reg(RegKind::Fpr));
-            self.move_to(dst.clone(), &value, MovePolicy::Coalesce, form)?;
-            (Opcode::Swc1, dst)
-        } else {
-            let op = layout.store_op().map_err(|e| form.err(e))?;
-            (op, self.to_reg_of(&value, layout.reg_kind(), form)?)
-        };
+        let (op, src) = self.store_source(layout, value, form)?;
         let (base, offset) = self.memory_address(&addr, Access::Store, form)?;
         let offset = imm(Immediate::AddrOffsetI16(offset));
         self.asm(op, [src.clone().operand(), offset, base.operand()], form)?;
@@ -1830,6 +1883,9 @@ impl<'a> FileCompiler<'a> {
         let offset = field.offset % 64;
         if offset + field.size > 64 {
             return Err(form.err("bit-field crosses a 64-bit boundary"));
+        }
+        if field.offset == 64 && field.size == 32 && self.value_type(field.ty)?.is_none() {
+            return self.gpr_op(Opcode::Pextuw, [gpr(Gpr::R0), VReg(src)], form);
         }
         if field.offset >= 64 {
             src = self.gpr_op(Opcode::Pcpyud, [VReg(src), gpr(Gpr::R0)], form)?;
@@ -2336,6 +2392,7 @@ impl<'a> FileCompiler<'a> {
             }
         }
         let declarations = self.declarations(&mut args, segment)?;
+        let asm = declarations.asm_func;
         let lambda = Lambda {
             declarations,
             name: Some(method),
@@ -2358,8 +2415,9 @@ impl<'a> FileCompiler<'a> {
         let uint = self.ty("uint");
         let result = self.register_type(result);
         let integer_return = (ret == int && result == uint) || (ret == uint && result == int);
-        // A method declared none may leave an unused value in v0.
-        if self.specs.get(ret).base != sym!("none")
+        // Assembly supplies its own return value. Methods returning none may leave v0 unused.
+        if !asm
+            && self.specs.get(ret).base != sym!("none")
             && !integer_return
             && !self.typespec_matches(ret, result)?
         {
@@ -2519,18 +2577,18 @@ impl<'a> FileCompiler<'a> {
     fn slot_address(&mut self, slot: StackSlot, element: TypeSpecId) -> Val {
         let pointer = self.specs.intern(sym!("pointer"), &[element], None);
         let sp = Val::new(pointer, ValKind::Hreg(gprr(Gpr::SP)));
-        Val::new(pointer, sp.displaced(slot.offset.into()))
+        Val::new(pointer, sp.displaced(self.current.function.stack_offset(slot).into()))
     }
 
-    fn bind_stack(&mut self, ty: TypeSpecId, value: Val, form: Object) -> Result<Binding, Error> {
+    fn bind_stack(&mut self, ty: TypeSpecId, value: Val, form: Object) -> Result<StackSlot, Error> {
         if self.specs.get(ty).base == sym!("none") {
             return Err(form.err("none cannot be stored on the stack"));
         }
         let layout = self.memory_layout(ty)?;
-        let slot = self.current.function.stack_slot(layout).map_err(|e| form.err(e))?;
-        let addr = self.slot_address(slot, ty);
-        self.store_memory(addr, ty, value, form)?;
-        Ok(Binding::Stack(slot))
+        let slot = self.current.function.new_stack_slot(layout);
+        let dest = Val::new(ty, ValKind::Stack { slot, element: ty });
+        self.store_place(dest, value, form)?;
+        Ok(slot)
     }
 
     fn copy_parameter(&mut self, value: Val, arg: Object) -> Result<(VRegId, TypeSpecId), Error> {
@@ -2556,7 +2614,7 @@ impl<'a> FileCompiler<'a> {
         if decl.asm_func || decl.interrupt || decl.no_gp {
             return Err(form.err("unexpected function declaration in let"));
         }
-        let stack = decl.stack_reg;
+        let mut slots = Vec::new();
         let mut scope = Scope::new();
         for (i, (name, ty)) in lambda.params.all.into_iter().enumerate() {
             let arg = args.next_e(&self.goos.heap)?;
@@ -2566,8 +2624,10 @@ impl<'a> FileCompiler<'a> {
                 None => value,
             };
             let ty = ty.unwrap_or(value.ty);
-            let binding = if stack {
-                self.bind_stack(ty, value, arg)?
+            let binding = if decl.stack_reg {
+                let slot = self.bind_stack(ty, value, arg)?;
+                slots.push(slot);
+                Binding::Stack(slot)
             } else {
                 let (dst, _) = self.copy_parameter(value, arg)?;
                 Binding::Register(IrReg::VReg(dst))
@@ -2575,6 +2635,10 @@ impl<'a> FileCompiler<'a> {
             scope.insert(name, (binding, ty));
         }
         args.ended_e()?;
+        // The let bindings follow all stack objects allocated by their initializers.
+        for slot in slots {
+            self.current.function.place_stack_slot(slot).map_err(|e| form.err(e))?;
+        }
         self.current.scopes.push(scope);
         let result = self.compile_body(lambda.body, false);
         self.current.scopes.pop();

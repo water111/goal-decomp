@@ -34,6 +34,7 @@ pub(crate) struct FieldLayout {
     pub size: u32,
     pub align: u8,
     pub stride: u32,
+    tag_offset: u8,
 }
 
 impl FieldLayout {
@@ -42,6 +43,7 @@ impl FieldLayout {
             size: size.into(),
             align: size,
             stride: size.into(),
+            tag_offset: 0,
         }
     }
 
@@ -333,11 +335,12 @@ impl FileCompiler<'_> {
         let mut method = vec![inspect, params];
 
         let basic = matches!(&ty.kind, TypeKind::Structure(s) if s.tag_offset == BASIC_TAG_OFFSET);
-        // Process subclasses delegate inherited fields to the parent's inspector.
+        // Processes with a zero heap base print the full list of fields.
         let parent = ty.parent.and_then(|id| self.defs.try_lookup_type(id, name.span));
         let (inherited, indent) = if let Some(parent) = parent
             && let TypeKind::Structure(s) = &parent.kind
             && s.process_size.is_some()
+            && ty.heap_base != 0
         {
             let lookup = heap.alloc_list(&[symbol(sym!("method")), symbol(parent.name), inspect], at);
             method.push(heap.alloc_list(&[lookup, this], at));
@@ -425,16 +428,30 @@ impl FileCompiler<'_> {
         name: Object,
     ) -> Result<(), Error> {
         if let TypeKind::Structure(s) = &mut ty.kind {
+            // BUG: GOAL computes size from tagged field addresses. An inline basic
+            // at the start reduces the size by four bytes, one at the end adds four.
+            let mut start = u32::MAX;
+            let mut end = 0;
             let mut natural = 1;
-            if !opts.align_inline || !opts.pad_inline_arrays {
-                for field in &s.fields {
-                    let align = match field.align_override {
-                        Some(align) => align,
-                        None => self.field_layout(field.ty, field.inline, name)?.align,
-                    };
-                    natural = natural.max(align);
-                }
+            for field in &s.fields {
+                let layout = self.field_layout(field.ty, field.inline, name)?;
+                natural = natural.max(field.align_override.unwrap_or(layout.align));
+
+                let size = layout.storage_size(field.array, name)?;
+                let address = field
+                    .offset
+                    .checked_add(layout.tag_offset.into())
+                    .ok_or_else(|| name.err("field address overflow"))?;
+                let limit = address
+                    .checked_add(size)
+                    .ok_or_else(|| name.err("field end overflow"))?;
+                start = start.min(address);
+                end = end.max(limit);
             }
+            if !s.fields.is_empty() {
+                s.size = end - start;
+            }
+
             s.align = if !opts.align_inline {
                 natural
             } else if !opts.pad_inline_arrays {
@@ -701,7 +718,15 @@ impl FileCompiler<'_> {
                     }
                     opts.align = Some((bits / 8) as u8);
                 }
-                sym!(":print-as") => opts.print_as = Some(val.symi_e()?),
+                sym!(":print-as") => {
+                    // The format directive preserves a leading quote on the type name.
+                    opts.print_as = Some(if let Some(name) = self.quoted_symbol(val) {
+                        let text = format!("'{}", self.goos.st.lookup(name));
+                        self.goos.st.intern(&text)
+                    } else {
+                        val.symi_e()?
+                    });
+                }
                 sym!(":accessor") | sym!(":private") => (), // TODO: accessors
                 _ => return Err(opt.err("unknown field option")),
             }
@@ -732,6 +757,7 @@ impl FileCompiler<'_> {
                 size: s.size,
                 align: s.align,
                 stride: s.array_stride,
+                tag_offset: s.tag_offset,
             });
         }
 
@@ -762,19 +788,23 @@ impl FileCompiler<'_> {
             if opts.array == Some(Array::Dynamic) {
                 s.dynamic = true;
             }
-            let existing = s.fields.iter().position(|f| f.name == name);
-            let offset = if opts.replace {
-                let i = existing
-                    .filter(|&i| i < inherited)
+            // Repeated names occupy separate slots. Lookup finds the first one.
+            let replacement = if opts.replace {
+                let i = s.fields[..inherited]
+                    .iter()
+                    .position(|f| f.name == name)
                     .ok_or_else(|| form.err("no inherited field to replace"))?;
                 let old = &s.fields[i];
                 let old_layout = self.field_layout(old.ty, old.inline, form)?;
                 if old_layout.storage_size(old.array, form)? != size {
                     return Err(form.err("replacement changes the field size"));
                 }
+                Some(i)
+            } else {
+                None
+            };
+            let offset = if let Some(i) = replacement {
                 s.fields[i].offset
-            } else if existing.is_some() {
-                return Err(form.err("duplicate field"));
             } else if let Some(spec) = opts.overlay {
                 self.overlay(s, spec)?
             } else if let Some(offset) = opts.offset {
@@ -790,7 +820,6 @@ impl FileCompiler<'_> {
             if !opts.replace && opts.overlay.is_none() {
                 cursor = cursor.max(end);
             }
-            s.size = s.size.max(end);
             if let Some(val) = opts.assert_offset {
                 self.check_assertion(val, offset.into(), sym!(":offset-assert"))?;
             }
@@ -803,7 +832,7 @@ impl FileCompiler<'_> {
                 inline: opts.inline,
                 array: opts.array,
             };
-            if let Some(i) = existing {
+            if let Some(i) = replacement {
                 s.fields[i] = field;
             } else {
                 s.fields.push(field);

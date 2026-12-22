@@ -1,0 +1,153 @@
+(defenum progress-screen
+  ((invalid -1)
+   (fuel-cell 0)
+   (money 1)
+   (buzzer 2)
+   (settings 3)
+   (game-settings 4)
+   (graphic-settings 5)
+   (sound-settings 6)
+   (memcard-no-space 7)
+   (memcard-not-inserted 8)
+   (memcard-not-formatted 9)
+   (memcard-format 10)
+   (memcard-data-exists 11)
+   (memcard-loading 12)
+   (memcard-saving 13)
+   (memcard-formatting 14)
+   (memcard-creating 15)
+   (load-game 16)
+   (save-game 17)
+   (save-game-title 18)
+   (memcard-insert 19)
+   (memcard-error-loading 20)
+   (memcard-error-saving 21)
+   (memcard-removed 22)
+   (memcard-no-data 23)
+   (memcard-error-formatting 24)
+   (memcard-error-creating 25)
+   (memcard-auto-save-error 26)
+   (title 27)
+   (settings-title 28)
+   (auto-save 29)
+   (pal-change-to-60hz 30)
+   (pal-now-60hz 31)
+   (no-disc 32)
+   (bad-disc 33)
+   (quit 34)
+   (max 35))
+  :type int64)
+
+(defenum game-option-type
+  (slider
+   language
+   on-off
+   center-screen
+   aspect-ratio
+   video-mode
+   menu
+   yes-no
+   button)
+  :type uint64)
+
+(deftype count-info (structure)
+  ((money-count  int32)
+   (buzzer-count int32))
+  (:pad-inline-arrays #f)
+  (:documentation "Per-level totals used by the progress and save-file displays."))
+
+(deftype game-count-info (basic)
+  ((length int32)
+   (data   count-info :inline #t 0))
+  (:documentation "Table of per-level collectible totals."))
+
+(deftype task-info-data (basic)
+  ((task-id                  game-task)
+   (task-name                text-id 4)
+   (text-index-when-resolved int32))
+  (:documentation
+   "Task text for each stage of a power-cell objective. The resolved index selects the name
+    shown after completion."))
+
+(deftype level-tasks-info (basic)
+  ((level-name-id     text-id)
+   (text-group-index  int32)
+   (allow-to-display   symbol)
+   (nb-of-tasks       int32)
+   (buzzer-task-index int32)
+   (task-info         task-info-data 8))
+  (:documentation
+   "Tasks displayed for one level. buzzer-task-index identifies the scout-fly task, or -1
+    if the level has none."))
+
+(deftype game-option (basic)
+  ((option-type     game-option-type)
+   (name            text-id)
+   (param1          float)
+   (param2          float)
+   (param3          int32)
+   (value-to-modify pointer :print-as hex)
+   (value-to-read   pointer :print-as hex))
+  (:documentation
+   "One pause-menu choice. option-type determines how the three parameters and
+    value-to-modify are interpreted: choices can edit a value, open another
+    progress-screen, or act as a button."))
+
+(deftype progress (process)
+  ((current-debug-string   int32)
+   (current-debug-language int32)
+   (current-debug-group    int32)
+   (in-out-position        int32)
+   (display-state          progress-screen)
+   (previous-state         progress-screen)
+   (completion-percentage  float)
+   (ready-to-run           basic)
+   (display-next           symbol)
+   (display-previous       symbol)
+   (display-level-index    int32)
+   (next-level-index       int32)
+   (task-index             int32)
+   (option-index           int32)
+   (selected-option        basic)
+   (init-task-index        symbol)
+   (sides-x-scale          float)
+   (sides-y-scale          float)
+   (left-x-offset          int32)
+   (right-x-offset         int32)
+   (aspect-ratio-choice    symbol)
+   (video-mode-choice      symbol)
+   (yes-no-choice          symbol)
+   (card-info              mc-slot-info)
+   (nb-of-icons            int32)
+   (icons                  hud-icon 3)
+   (max-nb-of-particles    int32)
+   (nb-of-particles        int32)
+   (particles              hud-particle 30)
+   (particle-state         int32 30))
+  (:documentation
+   "Owns the pause/progress menu state, transitions, save-card display data, and the HUD
+    icons and particles used to draw each screen.")
+  (:methods
+    (defmethod progress-method-14 ((this _type_)) none)
+    (defmethod progress-method-15 ((this _type_)) none)
+    (defmethod progress-method-16 ((this _type_)) none)
+    (defmethod draw-progress ((this _type_)) none)
+    (defmethod progress-method-18 () none)
+    (defmethod visible? ((this _type_)) symbol)
+    (defmethod hidden? ((this _type_)) symbol)
+    (defmethod adjust-sprites ((this _type_)) none)
+    (defmethod adjust-icons ((this _type_)) none)
+    (defmethod adjust-ratios ((this _type_) (arg1 symbol) (arg2 symbol)) none)
+    (defmethod draw-fuel-cell-screen ((this _type_) (arg1 int)) none)
+    (defmethod draw-money-screen ((this _type_) (arg1 int)) none)
+    (defmethod draw-buzzer-screen ((this _type_) (arg1 int)) none)
+    (defmethod draw-notice-screen ((this _type_)) none)
+    (defmethod draw-options ((this _type_) (arg1 int) (arg2 int) (arg3 float)) none)
+    (defmethod respond-common ((this _type_)) none)
+    (defmethod respond-progress ((this _type_)) none)
+    (defmethod respond-memcard ((this _type_)) none)
+    (defmethod can-go-back? ((this _type_)) symbol)))
+
+(define *progress-process* (the (pointer progress) #f))
+
+(define *progress-last-task-index* 0)

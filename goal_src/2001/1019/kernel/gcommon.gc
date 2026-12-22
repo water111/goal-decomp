@@ -583,7 +583,8 @@
 
 (defmacro align& (address alignment)
   "Round an address up to a power-of-two boundary."
-  `(the pointer (align (the int ,address) ,alignment)))
+  `(the pointer (logand (- ,alignment)
+                        (the int (&+ ,address (- ,alignment 1))))))
 
 (defmacro align16 (x)
   "Round up to the nearest multiple of 16."

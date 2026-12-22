@@ -1,4 +1,4 @@
-(deftype-extern sparticle-launch-control basic)
+(deftype-extern sparticle-launch-control inline-array-class)
 
 (deftype palette-fade-control (structure)
   ((fade       float)
@@ -6,7 +6,7 @@
   (:align-inline #f)
   (:documentation
    "A world-space request to modify one of the eight palette weights. Several actors may
-    submit the same slot; set-fade! keeps the nearest request by comparing actor-dist.
+    submit the same slot. set-fade! keeps the nearest request by comparing actor-dist.
     Level mood code uses trans for distance falloff."))
 
 (deftype palette-fade-controls (basic)
@@ -78,11 +78,7 @@
    (sky               symbol)
    (sun-fade          float))
   (:documentation
-   "Evaluated global presentation state. moods points to the two loaded levels' mood
-    contexts. interp is the desired level blend derived from their distances;
-    current-interp approaches it gradually so a boundary crossing does not pop.
-    active-count counts active levels that supply a sky. The current-* fields and light
-    groups are the final blend consumed by rendering and particles."))
+   "The current state of time-of-day, consumed by renderers."))
 
 (deftype time-of-day-dma (structure)
   ((outa  uint32 256)
@@ -90,10 +86,7 @@
    (banka uint32 256)
    (bankb uint32 256))
   (:documentation
-   "Four one-kilobyte scratchpad banks for palette interpolation. banka and bankb each hold
-    32 colors with eight input samples apiece. The interpolator alternates them while DMA
-    loads the next input page. outa and outb each accumulate as many as 256 completed RGBA
-    colors before DMA writes a batch."))
+   "Four one-kilobyte scratchpad banks for palette interpolation."))
 
 (defenum time-of-day-mode
   (sunrise

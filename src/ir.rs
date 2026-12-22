@@ -166,13 +166,13 @@ impl BranchCondition {
 
 #[derive(Clone, Copy)]
 pub struct StackSlot {
-    pub offset: i16,
+    index: usize,
     pub layout: MemoryLayout,
 }
 
 impl StackSlot {
     pub fn access(self, op: Opcode, reg: IrReg) -> Ir {
-        let offset = imm(ee::Immediate::AddrOffsetI16(self.offset));
+        let offset = AsmOperand::StackOffset(self);
         Ir::Asm(op, [reg.operand(), offset, gpr(Gpr::SP)].into())
     }
 
@@ -192,6 +192,7 @@ pub struct Function {
     pub interrupt: bool,
     pub no_gp: bool,
     pub local_bytes: u32,
+    stack_offsets: Vec<Option<i16>>,
     pub segment: usize,
     pub name: Option<SymId>,
     pub regs: Vec<VRegDef>,
@@ -230,10 +231,22 @@ impl Function {
         Ok((STACK_HEADER_SIZE + start) as i16)
     }
 
-    pub fn stack_slot(&mut self, layout: MemoryLayout) -> Result<StackSlot, &'static str> {
-        let size = u32::from(layout.size());
+    /// Create a slot that IR can reference before its frame offset is known.
+    pub fn new_stack_slot(&mut self, layout: MemoryLayout) -> StackSlot {
+        let index = self.stack_offsets.len();
+        self.stack_offsets.push(None);
+        StackSlot { index, layout }
+    }
+
+    pub fn place_stack_slot(&mut self, slot: StackSlot) -> Result<(), &'static str> {
+        let size = u32::from(slot.layout.size());
         let offset = self.reserve_stack(size, size)?;
-        Ok(StackSlot { offset, layout })
+        self.stack_offsets[slot.index] = Some(offset);
+        Ok(())
+    }
+
+    pub fn stack_offset(&self, slot: StackSlot) -> i16 {
+        self.stack_offsets[slot.index].expect("unplaced stack slot")
     }
 
     pub fn remap_positions(&mut self, positions: &[usize]) {
@@ -266,6 +279,7 @@ impl Function {
 }
 
 pub enum AsmOperand {
+    StackOffset(StackSlot),
     VReg(VRegId),
     Ee(ee::Operand),
 }

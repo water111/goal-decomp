@@ -1,0 +1,169 @@
+;; A level DGO usually ends with a large BSP object. For example, BEA.DGO
+;; ends with beach-vis.go. The loader reads the final object directly into
+;; the level heap, saving a copy from one of the two load buffers.
+;; BSP is binary space partition, which is the data structure used to split
+;; the level into regions with precomputed visibility.
+;;
+;; However the engine, "BSP" often means all the level data referenced by bsp-header,
+;; which refers to a lot more than just the BSP. It contains all static level data.
+;; The level structure in level-h holds the runtime state, including the heap,
+;; draw lists and visibility buffers. When the BSP is linked, relocate sets
+;; level.bsp and bsp-header.level to point to each other.
+
+(deftype-extern entity-camera)
+
+(deftype bsp-node (structure)
+  ((front       int32)
+   (back        int32)
+   (front-flags uint32)
+   (back-flags  uint32)
+   (plane       vector :inline #t))
+  (:documentation
+   "A split in the camera visibility tree. Follow front if the dot product of
+    the camera position and plane.xyz is at least plane.w, otherwise follow back.
+    A positive child is a node pointer. A negative child encodes a leaf index
+    in its low 16 bits. Each side has its own set of flags."))
+
+(deftype bsp-header (drawable)
+  ((info                     file-info :overlay-at id)
+
+   ;; One bit per visibility ID. The all-visible mask includes every ID used
+   ;; by this level, even when the camera can only see part of it.
+   (all-visible-list         (pointer uint16))
+   (visible-list-length      int32) ;; bytes per visibility mask
+
+   ;; The drawable trees contain the background geometry and collision data.
+   ;; Collision triangles store an index into pat so triangles with the same
+   ;; surface properties can share a single entry.
+   (drawable-trees           drawable-tree-array)
+   (pat                      (pointer pat-surface))
+   (pat-length               int32)
+
+   ;; Each level packs textures from multiple art groups into shared pages.
+   ;; The remap table translates an art group's texture IDs to the IDs on
+   ;; those pages. This lets several levels use the same enemy art group.
+   ;; Background geometry already references the level's texture IDs.
+   (texture-remap-table      (pointer uint64))
+   (texture-remap-table-len  int32)
+
+   ;; One texture ID per page. The pages load separately from the BSP.
+   (texture-ids              (pointer texture-id))
+   (texture-page-count       int32)
+   (unk-zero-0               basic)
+   (name                     symbol)
+   (nickname                 symbol)
+
+   ;; Visibility of this level from each possible camera location.
+   ;; Entry 0 is for a camera in this level, 1 through 6 are for neighboring
+   ;; levels, and the last entry is null.
+   (vis-info                 level-vis-info 8)
+
+   ;; Actor definitions specify which processes to spawn and their resources.
+   (actors                   drawable-inline-array-actor)
+   (cameras                  (array entity-camera))
+
+   ;; The camera lookup starts at nodes[0]. The engine saves the leaf index
+   ;; and flags from the last split for visibility lookup and debugging.
+   (nodes                    (inline-array bsp-node))
+   (level                    level)
+   (current-leaf-idx         uint16)
+   (unk-data-2               uint16 9) ;; TODO name
+   (boxes                    box8s-array) ;; level boundary volumes
+   (current-bsp-flags        uint32)
+   (ambients                 drawable-inline-array-ambient) ;; sounds, music changes, etc.
+
+   ;; Distance thresholds for terrain subdivision.
+   (subdivide-close-distance float :print-as meters)
+   (subdivide-far-distance   float :print-as meters)
+
+   ;; Texture and GS register settings for background geometry.
+   (adgifs                   adgif-shader-array)
+   (actor-birth-order        (pointer uint32)) ;; indices into actors in spawn order
+   (split-box-indices        (pointer uint16)) ;; debug ID for each boundary box
+   (unk-data-8               uint32 55)) ;; TODO name
+  (:inspector #f)
+  (:documentation
+   "Root of the level data in a DGO. The BSP tree divides the level into
+    regions called leaves. The leaf containing the camera determines which
+    drawables are potentially visible in this level and its neighbors.
+    This also holds pointers to all static data in a level.")
+  (:methods
+    (defmethod relocate ((this _type_) (arg1 kheap) (arg2 (pointer uint8))) none :replace #t)
+    (defmethod birth ((this _type_)) none)
+    (defmethod deactivate-entities ((this _type_)) none)))
+
+(deftype game-level (basic)
+  ((master-bsp basic))
+  (:documentation "Minimal wrapper around a master BSP. Unused."))
+
+(deftype view-frustum (structure)
+  ((hither-top-left     vector :inline #t)
+   (hither-top-right    vector :inline #t)
+   (hither-bottom-left  vector :inline #t)
+   (hither-bottom-right vector :inline #t)
+   (yon-top-left        vector :inline #t)
+   (yon-top-right       vector :inline #t)
+   (yon-bottom-left     vector :inline #t)
+   (yon-bottom-right    vector :inline #t))
+  (:documentation "Vertices of the near and far clipping planes."))
+
+(defun-extern inspect-bsp-tree ((header bsp-header) (node bsp-node)) bsp-header)
+
+(defmethod inspect ((this bsp-header))
+  (declare (segment debug))
+  (format #t "[~8x] ~A~%" this (-> this type))
+  (format #t "~Tall-visible-list: #x~X~%" (-> this all-visible-list))
+  (format #t "~Tvisible-list-length: ~D~%" (-> this visible-list-length))
+  (format #t "~Tdrawable-trees: ~A~%" (-> this drawable-trees))
+  (format #t "~Tpat: #x~X~%" (-> this pat))
+  (format #t "~Tpat-length: ~D~%" (-> this pat-length))
+  (inspect-bsp-tree this (the bsp-node (-> this nodes)))
+  this)
+
+(defun-debug inspect-bsp-tree ((header bsp-header) (node bsp-node))
+  "Recursively print the BSP below node, indenting each level. Positive child values are followed
+   as node pointers; nonpositive children print a terminal divider."
+  (cond
+    ((zero? node))
+    (else
+     (format #t "_#x~X________________~%" node)
+     (inspect node)
+     (protect (*print-column*)
+       (+! *print-column* (the binteger 8))
+       (if (> (-> node front) 0)
+         (inspect-bsp-tree header (the bsp-node (-> node front)))
+         (format #t "_#x~X________________~%" node))
+       (if (> (-> node back) 0)
+         (inspect-bsp-tree header (the bsp-node (-> node back)))
+         (format #t "_#x~X________________~%" node)))))
+  header)
+
+(defun-recursive map-bsp-tree bsp-header ((visit (function bsp-node none)) (header bsp-header) (node bsp-node))
+  "Walk the BSP below node."
+  (cond
+    ((zero? node))
+    (else
+     (if (> (-> node front) 0)
+         (map-bsp-tree visit header (the bsp-node (-> node front))) (visit node))
+     (if (> (-> node back) 0)
+         (map-bsp-tree visit header (the bsp-node (-> node back))) (visit node))))
+  header)
+
+(deftype cl-stat (structure)
+  ((fragments uint32)
+   (tris      uint32)
+   (output    uint32))
+  (:pad-inline-arrays #f)
+  (:documentation
+   "collision statistic. The collision statistics are mostly broken and likely were from
+    earlier collision code, or were only enabled with a compile-time flag."))
+
+(deftype collide-stats (structure)
+  ((other             cl-stat :inline #t)
+   (total             cl-stat :inline #t)
+   (nodes             uint32)
+   (calls             uint32)
+   (total-target      stopwatch :inline #t)
+   (target-cache-fill stopwatch :inline #t)
+   (target-ray-poly   stopwatch :inline #t))
+  (:documentation "Collision query totals."))

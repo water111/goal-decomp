@@ -34,8 +34,7 @@
 
 (deftype prototype-inline-array-shrub (drawable)
   ((length int16 :offset 6)
-   (data   prototype-bucket-shrub 1 :inline #t :offset 32)
-   (pad    uint32 :print-as nothing))
+   (data   prototype-bucket-shrub 1 :inline #t :offset 32))
   (:documentation "All prototypes in a shrub tree."))
 
 (deftype prototype-array-shrub-info (basic)

@@ -279,6 +279,12 @@
 (defun-extern kmalloc ((heap kheap) (size int) (flags kmalloc-flags) (name string)) pointer)
 (defun-extern new-dynamic-structure ((allocation symbol) (type-to-make type) (size integer)) structure)
 (define-extern nothing function)
+(defun-extern string->symbol ((str string)) symbol)
+
+(defun-extern rpc-busy? ((port int)) int)
+(defun-extern rpc-call ((port int) (number uint) (async uint)
+                        (send pointer) (send-size int) (recv pointer) (recv-size int)) int)
+
 (defun-extern flush-cache ((mode int)) none)
 (defun-extern gs-store-image ((packet object) (dest pointer)) object)
 (defun-extern sync-path ((mode int) (timeout int)) int)
@@ -592,7 +598,8 @@
 
 (defmacro align& (address alignment)
   "Round an address up to a power-of-two boundary."
-  `(the pointer (align (the int ,address) ,alignment)))
+  `(the pointer (logand (- ,alignment)
+                        (the int (&+ ,address (- ,alignment 1))))))
 
 (defmacro align16 (x)
   "Round up to the nearest multiple of 16."
@@ -606,6 +613,9 @@
 (defmacro qwc-from-bytes (bytes)
   "Convert a byte count to a quadword count, rounding up."
   `(div-up (the uint ,bytes) 16))
+
+(defmacro enum-size (type)
+  (length (get-enum-vals type)))
 
 (defmacro enum->string (type value)
   (with-gensyms (id)

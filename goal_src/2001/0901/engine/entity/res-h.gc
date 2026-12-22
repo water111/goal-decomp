@@ -1,0 +1,60 @@
+;; Res lumps are compact property stores used primarily by entities. Properties
+;; are sorted by name and key frame so callers can request an exact value or
+;; interpolate between two samples.
+
+(deftype res-tag (uint128)
+  ((name        symbol :offset 0) ;; property name
+   (key-frame   float :offset 32) ;; sample time
+   (elt-type    type :offset 64) ;; stored element type
+   (data-offset uint16 :offset 96) ;; byte offset from the lump's data-base
+   (elt-count   uint32 :offset 112 :size 15)
+   (inlined?    uint8 :offset 127 :size 1)) ;; set for inline data
+  (:documentation
+   "Location, type and element count of one property sample. The data offset is relative to
+    the lump's data-base."))
+
+(deftype res-tag-pair (uint64)
+  ((lo int32 :offset 0)
+   (hi int32 :offset 32))
+  (:documentation
+   "Indices of the samples on either side of a requested time. Both indices are equal for
+    an exact match.")
+  (:runtime-type #f))
+
+(deftype res-lump (basic)
+  ((length           int32)
+   (allocated-length int32)
+   (data-base        pointer :print-as hex)
+   (data-top         pointer :print-as hex)
+   (data-size        int32)
+   (extra            object)
+   (tag              (pointer res-tag) :print-as hex))
+  (:documentation "A fixed-capacity table of property tags followed by its packed data area.")
+  (:methods
+    (defmethod new ((allocation symbol) (type-to-make type) (data-count int) (data-size int)) _type_)
+    (defmethod get-data ((this _type_) (name symbol) (mode symbol) (time float)
+                         (default pointer) (tag-addr (pointer res-tag))
+                         (buf-addr pointer)) pointer)
+    (defmethod get-struct ((this _type_) (name symbol) (mode symbol) (time float)
+                           (default structure) (tag-addr (pointer res-tag))
+                           (buf-addr pointer)) structure)
+    (defmethod get-value ((this _type_) (name symbol) (mode symbol) (time float)
+                          (default uint) (tag-addr (pointer res-tag))
+                          (buf-addr pointer)) uint)
+    (defmethod get-float ((this _type_) (name symbol) (mode symbol) (time float)
+                          (default float) (tag-addr (pointer res-tag))
+                          (buf-addr pointer)) float)
+    (defmethod data-at ((this _type_) (i int)) pointer)
+    (defmethod tag-data ((this _type_) (tag res-tag)) pointer)
+    (defmethod alloc-tag! ((this _type_) (tag res-tag)) res-tag)
+    (defmethod sort! ((this _type_)) _type_)
+    (defmethod add-data! ((this _type_) (tag res-tag) (data pointer)) res-lump)
+    (defmethod add-word! ((this _type_) (tag res-tag) (value object)) res-lump)
+    (defmethod lookup-tags ((this _type_) (name-sym symbol) (mode symbol) (time float)) res-tag-pair)
+    (defmethod interp-data ((this _type_) (time float) (tag-pair res-tag-pair) (buf pointer)) pointer)
+    (defmethod get-curve! ((this _type_) (curve-target curve) (points-name symbol)
+                           (knots-name symbol)
+                           (time float)) symbol)))
+
+(define *res-key-string* (new 'global 'string 64 (the-as string #f)))
+(define-extern *res-static-buf* pointer)

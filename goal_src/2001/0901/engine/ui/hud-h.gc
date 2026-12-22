@@ -1,0 +1,92 @@
+(deftype hud-icon (basic)
+  ((icon   (pointer manipy) :print-as hex)
+   (icon-y int32)
+   (icon-x int32))
+  (:documentation "A 3D model drawn at a fixed screen position."))
+
+(deftype hud-particle (basic)
+  ((part     sparticle-launch-control)
+   (init-pos vector :inline #t)
+   (pos      vector :inline #t)
+   (prev-pos vector :inline #t))
+  (:documentation
+   "One HUD particle effect and the positions used to animate it between frames."))
+
+(deftype hud (process)
+  ((value                  int32)
+   (value2                 int32)
+   (target-value           int32)
+   (last-increment-time    time-frame)
+   (last-target-equal-time time-frame)
+   (offset                 int32)
+   (y-offset               int32)
+   (next-y-offset          int32)
+   (x-sgn                  int32)
+   (y-sgn                  int32)
+   (text-x                 int32)
+   (text-y                 int32)
+   (friend                 int32)
+   (first-init             symbol)
+   (increment-on-event     symbol)
+   (skip-particle          int32)
+   (disable                symbol)
+   (force-on-screen        symbol)
+   (deactivate-when-hidden symbol)
+   (trigger-time           time-frame)
+   (last-hide-time         time-frame)
+   (nb-of-icons            int32)
+   (icons                  hud-icon 3)
+   (max-nb-of-particles    int32)
+   (nb-of-particles        int32)
+   (particles              hud-particle 7))
+  (:documentation
+   "A HUD counter with a target value, show and hide transitions, icons and particle
+    effects.")
+  (:methods
+    (defmethod hidden? ((this _type_)) symbol)
+    (defmethod draw-hud ((this _type_)) none)
+    (defmethod tally-value ((this _type_) (new-value int) (new-value2 int)) none)
+    (defmethod draw-icons ((this _type_)) none)
+    (defmethod draw-particles ((this _type_)) none)
+    (defmethod hud-update ((this _type_)) none)
+    (defmethod init-particles! ((this _type_) (init-value int)) none)
+    (defmethod get-icon-pos-x ((this _type_)) int)
+    (defmethod get-icon-pos-y ((this _type_)) int)
+    (defmethod hud-method-23 ((this _type_)) none)
+    (defmethod set-pos-and-scale ((this _type_) (widescreen? symbol) (pal? symbol)) none)))
+
+(deftype-extern hud-pickups hud)
+(deftype-extern hud-money hud)
+(deftype-extern hud-fuel-cell hud)
+(deftype-extern hud-health hud)
+(deftype-extern hud-buzzers hud)
+(deftype-extern hud-power hud)
+(deftype-extern hud-bike-speed hud)
+(deftype-extern hud-bike-heat hud)
+
+(deftype hud-parts (structure)
+  ((data       (pointer hud) 8)
+   (pickups    (pointer hud-pickups) :overlay-at (-> data 0) :print-as hex)
+   (money      (pointer hud-money) :overlay-at (-> data 1) :print-as hex)
+   (fuel-cell  (pointer hud-fuel-cell) :overlay-at (-> data 2) :print-as hex)
+   (health     (pointer hud-health) :overlay-at (-> data 3) :print-as hex)
+   (buzzers    (pointer hud-buzzers) :overlay-at (-> data 4) :print-as hex)
+   (power      (pointer hud-power) :overlay-at (-> data 5) :print-as hex)
+   (bike-speed (pointer hud-bike-speed) :overlay-at (-> data 6) :print-as hex)
+   (bike-heat  (pointer hud-bike-heat) :overlay-at (-> data 7) :print-as hex))
+  (:documentation
+   "Pointers to the eight HUD processes, indexed by slot or by name."))
+
+(define *hud-parts*
+  (new 'static
+        'hud-parts
+        :pickups #f
+        :money #f
+        :fuel-cell #f
+        :health #f
+        :buzzers #f
+        :power #f
+        :bike-speed #f
+        :bike-heat #f))
+
+(none)

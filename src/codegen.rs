@@ -55,7 +55,8 @@ impl Ir {
                             AsmOperand::Ee(Operand::Register(r)),
                             OperandKind::Register { access, .. },
                         ) => (IrReg::Hreg(r.clone()), access),
-                        (AsmOperand::Ee(Operand::Immediate(_)), OperandKind::Immediate(_))
+                        (AsmOperand::StackOffset(_), OperandKind::Immediate(_))
+                        | (AsmOperand::Ee(Operand::Immediate(_)), OperandKind::Immediate(_))
                         | (AsmOperand::Ee(Operand::Fixed(_)), OperandKind::Fixed(_)) => continue,
                         _ => return Err(format!("invalid operand for {}", info.mips_name)),
                     };
@@ -191,7 +192,13 @@ fn find_basic_blocks(function: &Function) -> Vec<BasicBlock> {
 }
 
 impl RaInstructionOut {
-    fn asm_operands(&self, info: &OpcodeInfo, args: &[AsmOperand], out: &mut Vec<Operand>) {
+    fn asm_operands(
+        &self,
+        function: &Function,
+        info: &OpcodeInfo,
+        args: &[AsmOperand],
+        out: &mut Vec<Operand>,
+    ) {
         out.clear();
         let mut src = 0;
         for (arg, spec) in args.iter().zip(&info.operands) {
@@ -205,12 +212,13 @@ impl RaInstructionOut {
                     }
                     RegAccess::Write => self.dst(),
                 },
-                _ => {
-                    let AsmOperand::Ee(value) = arg else {
-                        unreachable!()
-                    };
-                    value.clone()
-                }
+                _ => match arg {
+                    AsmOperand::Ee(value) => value.clone(),
+                    AsmOperand::StackOffset(slot) => {
+                        Operand::Immediate(Immediate::AddrOffsetI16(function.stack_offset(*slot)))
+                    }
+                    AsmOperand::VReg(_) => unreachable!(),
+                },
             };
             out.push(operand);
         }
@@ -697,7 +705,9 @@ impl Codegen {
                 MemoryLayout::Integer { .. } => MemoryLayout::QUADWORD,
                 MemoryLayout::Float => MemoryLayout::Float,
             };
-            slots.push(function.stack_slot(layout)?);
+            let slot = function.new_stack_slot(layout);
+            function.place_stack_slot(slot)?;
+            slots.push(slot);
         }
         let mut positions = Vec::with_capacity(function.code.len() + 1);
         let mut in_slot = false;
@@ -840,7 +850,7 @@ impl Codegen {
                     self.copy(seg, inst, wide)?;
                 }
                 Ir::Asm(op, args) => {
-                    inst.asm_operands(self.ops.info(*op), args, &mut operands);
+                    inst.asm_operands(function, self.ops.info(*op), args, &mut operands);
                     self.emit(seg, *op, &operands)?;
                 }
                 Ir::Branch {
