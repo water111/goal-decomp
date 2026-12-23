@@ -401,16 +401,24 @@ fn objdump(obj: &goalc::ObjectFile) {
     // labels created.
     for (seg_idx, segment) in segment_words.iter_mut().enumerate() {
         let mut in_func: Option<u32> = None;
+        let mut last_target = 0;
         let mut got_jr_ra = false;
         for word_idx in 0..segment.len() {
             let word = &mut segment[word_idx];
             if in_func.is_some() {
                 word.in_function = in_func;
+                // A forward branch may skip an early return in hand-written assembly.
+                if let Ok(instr) = op_table.decode(word.value)
+                    && let Some(offset) = get_branch_target(&instr)
+                {
+                    last_target = last_target.max((word_idx + 1).saturating_add_signed(offset as isize));
+                }
             }
             match word.link {
                 WordLink::Type(type_idx) => {
                     if obj.segments[seg_idx].types[type_idx].name == "function" {
                         in_func = Some(word_idx as u32 + 1);
+                        last_target = word_idx;
                     }
                 }
                 _ => (),
@@ -421,7 +429,7 @@ fn objdump(obj: &goalc::ObjectFile) {
                 in_func = None;
                 got_jr_ra = false;
             }
-            if word.value == 0x03e00008 {
+            if word.value == 0x03e00008 && word_idx >= last_target {
                 got_jr_ra = true;
             }
         }
@@ -452,7 +460,9 @@ fn objdump(obj: &goalc::ObjectFile) {
         for (word_idx, word) in words.iter_mut().enumerate() {
             match word.in_function {
                 Some(fp) => {
-                    let instr = op_table.decode(word.value).unwrap();
+                    let Ok(instr) = op_table.decode(word.value) else {
+                        continue;
+                    };
                     match get_fp_relative(&instr) {
                         Some(offset) => {
                             let total_byte_offset = offset + fp * 4;

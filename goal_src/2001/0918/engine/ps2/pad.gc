@@ -62,7 +62,7 @@
   (set! (-> pad button0-shadow-abs 0) (pad-buttons))
   (set! (-> pad button0-rel 0) (pad-buttons))
   (dotimes (i 12)
-    (aop-align 64) ;; TODO nops
+    (nop)
     (set! (-> pad abutton i) 0))
   (set! (-> pad stick0-dir) 0.0)
   (set! (-> pad stick0-speed) 0.0)

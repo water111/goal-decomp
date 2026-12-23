@@ -1,0 +1,151 @@
+;; Filter the screen one 32-pixel strip at a time. Shrink each strip into
+;; a temporary texture, then stretch it back with bilinear sampling.
+;; The depth pass uses destination alpha as a mask. Only the front pass
+;; runs in this build.
+
+(defconstant DEPTH_CUE_STRIP 32)
+(defconstant DEPTH_CUE_WIDTH (* DEPTH_CUE_STRIP 16))
+(defconstant DEPTH_CUE_STRIPS (/ SCREEN_SX DEPTH_CUE_STRIP))
+
+(defmacro depth-cue-strip-template (blend)
+  `(new 'static 'dma-gif-packet
+     :dma-vif (new 'static 'dma-packet
+                :dma (new 'static 'dma-tag :qwc 6 :id (dma-tag-id cnt))
+                :vif1 (new 'static 'vif-tag :imm 6 :cmd (vif-tag-type direct)))
+     :gif (new 'static 'array uint64 2
+            (new 'static 'gif-tag64 :nloop 1 :eop 1 :pre 1 :nreg 5
+                 :prim (new 'static 'gs-prim :prim (gs-prim-type sprite) :tme 1 :abe ,blend :fst 1))
+            (gs-reg-list rgbaq uv xyzf2 uv xyzf2))))
+
+(define *depth-cue-work*
+  (new 'static 'depth-cue-work
+    :texture-strip-tmpl (depth-cue-strip-template 1)
+    :temp-strip-tmpl (depth-cue-strip-template 0)
+    :stencil-tmpl
+    (new 'static 'dma-gif-packet
+      :dma-vif (new 'static 'dma-packet
+                 :dma (new 'static 'dma-tag :qwc 23 :id (dma-tag-id cnt))
+                 :vif1 (new 'static 'vif-tag :imm 23 :cmd (vif-tag-type direct)))
+      :gif (new 'static 'array uint64 2
+             (new 'static 'gif-tag64 :nloop 2 :eop 1 :pre 1 :nreg 11
+                  :prim (new 'static 'gs-prim :prim (gs-prim-type sprite)))
+             (gs-reg-list rgbaq xyzf2 xyzf2 xyzf2 xyzf2 xyzf2 xyzf2 xyzf2 xyzf2 xyzf2 xyzf2)))
+    :set-color (new 'static 'vector4w :x 128 :y 128 :z 128 :w 128)
+    :draw-color (new 'static 'vector4w :x 132 :y 132 :z 132 :w 128)
+    :depth (new 'static 'depth-cue-data :data (new 'static 'vector :x 1.0 :z (meters 40)))
+    :front (new 'static 'depth-cue-data
+             :data (new 'static 'vector :x 0.999 :y 0.4 :z (meters 1) :w 1.0))))
+
+(defmacro depth-cue-offset (field)
+  `(new 'static 'gs-xy-offset :ofy (+ (* (-> *video-parms* screen-miny) 16) ,field) :ofx (* SCREEN_MINX 16)))
+
+(defun depth-cue-set-stencil ((buf dma-buffer) (page int) (depth int) (field int) (color vector4w))
+  "Write alpha where the sprite passes the depth test. Each GIF loop draws five sprites."
+  (dma-buffer-add-gs-set buf
+    :xyoffset-1 (depth-cue-offset field)
+    :frame-1 (new 'static 'gs-frame :fbw SCREEN_PAGES_WIDE :fbmsk #xffffff :fbp page)
+    :test-1 (new 'static 'gs-test :zte 1 :ztst (gs-ztest gequal)))
+  (let ((packet (the (inline-array vector4w) (-> buf base)))
+        (x (* SCREEN_MINX 16))
+        (width (* PSMCT32_PAGE_WIDTH 16)))
+    (set! (-> packet 0 quad) (-> *depth-cue-work* stencil-tmpl quad 0))
+    (set! (-> packet 1 quad) (-> *depth-cue-work* stencil-tmpl quad 1))
+    (let ((dst (the (inline-array vector4w) (-> packet 2))))
+      (dotimes (i 2)
+        (set! (-> dst 0 quad) (-> color quad))
+        (&+! dst (size-of vector4w))
+        (dotimes (j 5)
+          (vector-set! (-> dst 0) x (* (-> *video-parms* screen-miny) 16) depth 0)
+          (vector-set! (-> dst 1) (+ x width) (* (-> *video-parms* screen-maxy) 16) depth #x10000)
+          (+! x width)
+          (&+! dst (* 2 (size-of vector4w)))))
+      (set! (-> buf base) (the pointer dst))
+      (the vector4w dst))))
+
+(defmacro depth-cue-shrink (buf x width height strip-width)
+  `(let ((packet (the (inline-array vector4w) (-> ,buf base))))
+     (set! (-> packet 0 quad) (-> *depth-cue-work* temp-strip-tmpl quad 0))
+     (set! (-> packet 1 quad) (-> *depth-cue-work* temp-strip-tmpl quad 1))
+     (set! (-> packet 2 quad) (-> *depth-cue-work* set-color quad))
+     (vector-set! (-> packet 3) ,x 0 0 0)
+     (vector-set! (-> packet 4) 0 0 0 0)
+     (vector-set! (-> packet 5) (+ ,x ,strip-width) (* (-> *video-parms* screen-sy) 16) 0 0)
+     (vector-set! (-> packet 6) ,width ,height 0 #x10000)
+     (&+! (-> ,buf base) (* 7 16))))
+
+(defmacro depth-cue-expand (buf x width height strip-width depth)
+  `(let ((packet (the (inline-array vector4w) (-> ,buf base))))
+     (set! (-> packet 0 quad) (-> *depth-cue-work* texture-strip-tmpl quad 0))
+     (set! (-> packet 1 quad) (-> *depth-cue-work* texture-strip-tmpl quad 1))
+     (set! (-> packet 2 quad) (-> *depth-cue-work* draw-color quad))
+     (vector-set! (-> packet 3) 0 0 0 0)
+     (vector-set! (-> packet 4) ,x 0 0 0)
+     (vector-set! (-> packet 5) ,width ,height 0 0)
+     (vector-set! (-> packet 6) (+ ,x ,strip-width) (* (-> *video-parms* screen-sy) 16) ,depth #x10000)
+     (&+! (-> ,buf base) (* 7 16))))
+
+(defmacro depth-cue-filter (draw-depth?)
+  `(begin
+     (set! (-> *depth-cue-work* draw-color w) (the int (* 128.0 alpha)))
+     (let ((width (the int (* (the float DEPTH_CUE_WIDTH) sharpness)))
+           (height (the int (* (the float (* (-> *video-parms* screen-sy) 16)) sharpness)))
+           (x 0)
+           (strip-width DEPTH_CUE_WIDTH)
+           (temp-page *depth-cue-base-page*))
+       (dotimes (i DEPTH_CUE_STRIPS)
+         (dma-buffer-add-gs-set buf
+           :xyoffset-1 (new 'static 'gs-xy-offset :ofy (- 8 field))
+           :frame-1 (new 'static 'gs-frame :fbw 1 :fbp temp-page)
+           :tex0-1 (new 'static 'gs-tex0 :tbw SCREEN_PAGES_WIDE :tw 10 :th 8 :tcc 1 :tbp0 (* page 32))
+           :test-1 *gs-atest-always*
+           ,@(if draw-depth? '() '(:alpha-1 0)))
+         (depth-cue-shrink buf x width height strip-width)
+         (dma-buffer-add-gs-set buf
+           :xyoffset-1 (new 'static 'gs-xy-offset :ofy (+ field 4))
+           :frame-1 (new 'static 'gs-frame :fbw SCREEN_PAGES_WIDE :fbmsk #xff000000 :fbp page)
+           ,@(if draw-depth?
+                 '(:tex0-1 (new 'static 'gs-tex0 :tbw 1 :tw 5 :th 8 :tcc 1 :tbp0 (* temp-page 32))
+                   :test-1 (new 'static 'gs-test :date 1 :datm 1 :zte 1 :ztst (gs-ztest always)))
+                 '(:texa (new 'static 'gs-texa :ta0 128 :ta1 128)
+                   :tex0-1 (new 'static 'gs-tex0 :tbw 1 :psm (gs-psm ct24) :tw 5 :th 8 :tbp0 (* temp-page 32))
+                   :alpha-1 (new 'static 'gs-alpha :b 1 :d 1))))
+         (depth-cue-expand buf x width height strip-width depth)
+         (+! x strip-width)))))
+
+(defun depth-cue-draw-depth ((buf dma-buffer) (depth int) (sharpness float) (alpha float)
+                             (page uint) (field int))
+  "Apply the filter only where the destination alpha bit is set."
+  (depth-cue-filter #t))
+
+(defun depth-cue-draw-front ((buf dma-buffer) (depth int) (sharpness float) (alpha float)
+                             (page uint) (field int))
+  "Blend the filtered strips over the entire frame."
+  (depth-cue-filter #f))
+
+(defun depth-cue-calc-z ((camera-z float))
+  "Project a camera-space distance to GS depth."
+  (+ (* (+ (* camera-z (-> *math-camera* perspective vector 2 z)) (-> *math-camera* perspective vector 3 z))
+        (/ (-> *math-camera* d) camera-z))
+     (-> *math-camera* hvdf-off z)))
+
+(defun depth-cue ((disp display))
+  "Queue the front pass, then restore the frame buffer and drawing offset."
+  (when (logtest? (vu1-user depth-cue) *vu1-enable-user*)
+    (with-dma-mem-usage depth-cue
+      (with-dma-buffer-add-bucket ((buf (-> (calc-frame *display*) global-buf)) (vu1-bucket depth-cue))
+        (let ((screen (-> disp on-screen)))
+          (dma-buffer-add-gs-set buf
+            :test-1 *gs-atest-always*
+            :zbuf-1 *gs-zbuf-off*
+            :tex1-1 (new 'static 'gs-tex1 :mmag 1 :mmin 1)
+            :miptbp1-1 0
+            :clamp-1 (new 'static 'gs-clamp :wms (gs-tex-wrap-mode clamp) :wmt (gs-tex-wrap-mode clamp)
+                          :maxu (1- SCREEN_SX) :maxv (-> *video-parms* screen-masky))
+            :alpha-1 (new 'static 'gs-alpha :b 1 :d 1))
+          (let ((field (* *oddeven* 8))
+                (page (-> disp frames screen draw frame1 fbp)))
+            (depth-cue-draw-front buf #xffffff (-> *depth-cue-work* front sharpness)
+                                  (-> *depth-cue-work* front alpha) page field)
+            (dma-buffer-add-gs-set buf
+              :xyoffset-1 (depth-cue-offset field)
+              :frame-1 (new 'static 'gs-frame :fbw SCREEN_PAGES_WIDE :fbp page))))))))

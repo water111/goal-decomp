@@ -178,22 +178,24 @@ impl Program {
         Ok(bytes)
     }
 
-    fn register(&self, c: &FileCompiler, arg: Object) -> Result<Register, Error> {
+    fn register(&self, c: &mut FileCompiler, arg: Object) -> Result<Register, Error> {
         if let Some(reg) = self.registers.get(&arg.sym_e()?) {
             return Ok(reg.clone());
         }
-        asm::vu_register(c.goos.st.lookup(arg.symi_e()?))
-            .ok_or_else(|| arg.err("expected a VU register"))
+        c.with_expanded_form(arg, |c, reg| {
+            asm::vu_register(c.goos.st.lookup(reg.symi_e()?))
+                .ok_or_else(|| arg.err("expected a VU register"))
+        })
     }
 
-    fn vi(&self, c: &FileCompiler, arg: Object) -> Result<u32, Error> {
+    fn vi(&self, c: &mut FileCompiler, arg: Object) -> Result<u32, Error> {
         match self.register(c, arg)? {
             Register::Vi(r) if r.index() < 16 => Ok(u32::from(r.index())),
             _ => Err(arg.err("expected vi0 through vi15")),
         }
     }
 
-    fn vf(&self, c: &FileCompiler, arg: Object) -> Result<u32, Error> {
+    fn vf(&self, c: &mut FileCompiler, arg: Object) -> Result<u32, Error> {
         match self.register(c, arg)? {
             Register::Vf(r) => Ok(u32::from(r.index())),
             _ => Err(arg.err("expected vf0 through vf31")),
@@ -214,9 +216,6 @@ impl Program {
         mut args: ListIterator,
     ) -> Result<u32, Error> {
         let name = op.symi_e()?;
-        let vi = |arg| self.vi(c, arg);
-        let vf = |arg| self.vf(c, arg);
-        let heap = &c.goos.heap;
         match name {
             sym!("nop") | sym!("wait.q") => {
                 args.ended_e()?;
@@ -227,27 +226,27 @@ impl Program {
                 })
             }
             sym!("xtop") | sym!("xgkick") => {
-                let [reg] = args.collect_exact(heap)?;
+                let [reg] = args.collect_exact(&c.goos.heap)?;
                 if self.unit == VuUnit::Vu0 {
                     return Err(op.err("instruction requires VU1"));
                 }
                 Ok(if name == sym!("xtop") {
-                    0x800006bc | vi(reg)? << 16
+                    0x800006bc | self.vi(c, reg)? << 16
                 } else {
-                    0x800006fc | vi(reg)? << 11
+                    0x800006fc | self.vi(c, reg)? << 11
                 })
             }
             sym!("iaddi") | sym!("iaddiu") | sym!("isubiu") => {
-                let [dst, src, value] = args.collect_exact(heap)?;
-                let regs = vi(dst)? << 16 | vi(src)? << 11;
+                let [dst, src, value] = args.collect_exact(&c.goos.heap)?;
+                let regs = self.vi(c, dst)? << 16 | self.vi(c, src)? << 11;
                 if name == sym!("iaddi") {
                     Ok(0x80000032 | regs | signed(c, value, 5)? << 6)
                 } else {
                     let code = if name == sym!("isubiu") { 0x12000000 } else { 0x10000000 };
                     if let Value::Pair(p) = value.value
-                        && heap.pairs.get(p).car.symi_e().ok() == Some(sym!("label&"))
+                        && c.goos.heap.pairs.get(p).car.symi_e().ok() == Some(sym!("label&"))
                     {
-                        let [_, target] = it(value).collect_exact(heap)?;
+                        let [_, target] = it(value).collect_exact(&c.goos.heap)?;
                         self.fixups
                             .push((self.words.len(), target, LabelRef::Address));
                         return Ok(code | regs);
@@ -257,22 +256,22 @@ impl Program {
                 }
             }
             sym!("or.l") | sym!("sub") | sym!("add") | sym!("and.l") => {
-                let [dst, a, b] = args.collect_exact(heap)?;
+                let [dst, a, b] = args.collect_exact(&c.goos.heap)?;
                 let code = match name {
                     sym!("add") => 0x30,
                     sym!("sub") => 0x31,
                     sym!("and.l") => 0x34,
                     _ => 0x35,
                 };
-                Ok(0x80000000 | code | vi(dst)? << 6 | vi(a)? << 11 | vi(b)? << 16)
+                Ok(0x80000000 | code | self.vi(c, dst)? << 6 | self.vi(c, a)? << 11 | self.vi(c, b)? << 16)
             }
             sym!("b") => {
-                let first = args.next_e(heap)?;
+                let first = args.next_e(&c.goos.heap)?;
                 if args.ended() {
                     return self.branch(first, 0x40000000);
                 }
-                let [target] = args.collect_exact(heap)?;
-                let [test, a, b] = it(first).collect_exact(heap)?;
+                let [target] = args.collect_exact(&c.goos.heap)?;
+                let [test, a, b] = it(first).collect_exact(&c.goos.heap)?;
                 let code = match test.symi_e()? {
                     sym!("=") => 0x50000000,
                     sym!("!=") => 0x52000000,
@@ -283,43 +282,43 @@ impl Program {
                     _ => return Err(test.err("invalid VU branch condition")),
                 };
                 if matches!(test.symi_e()?, sym!("=") | sym!("!=")) {
-                    return self.branch(target, code | vi(a)? << 16 | vi(b)? << 11);
+                    return self.branch(target, code | self.vi(c, a)? << 16 | self.vi(c, b)? << 11);
                 }
-                let src = vi(a)?;
+                let src = self.vi(c, a)?;
                 if c.constant_i64(b)? != 0 {
                     return Err(b.err("VU ordered branches compare against zero"));
                 }
                 self.branch(target, code | src << 11)
             }
             sym!("bal") => {
-                let [link, target] = args.collect_exact(heap)?;
-                self.branch(target, 0x42000000 | vi(link)? << 16)
+                let [link, target] = args.collect_exact(&c.goos.heap)?;
+                self.branch(target, 0x42000000 | self.vi(c, link)? << 16)
             }
             sym!("j") => {
-                let [reg] = args.collect_exact(heap)?;
-                Ok(0x48000000 | vi(reg)? << 11)
+                let [reg] = args.collect_exact(&c.goos.heap)?;
+                Ok(0x48000000 | self.vi(c, reg)? << 11)
             }
             sym!("jalr") => {
-                let [link, target] = args.collect_exact(heap)?;
-                Ok(0x4a000000 | vi(link)? << 16 | vi(target)? << 11)
+                let [link, target] = args.collect_exact(&c.goos.heap)?;
+                Ok(0x4a000000 | self.vi(c, link)? << 16 | self.vi(c, target)? << 11)
             }
             sym!("fcset") => {
-                let [flags] = args.collect_exact(heap)?;
+                let [flags] = args.collect_exact(&c.goos.heap)?;
                 Ok(0x22000000 | unsigned(c, flags, 24)?)
             }
             sym!("fcget") => {
-                let [dst] = args.collect_exact(heap)?;
-                Ok(0x38000000 | vi(dst)? << 16)
+                let [dst] = args.collect_exact(&c.goos.heap)?;
+                Ok(0x38000000 | self.vi(c, dst)? << 16)
             }
             sym!("fsand") => {
-                let [dst, mask] = args.collect_exact(heap)?;
-                let dst = vi(dst)?;
+                let [dst, mask] = args.collect_exact(&c.goos.heap)?;
+                let dst = self.vi(c, dst)?;
                 let n = unsigned(c, mask, 12)?;
                 Ok(0x2c000000 | dst << 16 | (n & 0x800) << 10 | (n & 0x7ff))
             }
             sym!("fcand") | sym!("fcor") => {
-                let [dst, mask] = args.collect_exact(heap)?;
-                if vi(dst)? != 1 {
+                let [dst, mask] = args.collect_exact(&c.goos.heap)?;
+                if self.vi(c, dst)? != 1 {
                     return Err(dst.err("clip flag tests write vi1"));
                 }
                 let code = if name == sym!("fcand") {
@@ -330,37 +329,37 @@ impl Program {
                 Ok(code | unsigned(c, mask, 24)?)
             }
             sym!("fmand") => {
-                let [dst, mask] = args.collect_exact(heap)?;
-                Ok(0x34000000 | vi(dst)? << 16 | vi(mask)? << 11)
+                let [dst, mask] = args.collect_exact(&c.goos.heap)?;
+                Ok(0x34000000 | self.vi(c, dst)? << 16 | self.vi(c, mask)? << 11)
             }
             sym!("erleng") => {
-                let [p, src] = args.collect_exact(heap)?;
+                let [p, src] = args.collect_exact(&c.goos.heap)?;
                 if self.unit != VuUnit::Vu1 || p.symi_e()? != sym!("P") {
                     return Err(op.err("erleng requires VU1 and writes P"));
                 }
-                Ok(0x81c0073f | vf(src)? << 11)
+                Ok(0x81c0073f | self.vf(c, src)? << 11)
             }
             sym!("sqrt") | sym!("div") | sym!("rsqrt") => {
-                let q = args.next_e(heap)?;
+                let q = args.next_e(&c.goos.heap)?;
                 if self.register(c, q)? != Register::Vi(ViReg::Q) {
                     return Err(q.err("expected Q"));
                 }
                 let mut word = 0x800003bd;
                 if name != sym!("sqrt") {
-                    let src = args.next_e(heap)?;
-                    let lane = args.next_e(heap)?;
+                    let src = args.next_e(&c.goos.heap)?;
+                    let lane = args.next_e(&c.goos.heap)?;
                     let opcode = if name == sym!("div") { 0x800003bc } else { 0x800003be };
-                    word = opcode | vf(src)? << 11 | (vu::component(lane)? as u32) << 21;
+                    word = opcode | self.vf(c, src)? << 11 | (vu::component(lane)? as u32) << 21;
                 }
-                let [src, lane] = args.collect_exact(heap)?;
-                Ok(word | vf(src)? << 16 | (vu::component(lane)? as u32) << 23)
+                let [src, lane] = args.collect_exact(&c.goos.heap)?;
+                Ok(word | self.vf(c, src)? << 16 | (vu::component(lane)? as u32) << 23)
             }
             sym!("l.w") | sym!("l.wr") | sym!("s.wr") | sym!("s.w") => {
-                let reg = args.next_e(heap)?;
-                let lane = args.next_e(heap)?;
-                let base = args.next_e(heap)?;
+                let reg = args.next_e(&c.goos.heap)?;
+                let lane = args.next_e(&c.goos.heap)?;
+                let base = args.next_e(&c.goos.heap)?;
                 let mask = (8 >> vu::component(lane)? as u32) << 21;
-                let regs = mask | vi(reg)? << 16 | vi(base)? << 11;
+                let regs = mask | self.vi(c, reg)? << 16 | self.vi(c, base)? << 11;
                 if matches!(name, sym!("l.wr") | sym!("s.wr")) {
                     args.ended_e()?;
                     return Ok(regs
@@ -370,7 +369,7 @@ impl Program {
                             0x800003ff
                         });
                 }
-                let [offset] = args.collect_exact(heap)?;
+                let [offset] = args.collect_exact(&c.goos.heap)?;
                 let code = if name == sym!("l.w") {
                     0x08000000
                 } else {
@@ -380,10 +379,10 @@ impl Program {
             }
             sym!("m") => self.move_reg(c, args),
             sym!("mr32") => {
-                let dst = vf(args.next_e(heap)?)?;
+                let dst = self.vf(c, args.next_e(&c.goos.heap)?)?;
                 let mask = lower_mask(c, &mut args)?;
-                let [src] = args.collect_exact(heap)?;
-                Ok(0x8000033d | mask | dst << 16 | vf(src)? << 11)
+                let [src] = args.collect_exact(&c.goos.heap)?;
+                Ok(0x8000033d | mask | dst << 16 | self.vf(c, src)? << 11)
             }
             sym!("l.q")
             | sym!("s.q")
@@ -391,10 +390,10 @@ impl Program {
             | sym!("s.q.post-inc")
             | sym!("l.q.pre-dec")
             | sym!("s.q.pre-dec") => {
-                let reg = vf(args.next_e(heap)?)?;
+                let reg = self.vf(c, args.next_e(&c.goos.heap)?)?;
                 let mask = lower_mask(c, &mut args)?;
-                let base = args.next_e(heap)?;
-                let base = vi(base)?;
+                let base = args.next_e(&c.goos.heap)?;
+                let base = self.vi(c, base)?;
                 let regs =
                     if matches!(name, sym!("l.q") | sym!("l.q.post-inc") | sym!("l.q.pre-dec")) {
                         reg << 16 | base << 11
@@ -407,7 +406,7 @@ impl Program {
                     sym!("l.q.pre-dec") => 0x8000037e,
                     sym!("s.q.pre-dec") => 0x8000037f,
                     _ => {
-                        let offset = args.next(heap).transpose()?;
+                        let offset = args.next(&c.goos.heap).transpose()?;
                         let imm = match offset {
                             Some(value) => signed(c, value, 11)?,
                             None => 0,
@@ -427,10 +426,9 @@ impl Program {
     }
 
     fn move_reg(&mut self, c: &mut FileCompiler, mut args: ListIterator) -> Result<u32, Error> {
-        let heap = &c.goos.heap;
-        let dst = args.next_e(heap)?;
+        let dst = args.next_e(&c.goos.heap)?;
         if dst.symi_e()? == sym!("I") {
-            let [arg] = args.collect_exact(heap)?;
+            let [arg] = args.collect_exact(&c.goos.heap)?;
             let Some(Constant::Float(n)) = c.fold(arg)?.1.map(|v| v.value) else {
                 return Err(arg.err("expected a float constant for I"));
             };
@@ -439,13 +437,13 @@ impl Program {
         }
 
         if let Register::Vi(_) = self.register(c, dst)? {
-            let [src, lane] = args.collect_exact(heap)?;
+            let [src, lane] = args.collect_exact(&c.goos.heap)?;
             let field = vu::component(lane)? as u32;
             return Ok(0x800003fc | field << 21 | self.vi(c, dst)? << 16 | self.vf(c, src)? << 11);
         }
 
         let mask = lower_mask(c, &mut args)?;
-        let [src] = args.collect_exact(heap)?;
+        let [src] = args.collect_exact(&c.goos.heap)?;
         let code = if src.symi_e()? == sym!("P") {
             if self.unit != VuUnit::Vu1 {
                 return Err(src.err("reading P requires VU1"));
@@ -467,54 +465,52 @@ impl Program {
         mut args: ListIterator,
     ) -> Result<u32, Error> {
         let name = op.symi_e()?;
-        let reg = |arg| self.register(c, arg).map(Operand::Register);
+        let reg = |c: &mut FileCompiler, arg| self.register(c, arg).map(Operand::Register);
+        let ops = c.codegen.ops();
         let acc = Operand::Fixed(FixedKind::Acc);
         let encode = |opcode, operands: &[Operand]| {
             // The low 25 bits of an EE COP2 arithmetic instruction are the upper word.
-            c.codegen
-                .ops()
-                .encode(opcode, operands)
+            ops.encode(opcode, operands)
                 .map(|bits| bits & 0x01ff_ffff)
                 .map_err(|e| op.err(e))
         };
-        let heap = &c.goos.heap;
         let word = match name {
             sym!("nop") => encode(Opcode::Vnop, &[])?,
             sym!("clip.vf") => {
-                let a = args.next_e(heap)?;
-                let b = args.next_e(heap)?;
-                encode(Opcode::Vclip, &[reg(a)?, reg(b)?])?
+                let a = args.next_e(&c.goos.heap)?;
+                let b = args.next_e(&c.goos.heap)?;
+                encode(Opcode::Vclip, &[reg(c, a)?, reg(c, b)?])?
             }
             sym!("opmul") | sym!("opmsub") => {
                 let dst = if name == sym!("opmsub") {
-                    reg(args.next_e(heap)?)?
+                    reg(c, args.next_e(&c.goos.heap)?)?
                 } else {
                     acc
                 };
-                expect_acc(args.next_e(heap)?)?;
-                let a = args.next_e(heap)?;
-                let b = args.next_e(heap)?;
+                expect_acc(args.next_e(&c.goos.heap)?)?;
+                let a = args.next_e(&c.goos.heap)?;
+                let b = args.next_e(&c.goos.heap)?;
                 let code = if name == sym!("opmsub") {
                     Opcode::Vopmsub
                 } else {
                     Opcode::Vopmula
                 };
-                encode(code, &[dst, reg(a)?, reg(b)?])?
+                encode(code, &[dst, reg(c, a)?, reg(c, b)?])?
             }
             sym!("cvt.s.w") | sym!("cvt.w.s") => {
-                let dst = reg(args.next_e(heap)?)?;
+                let dst = reg(c, args.next_e(&c.goos.heap)?)?;
                 let mask = Imm(c.vu_mask(&mut args)?);
-                let src = reg(args.next_e(heap)?)?;
+                let src = reg(c, args.next_e(&c.goos.heap)?)?;
                 let mut code = if name == sym!("cvt.s.w") {
                     Opcode::Vitof0
                 } else {
                     Opcode::Vftoi0
                 };
                 if let Value::Pair(p) = args.p.value
-                    && heap.pairs.get(p).car.symi_e().ok() == Some(sym!(":fixed"))
+                    && c.goos.heap.pairs.get(p).car.symi_e().ok() == Some(sym!(":fixed"))
                 {
-                    args.next_e(heap)?;
-                    let bits = args.next_e(heap)?;
+                    args.next_e(&c.goos.heap)?;
+                    let bits = args.next_e(&c.goos.heap)?;
                     code = vu::fixed_conversion(code, c.constant_i64(bits)?, bits)?;
                 }
                 encode(code, &[mask, dst, src])?
@@ -523,28 +519,28 @@ impl Program {
                 let Some(Asm::Math(math)) = Asm::lookup(name) else {
                     return Err(op.err("expected an upper VU instruction"));
                 };
-                let d = args.next_e(heap)?;
+                let d = args.next_e(&c.goos.heap)?;
                 let to_acc = d.symi_e().ok() == Some(sym!("acc"));
-                let dst = if to_acc { acc } else { reg(d)? };
+                let dst = if to_acc { acc } else { reg(c, d)? };
                 let (vector, broadcast, scalar, immediate) = math.vu_opcodes(to_acc, op)?;
                 let mask = Imm(c.vu_mask(&mut args)?);
                 if matches!(math, AsmMath::Madd | AsmMath::Msub) {
-                    expect_acc(args.next_e(heap)?)?;
+                    expect_acc(args.next_e(&c.goos.heap)?)?;
                 }
-                let lhs = reg(args.next_e(heap)?)?;
-                let rhs = args.next_e(heap)?;
+                let lhs = reg(c, args.next_e(&c.goos.heap)?)?;
+                let rhs = args.next_e(&c.goos.heap)?;
                 if rhs.symi_e()? == sym!("I") {
                     encode(immediate, &[mask, dst, lhs, Operand::Fixed(FixedKind::I)])?
                 } else if self.register(c, rhs)? == Register::Vi(ViReg::Q) {
                     let code = scalar.ok_or_else(|| op.err("instruction cannot use Q"))?;
                     encode(code, &[mask, dst, lhs, Operand::Fixed(FixedKind::Q)])?
                 } else if let Value::Pair(p) = args.p.value
-                    && let Ok(lane) = vu::component(heap.pairs.get(p).car)
+                    && let Ok(lane) = vu::component(c.goos.heap.pairs.get(p).car)
                 {
-                    args.next_e(heap)?;
-                    encode(broadcast, &[Imm(Immediate::Lane(lane)), mask, dst, lhs, reg(rhs)?])?
+                    args.next_e(&c.goos.heap)?;
+                    encode(broadcast, &[Imm(Immediate::Lane(lane)), mask, dst, lhs, reg(c, rhs)?])?
                 } else {
-                    encode(vector, &[mask, dst, lhs, reg(rhs)?])?
+                    encode(vector, &[mask, dst, lhs, reg(c, rhs)?])?
                 }
             }
         };

@@ -300,9 +300,16 @@ impl FileCompiler<'_> {
         if let ValKind::Sum { terms, constant } = &addr.kind
             && let Ok(n) = i16::try_from(constant.unwrap_or(0))
         {
-            // Stores compute scaled indices from the base out. If the first term
-            // is already in a register, use it to start the sum.
+            // Use an already computed temporary as the accumulator when
+            // the base still needs to be loaded. Lexicals may be live later.
             let reg = match access {
+                _ if let [base, index] = terms.as_slice()
+                    && matches!(index.kind, ValKind::Reg(_))
+                    && !matches!(base.kind, ValKind::Reg(_) | ValKind::Local(_) | ValKind::Hreg(_)) =>
+                {
+                    self.sum(terms.iter().rev(), None, form)?
+                }
+                // Stores compute scaled indices from the base out.
                 Access::Store if matches!(terms[0].kind, ValKind::Scale(..)) => {
                     let (base, indices) = terms.split_last().unwrap();
                     self.sum(indices.iter().rev().chain([base]), None, form)?

@@ -3,7 +3,7 @@
 
 (deftype drawable (basic)
   ((id      int16) ;; visibility bit number
-   (bsphere vector :inline #t :print-as vector))
+   (bsphere sphere :inline #t :print-as vector))
   (:methods
     (defmethod login ((this _type_)) _type_)
     (defmethod draw ((this _type_) (parent _type_) (frame display-frame)) none)
@@ -20,3 +20,5 @@
 (deftype drawable-error (drawable)
   ((name string))
   (:documentation "Draws a sphere and an error message at the center of the bounding sphere."))
+
+(defun-extern sphere-in-view-frustum? ((sphere sphere)) symbol)

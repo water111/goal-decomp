@@ -422,6 +422,7 @@ pub enum Ir {
         condition: BranchCondition,
         target: LabelId,
         likely: bool,
+        link: bool,
     },
     Call(u8),
     MoveFloat(IrReg, f32),
@@ -460,7 +461,7 @@ impl Ir {
     }
 
     pub fn branch(condition: BranchCondition, target: LabelId, likely: bool) -> Self {
-        Ir::Branch { condition, target, likely }
+        Ir::Branch { condition, target, likely, link: false }
     }
 
     pub fn nop() -> Self {

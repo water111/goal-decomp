@@ -211,6 +211,17 @@ impl FileCompiler<'_> {
             if dest.inline || dest.array.is_some() {
                 return this.compile_inline(data, dest, form);
             }
+            if let Value::Pair(pair) = form.value
+                && this.goos.heap.pairs.get(pair).car.symi_e().ok() == Some(sym!("type-ref"))
+            {
+                let ty = this.ty("type");
+                if !this.typespec_matches(dest.ty, ty)? {
+                    return Err(form.err("type reference is incompatible with destination"));
+                }
+                let link = this.static_type_ref(form)?;
+                data.link(dest.offset, link, form)?;
+                return Ok(POINTER_SIZE.into());
+            }
             let value = this.static_reference(form)?;
             this.write_reference(data, dest.offset, dest.ty, value, form)?;
             Ok(POINTER_SIZE.into())
@@ -271,6 +282,26 @@ impl FileCompiler<'_> {
             return Err(heap.err("expected 'static allocation"));
         }
         Ok(name)
+    }
+
+    // Static tables can refer to types defined in a level package.
+    // The linker needs their method counts before those packages load.
+    fn static_type_ref(&mut self, form: Object) -> Result<DataLink, Error> {
+        let [_, name, key, count] = it(form).collect_exact(&self.goos.heap)?;
+        if key.symi_e()? != sym!(":method-count") {
+            return Err(key.err("expected :method-count"));
+        }
+        let methods = self.constant_u32(count)?;
+        if methods >= 128 {
+            return Err(count.err("too many methods for a type link"));
+        }
+        let id = name.symi_e()?;
+        if let Some(ty) = self.defs.try_lookup_type(id, name.span)
+            && ty.methods.len() != methods as usize
+        {
+            return Err(count.err("method count does not match type definition"));
+        }
+        Ok(DataLink::Type(id, methods as u8))
     }
 
     fn static_reference(&mut self, form: Object) -> Result<Val, Error> {
@@ -502,12 +533,13 @@ impl FileCompiler<'_> {
                 let mut tail = form;
                 while let Value::Pair(id) = tail.value {
                     let pair = self.goos.heap.pairs.get(id);
-                    items.push(pair.car);
-                    tail = pair.cdr;
+                    let (first, rest) = (pair.car, pair.cdr);
+                    items.push(self.quoted_value(first, depth + 1)?);
+                    tail = rest;
                 }
                 let mut result = self.quoted_value(tail, depth + 1)?;
-                for item in items.into_iter().rev() {
-                    let first = self.quoted_value(item, depth + 1)?;
+                // Allocate the contents in source order, then cons from the tail.
+                for first in items.into_iter().rev() {
                     result = self.static_pair(first, result, form)?;
                 }
                 Ok(result)
@@ -516,7 +548,10 @@ impl FileCompiler<'_> {
                 Err(form.err("boxed numbers in quoted data are not implemented"))
             }
             Value::EmptyList => Ok(self.simple_val("pair", ValKind::EmptyList)),
-            Value::String(id) => Ok(self.simple_val("string", ValKind::String(id))),
+            Value::String(id) => {
+                let data = self.string_id(id, form)?;
+                Ok(self.simple_val("string", ValKind::Static(data)))
+            }
             _ => Ok(self.simple_val("symbol", ValKind::Symbol(form.symi_e()?))),
         }
     }
@@ -556,6 +591,11 @@ impl FileCompiler<'_> {
     // Unlike ordinary arithmetic, a field can also be initialized by a nested
     // constructor. Build it first so its bits can fold into the enclosing word.
     fn fold_field(&mut self, form: Object) -> Result<(Object, Option<Val>), Error> {
+        // In static data every field must resolve to a constant, including
+        // values known only after compilation, such as VU label addresses.
+        if !self.emit_enabled {
+            return Ok((form, Some(self.compile_form(form, false)?)));
+        }
         self.with_expanded_form(form, |this, form| {
             if let Value::Pair(pair) = form.value
                 && this.goos.heap.pairs.get(pair).car.symi_e().ok() == Some(sym!("new"))
@@ -702,7 +742,7 @@ impl FileCompiler<'_> {
                 return self.gpr_op(Opcode::Ori, [VReg(reg), imm(Immediate::U16(n))], form);
             }
         }
-        let constant = self.new_integer(bits as i64, LoadKind::Direct, form)?;
+        let constant = self.new_integer(bits as i64, LoadKind::Operand, form)?;
         self.merge_bits(reg, constant, form)
     }
 
@@ -713,10 +753,10 @@ impl FileCompiler<'_> {
         form: Object,
     ) -> Result<VRegId, Error> {
         let mut half = |bits, reg: Option<VRegId>| {
-            if bits == 0 && reg.is_none() {
-                Ok(gpr(Gpr::R0))
-            } else {
-                self.merge_constant_bits(bits, reg, form).map(VReg)
+            match reg {
+                Some(_) => self.merge_constant_bits(bits, reg, form).map(VReg),
+                None if bits == 0 => Ok(gpr(Gpr::R0)),
+                None => self.new_integer(bits as i64, LoadKind::Direct, form).map(VReg),
             }
         };
         let hi = half((bits >> 64) as u64, regs[1])?;

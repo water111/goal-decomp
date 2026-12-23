@@ -1,0 +1,217 @@
+;; The EE builds a DMA chain for each shrub prototype by linking each new
+;; instance to the previous one. VU1 draws up to ten instances at a time,
+;; alternating between two banks so VIF can fill one while VU1 reads the other.
+;;
+;; Each tag uploads four matrix rows and a color to its slot. DMA visits
+;; the slots in reverse order. Slot 9 falls through to the full bank count,
+;; slots 8..1 link to the previous instance, and slot 0 falls through to
+;; MSCALF to draw the bank.
+(defmacro shrub-matrix-tag (bank slot id)
+  `(new 'static 'dma-packet
+     :dma (new 'static 'dma-tag :id (dma-tag-id ,id) :qwc SHRUB_INSTANCE_QWC)
+     :vif1 (new 'static 'vif-tag :cmd (vif-tag-type unpack-v4-32)
+             :num SHRUB_INSTANCE_QWC :imm (+ ,bank 1 (* ,slot SHRUB_INSTANCE_QWC)))))
+
+;; UNPACK consumes the last word of the DMA tag as its one scalar payload.
+(defmacro shrub-count-tag (bank count)
+  `(new 'static 'dma-packet
+     :dma (new 'static 'dma-tag :id (dma-tag-id next))
+     :vif0 (new 'static 'vif-tag :cmd (vif-tag-type unpack-s-32) :num 1 :imm ,bank)
+     :vif1 ,count))
+
+(defconstant VIF_STCYCL_3_1
+  (new 'static 'vif-tag :cmd (vif-tag-type stcycl)
+    :imm (new 'static 'vif-stcycl-imm :cl 3 :wl 1)))
+
+;; Near shrubs use the generic VU1 program. Each header starts with a
+;; matrix, tint and vertex count. The strip data starts at header + 7.
+;; The three UNPACKs interleave ST, color and position in the input bank.
+;;
+;; The EE prepends each fragment to the chain and walks this table backwards.
+;; When the list is complete, the next unused template supplies the initial
+;; cursors in stores.zw. The first fixup switches headers and reads the
+;; input bank immediately following that unused slot.
+(defmacro shrub-near-template (header bank next)
+  (let ((stream `(+ (* ,bank GENERIC_VU1_INBUF_SIZE) GENERIC_VU1_INBUF_FIRST)))
+    `(new 'static 'shrub-near-packet
+       :matrix-tmpl
+         (new 'static 'dma-packet
+           :dma (new 'static 'dma-tag :id (dma-tag-id cnt) :qwc 6)
+           :vif0 VIF_STCYCL_4_4
+           :vif1 (new 'static 'vif-tag :imm ,header :num 6 :cmd (vif-tag-type unpack-v4-32)))
+       :header-tmpl
+         (new 'static 'dma-packet
+           :dma (new 'static 'dma-tag :id (dma-tag-id ref))
+           :vif1 (new 'static 'vif-tag :imm (+ ,header 7) :cmd (vif-tag-type unpack-v4-32)))
+       :stq-tmpl
+         (new 'static 'dma-packet
+           :dma (new 'static 'dma-tag :id (dma-tag-id ref))
+           :vif0 VIF_STCYCL_3_1
+           :vif1 (new 'static 'vif-tag :imm ,stream :cmd (vif-tag-type unpack-v2-16)))
+       :color-tmpl
+         (new 'static 'dma-packet
+           :dma (new 'static 'dma-tag :id (dma-tag-id ref))
+           :vif1 (new 'static 'vif-tag :cmd (vif-tag-type unpack-v3-8)
+                   :imm (new 'static 'vif-unpack-imm :addr (1+ ,stream) :usn 1)))
+       :vertex-tmpl
+         (new 'static 'dma-packet
+           :dma (new 'static 'dma-tag :id (dma-tag-id ref))
+           :vif1 (new 'static 'vif-tag :imm (+ ,stream 2) :cmd (vif-tag-type unpack-v3-16)))
+       :mscal-tmpl
+         (new 'static 'dma-packet
+           :dma (new 'static 'dma-tag :id (dma-tag-id next))
+           :vif0 VIF_STCYCL_4_4
+           :vif1 (new 'static 'vif-tag :cmd (vif-tag-type mscal) :imm (label& generic-vu1-block fixup)))
+       :init-tmpl
+         (new 'static 'dma-packet
+           :dma (new 'static 'dma-tag :id (dma-tag-id next) :qwc 2)
+           :vif0 VIF_STCYCL_4_4
+           :vif1 (new 'static 'vif-tag :cmd (vif-tag-type unpack-v4-32) :num 1 :imm GENERIC_STORES))
+       :init-data
+         (new 'static 'array uint32 8
+           0 0 ,header (* ,next GENERIC_VU1_INBUF_SIZE)
+           0 0 0 (new 'static 'vif-tag :cmd (vif-tag-type mscalf)
+                   :imm (label& generic-vu1-block set-buffers))))))
+
+(define *instance-shrub-work*
+  (new 'static 'instance-shrub-work
+    :matrix-tmpl
+      (new 'static 'inline-array dma-packet 20
+        (shrub-matrix-tag SHRUB_BANK_A 0 cnt)
+        (shrub-matrix-tag SHRUB_BANK_A 1 next)
+        (shrub-matrix-tag SHRUB_BANK_A 2 next)
+        (shrub-matrix-tag SHRUB_BANK_A 3 next)
+        (shrub-matrix-tag SHRUB_BANK_A 4 next)
+        (shrub-matrix-tag SHRUB_BANK_A 5 next)
+        (shrub-matrix-tag SHRUB_BANK_A 6 next)
+        (shrub-matrix-tag SHRUB_BANK_A 7 next)
+        (shrub-matrix-tag SHRUB_BANK_A 8 next)
+        (shrub-matrix-tag SHRUB_BANK_A 9 cnt)
+
+        (shrub-matrix-tag SHRUB_BANK_B 0 cnt)
+        (shrub-matrix-tag SHRUB_BANK_B 1 next)
+        (shrub-matrix-tag SHRUB_BANK_B 2 next)
+        (shrub-matrix-tag SHRUB_BANK_B 3 next)
+        (shrub-matrix-tag SHRUB_BANK_B 4 next)
+        (shrub-matrix-tag SHRUB_BANK_B 5 next)
+        (shrub-matrix-tag SHRUB_BANK_B 6 next)
+        (shrub-matrix-tag SHRUB_BANK_B 7 next)
+        (shrub-matrix-tag SHRUB_BANK_B 8 next)
+        (shrub-matrix-tag SHRUB_BANK_B 9 cnt))
+
+    ;; mod-count indexes the next free slot. At 0 we just filled bank B,
+    ;; and at 10 we just filled bank A.
+    :count-tmpl
+      (new 'static 'inline-array dma-packet 20
+        (shrub-count-tag SHRUB_BANK_B 10)
+
+        (shrub-count-tag SHRUB_BANK_A 1)
+        (shrub-count-tag SHRUB_BANK_A 2)
+        (shrub-count-tag SHRUB_BANK_A 3)
+        (shrub-count-tag SHRUB_BANK_A 4)
+        (shrub-count-tag SHRUB_BANK_A 5)
+        (shrub-count-tag SHRUB_BANK_A 6)
+        (shrub-count-tag SHRUB_BANK_A 7)
+        (shrub-count-tag SHRUB_BANK_A 8)
+        (shrub-count-tag SHRUB_BANK_A 9)
+        (shrub-count-tag SHRUB_BANK_A 10)
+
+        (shrub-count-tag SHRUB_BANK_B 1)
+        (shrub-count-tag SHRUB_BANK_B 2)
+        (shrub-count-tag SHRUB_BANK_B 3)
+        (shrub-count-tag SHRUB_BANK_B 4)
+        (shrub-count-tag SHRUB_BANK_B 5)
+        (shrub-count-tag SHRUB_BANK_B 6)
+        (shrub-count-tag SHRUB_BANK_B 7)
+        (shrub-count-tag SHRUB_BANK_B 8)
+        (shrub-count-tag SHRUB_BANK_B 9))
+
+    :mscalf-tmpl (new 'static 'dma-packet
+                   :dma (new 'static 'dma-tag :id (dma-tag-id next))
+                   :vif0 (new 'static 'vif-tag :cmd (vif-tag-type mscalf)))
+    :mscalf-ret-tmpl (new 'static 'dma-packet
+                       :dma (new 'static 'dma-tag :id (dma-tag-id ret))
+                       :vif0 (new 'static 'vif-tag :cmd (vif-tag-type mscalf)))
+    :adgif-tmpl
+      (new 'static 'dma-gif-packet
+        :dma-vif (new 'static 'dma-packet
+                   :dma (new 'static 'dma-tag :qwc 6 :id (dma-tag-id next))
+                   :vif1 (new 'static 'vif-tag :imm 6 :cmd (vif-tag-type direct)))
+        :gif (new 'static 'array uint64 2
+               (new 'static 'gif-tag64 :nloop 5 :eop 1 :nreg 1) (gs-reg-list ad)))
+    :billboard-tmpl
+      (new 'static 'dma-gif-packet
+        :dma-vif (new 'static 'dma-packet
+                   :dma (new 'static 'dma-tag :qwc 13 :id (dma-tag-id next))
+                   :vif1 (new 'static 'vif-tag :imm 13 :cmd (vif-tag-type direct)))
+        :gif (new 'static 'array uint64 2
+               (new 'static 'gif-tag64 :nloop 4 :eop 1 :nreg 3 :pre 1 :prim #x7c)
+               (gs-reg-list st rgbaq xyzf2)))
+
+    ;; Two headers and three input banks repeat every six fragments.
+    :shrub-near-packets
+      (new 'static 'inline-array shrub-near-packet SHRUB_NEAR_PACKET_COUNT
+        (shrub-near-template GENERIC_VU1_HEADER_A 0 1)
+        (shrub-near-template GENERIC_HEADER_B     1 2)
+        (shrub-near-template GENERIC_VU1_HEADER_A 2 0)
+        (shrub-near-template GENERIC_HEADER_B     0 1)
+        (shrub-near-template GENERIC_VU1_HEADER_A 1 2)
+        (shrub-near-template GENERIC_HEADER_B     2 0))
+    :dma-ref (new 'static 'dma-packet :dma (new 'static 'dma-tag :id (dma-tag-id ref)))
+    :dma-end (new 'static 'dma-packet :dma (new 'static 'dma-tag :id (dma-tag-id end)))
+    :wind-const (static-vector 0.5 100.0 0.0166 -1.0)
+    :constants (static-vector 128.0 1.0 0.0 0.0)
+
+    ;; At 2^15, adding (channel << 8) to the float bits adds channel to
+    ;; the value. The EE packs RGB this way and writes alpha separately.
+    :color-constant (new 'static 'vector4w
+                      :x (the-as int 32768.0)
+                      :y (the-as int 32768.0)
+                      :z (the-as int 32768.0))
+
+    ;; mod-count is the instance count modulo 20. Draw the newest bank
+    ;; first. Counts 1..10 start in A (1), 11..19 and 0 start in B (0).
+    :start-bank (new 'static 'array uint8 20
+                  0 1 1 1 1 1 1 1 1 1
+                  1 0 0 0 0 0 0 0 0 0)))
+
+(set! (-> *instance-shrub-work* mscalf-tmpl vif0 imm) (label& shrub-vu1-block draw))
+(set! (-> *instance-shrub-work* mscalf-ret-tmpl vif0 imm) (label& shrub-vu1-block draw))
+
+(defun upload-generic-shrub ((buf dma-buffer) (frag generic-shrub-fragment)
+                             (matrix-addr int) (stream-addr int))
+  "Upload the camera, fragment header and three vertex streams for a near shrub."
+  (dma-buffer-add-cnt-vif2 buf 6 VIF_STCYCL_4_4
+    (new 'static 'vif-tag :num 6 :cmd (vif-tag-type unpack-v4-32)
+      :imm (the uint (new 'static 'vif-unpack-imm :addr matrix-addr))))
+  (matrix-copy! (the matrix (-> buf base)) (-> *math-camera* camera-temp))
+  (&+! (-> buf base) (size-of matrix))
+  (let* ((dma buf)
+         (data (the vector4w-2 (-> dma base))))
+    (set! (-> data vector 0 x) (the-as int 1.0))
+    (set! (-> data vector 0 y) (the-as int 1.0))
+    (set! (-> data vector 0 z) (the-as int 1.0))
+    (set! (-> data vector 0 w) 128)
+    (set! (-> data vector 1 x) (-> frag vtx-cnt))
+    (set! (-> data vector 1 y) 0)
+    (set! (-> data vector 1 z) 0)
+    (set! (-> data vector 1 w) 0)
+    (set! (-> dma base) (&+ (the pointer data) (size-of vector4w-2))))
+  (dma-buffer-add-ref-vif2 buf (-> frag cnt-qwc) (-> frag cnt) 0
+    (new 'static 'vif-tag :cmd (vif-tag-type unpack-v4-32) :num (-> frag cnt-qwc)
+      :imm (new 'static 'vif-unpack-imm :addr (+ matrix-addr 6))))
+  (dma-buffer-add-ref-vif2 buf (-> frag stq-qwc) (-> frag stq) VIF_STCYCL_3_1
+    (new 'static 'vif-tag :cmd (vif-tag-type unpack-v2-16)
+      :num (-> frag vtx-cnt)
+      :imm (new 'static 'vif-unpack-imm :addr stream-addr)))
+  (dma-buffer-add-ref-vif2 buf (-> frag col-qwc) (-> frag col) 0
+    (new 'static 'vif-tag :cmd (vif-tag-type unpack-v3-8)
+      :num (-> frag vtx-cnt)
+      :imm (new 'static 'vif-unpack-imm :addr (+ stream-addr 1))))
+  (dma-buffer-add-ref-vif2 buf (-> frag vtx-qwc) (-> frag vtx) 0
+    (new 'static 'vif-tag :cmd (vif-tag-type unpack-v3-16)
+      :num (-> frag vtx-cnt)
+      :imm (new 'static 'vif-unpack-imm :addr (+ stream-addr 2))))
+  (dma-buffer-add-cnt-vif2 buf 0 VIF_STCYCL_4_4
+    (new 'static 'vif-tag :imm 10 :cmd (vif-tag-type mscal)))
+  buf)

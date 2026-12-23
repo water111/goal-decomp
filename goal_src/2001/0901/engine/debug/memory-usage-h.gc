@@ -137,16 +137,21 @@
     (defmethod calculate-total ((this _type_)) int)
     (defmethod print-mem-usage ((this _type_) (lev level) (destination object)) none)))
 
-(defmacro mem-usage-add! (usage kind count size)
-  "Record an allocation and its size rounded up to the next quadword."
+(defmacro mem-usage-record! (usage kind count size &key (name #f))
+  "Update one category without changing the length of the table."
   (with-gensyms (bytes)
     `(begin
-       (set! (-> ,usage length) (max (1+ (the int (mem-usage-id ,kind))) (-> ,usage length)))
-       (set! (-> ,usage data (mem-usage-id ,kind) name) ,(symbol->string kind))
+       (set! (-> ,usage data (mem-usage-id ,kind) name) ,(or name (symbol->string kind)))
        (+! (-> ,usage data (mem-usage-id ,kind) count) ,count)
        (let ((,bytes ,size))
          (+! (-> ,usage data (mem-usage-id ,kind) used) ,bytes)
          (+! (-> ,usage data (mem-usage-id ,kind) total) (align16 ,bytes))))))
+
+(defmacro mem-usage-add! (usage kind count size &key (name #f))
+  "Extend the table to include this category and record the allocation."
+  `(begin
+     (set! (-> ,usage length) (max (1+ (the int (mem-usage-id ,kind))) (-> ,usage length)))
+     (mem-usage-record! ,usage ,kind ,count ,size :name ,name)))
 
 (defun-extern mem-size ((value basic) (print? symbol) (flags mem-usage-flags)) int)
 

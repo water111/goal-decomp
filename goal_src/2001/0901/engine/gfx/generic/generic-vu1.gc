@@ -1077,8 +1077,7 @@
   (when (logtest? *vu1-enable-user* (vu1-user generic))
     (dma-buffer-add-vu-function buf generic-vu1-block 1)
     (dma-buffer-add-gs-set buf
-      :test-1 (new 'static 'gs-test :ate 1 :atst (gs-atest gequal) :aref #x26 :afail 1
-                :zte 1 :ztst (gs-ztest gequal))
+      :test-1 *gs-atest-trans*
       :zbuf-1 zbuf)
     (generic-add-constants buf alpha-blend)
     (dma-buffer-add-cnt-vif2 buf 2

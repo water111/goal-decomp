@@ -67,17 +67,17 @@
    (pad0              uint8 :offset 58)
    (pad1              uint8 :offset 59)
    (generic           generic-tfragment))
-  (:documentation "One independently culled terrain patch with up to two levels of subdivision."))
+  (:documentation "A tessellating fragment with a base mesh and up to two levels of subdivision."))
 
 (deftype drawable-inline-array-tfrag (drawable-inline-array)
   ((data tfragment 1 :inline #t))
   (:inspector #f)
-  (:documentation "Terrain patches at the leaves of the drawable tree."))
+  (:documentation "Tessellating fragments at the leaves of the drawable tree."))
 
 (deftype drawable-inline-array-trans-tfrag (drawable-inline-array-tfrag)
   ((data2 tfragment 1 :inline #t))
   (:inspector #f)
-  (:documentation "Array of terrain fragments for the transparent pass."))
+  (:documentation "Tessellating fragments for the transparent pass."))
 
 (deftype drawable-tree-tfrag (drawable-tree)
   ((time-of-day-pal time-of-day-palette :offset 12)
@@ -85,8 +85,8 @@
   (:inspector #f)
   (:documentation
    "Each array holds one level of the tree, starting at the root. The last array
-    contains terrain patches. The others contain bounding spheres in draw-nodes.
-    All patches in the tree share one time-of-day palette."))
+    contains the fragments. The others contain bounding spheres in draw-nodes.
+    All fragments in the tree share one time-of-day palette."))
 
 (deftype drawable-tree-trans-tfrag (drawable-tree-tfrag)
   ()
@@ -132,7 +132,7 @@
    (dists       tfrag-dists :inline #t :overlay-at (-> data 40))
    (k0s         uint128 2 :overlay-at (-> data 40))
    (k1s         uint128 2 :overlay-at (-> data 48)))
-  (:documentation "VU1 constants and GIF templates for terrain drawing."))
+  (:documentation "VU1 constants and GIF templates for drawing tfrags."))
 
 (deftype tfrag-control (structure)
   ((num-base-points           uint32)
@@ -177,11 +177,11 @@
    (strips       int32)
    (drawpoints   int32)
    (vif          int32))
-  (:documentation "Terrain geometry counts for the current frame."))
+  (:documentation "Tfrag geometry counts for the current frame."))
 
 (deftype tfrag-packet (structure)
   ((tag uint128 2))
-  (:documentation "Pair of terrain packet tags."))
+  (:documentation "Pair of tfrag packet tags."))
 
 (deftype tfrag-work (structure)
   ((base-tmpl             dma-packet :inline #t)
@@ -211,16 +211,25 @@
    (near-wait-to-spr      uint32))
   (:documentation
    "DMA packet templates, distance thresholds and visibility pointers for the
-    terrain pass. The near pass tracks scratchpad stalls separately."))
+    far pass. The near pass tracks scratchpad stalls separately."))
+
+(defconstant TFRAG_BATCH_SIZE 16)
+(defconstant TFRAG_PACKET_QWC 128)
 
 (deftype tfrag-dma (structure)
-  ((banka  tfragment 16 :inline #t)
-   (bankb  tfragment 16 :inline #t)
-   (outa   uint128 128)
-   (outb   uint128 128)
+  ((banka  tfragment TFRAG_BATCH_SIZE :inline #t)
+   (bankb  tfragment TFRAG_BATCH_SIZE :inline #t)
+   (outa   uint128 TFRAG_PACKET_QWC)
+   (outb   uint128 TFRAG_PACKET_QWC)
    (colors rgba 2048))
   (:documentation
    "Double-buffered fragment headers and output packets in scratchpad memory.
     Both banks share the current time-of-day palette."))
 
 (define-extern *tfrag-work* tfrag-work)
+
+(defun-extern draw-drawable-tree-tfrag ((tree drawable-tree-tfrag)) drawable-tree-tfrag)
+(defun-extern draw-drawable-tree-trans-tfrag
+  ((tree drawable-tree-trans-tfrag)) drawable-tree-trans-tfrag)
+(defun-extern draw-drawable-tree-dirt-tfrag
+  ((tree drawable-tree-dirt-tfrag)) drawable-tree-dirt-tfrag)

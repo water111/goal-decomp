@@ -39,8 +39,9 @@ pub(super) enum Asm {
     MoveQuad,
     Branch { likely: bool },
     BranchCop1(bool),
+    BranchAndLink,
     BranchZero(fn(IrReg) -> BranchCondition),
-    BranchSign(fn(IrReg) -> BranchCondition, bool),
+    BranchSign { condition: fn(IrReg) -> BranchCondition, likely: bool, link: bool },
 }
 
 pub(super) fn gpr_by_name(name: &str) -> Option<Gpr> {
@@ -103,6 +104,8 @@ impl Asm {
             sym!("and.q") => Self::Generic(Opcode::Pand),
             sym!("or.q") => Self::Generic(Opcode::Por),
             sym!("nor.q") => Self::Generic(Opcode::Pnor),
+            sym!("slt.l") => Self::RegOrImm { immediate: Opcode::Slti, variable: Opcode::Slt },
+            sym!("slt.ul") => Self::RegOrImm { immediate: Opcode::Sltiu, variable: Opcode::Sltu },
             sym!("and.l") => Self::RegOrImm { immediate: Opcode::Andi, variable: Opcode::And },
             sym!("or.l") => Self::RegOrImm { immediate: Opcode::Ori, variable: Opcode::Or },
             sym!("xor.l") => Self::RegOrImm { immediate: Opcode::Xori, variable: Opcode::Xor },
@@ -133,15 +136,18 @@ impl Asm {
             sym!("sr.vuh") => Self::Generic(Opcode::Psrlh),
             sym!("mfhl.uw") => Self::Generic(Opcode::PmfhlUw),
             sym!("inte.vh") => Self::Generic(Opcode::Pinteh),
+            sym!("ex.even.vw") => Self::Generic(Opcode::Pexew),
             sym!("min.vh") => Self::Generic(Opcode::Pminh),
             sym!("max.vh") => Self::Generic(Opcode::Pmaxh),
             sym!("pack.vb") => Self::Generic(Opcode::Ppacb),
+            sym!("pack.vw") => Self::Generic(Opcode::Ppacw),
             sym!("pack.vh") => Self::Generic(Opcode::Ppach),
             sym!("rot3.vw") => Self::Generic(Opcode::Prot3w),
             sym!("add.s") => Self::Generic(Opcode::Adds),
             sym!("c.eq.s") => Self::Generic(Opcode::Ceqs),
             sym!("c.lt.s") => Self::Generic(Opcode::Clts),
             sym!("sub.s") => Self::Generic(Opcode::Subs),
+            sym!("max.s") => Self::Generic(Opcode::Maxs),
             sym!("mul.s") => Self::Generic(Opcode::Muls),
             sym!("div.s") => Self::Generic(Opcode::Divs),
             sym!("sqrt.s") => Self::Generic(Opcode::Sqrts),
@@ -217,15 +223,20 @@ impl Asm {
             sym!("b.likely") => Self::Branch { likely: true },
             sym!("bc1t") => Self::BranchCop1(true),
             sym!("bc1f") => Self::BranchCop1(false),
+            sym!("bal") => Self::BranchAndLink,
             sym!("b.z") => Self::BranchZero(BranchCondition::Zero),
             sym!("b.nz") => Self::BranchZero(BranchCondition::Nonzero),
-            sym!("b.lt") => Self::BranchSign(BranchCondition::LtZero, false),
-            sym!("b.le") => Self::BranchSign(BranchCondition::LeZero, false),
-            sym!("b.ge") => Self::BranchSign(BranchCondition::GeZero, false),
-            sym!("b.gt") => Self::BranchSign(BranchCondition::GtZero, false),
-            sym!("b.lt.likely") => Self::BranchSign(BranchCondition::LtZero, true),
-            sym!("b.le.likely") => Self::BranchSign(BranchCondition::LeZero, true),
-            sym!("b.ge.likely") => Self::BranchSign(BranchCondition::GeZero, true),
+            sym!("b.lt") => Self::BranchSign { condition: BranchCondition::LtZero, likely: false, link: false },
+            sym!("b.le") => Self::BranchSign { condition: BranchCondition::LeZero, likely: false, link: false },
+            sym!("b.ge") => Self::BranchSign { condition: BranchCondition::GeZero, likely: false, link: false },
+            sym!("b.gt") => Self::BranchSign { condition: BranchCondition::GtZero, likely: false, link: false },
+            sym!("b.lt.likely") => Self::BranchSign { condition: BranchCondition::LtZero, likely: true, link: false },
+            sym!("b.le.likely") => Self::BranchSign { condition: BranchCondition::LeZero, likely: true, link: false },
+            sym!("b.ge.likely") => Self::BranchSign { condition: BranchCondition::GeZero, likely: true, link: false },
+            sym!("bal.lt") => Self::BranchSign { condition: BranchCondition::LtZero, likely: false, link: true },
+            sym!("bal.ge") => Self::BranchSign { condition: BranchCondition::GeZero, likely: false, link: true },
+            sym!("bal.lt.likely") => Self::BranchSign { condition: BranchCondition::LtZero, likely: true, link: true },
+            sym!("bal.ge.likely") => Self::BranchSign { condition: BranchCondition::GeZero, likely: true, link: true },
             sym!("m.c0") => Self::MoveCop0,
             _ => return None,
         })
@@ -716,6 +727,11 @@ impl FileCompiler<'_> {
                 let target = self.label_reference(name, form.span_e()?)?;
                 Ir::branch(BranchCondition::Cop1(truth), target, false)
             }
+            Asm::BranchAndLink => {
+                let [name] = args.collect_exact(&self.goos.heap)?;
+                let target = self.label_reference(name, form.span_e()?)?;
+                Ir::Branch { condition: BranchCondition::Always, target, likely: false, link: true }
+            }
             Asm::Branch { likely } => {
                 let first = args.next_e(&self.goos.heap)?;
                 let (condition, name) = if !likely && args.ended() {
@@ -727,18 +743,20 @@ impl FileCompiler<'_> {
                 let target = self.label_reference(name, form.span_e()?)?;
                 Ir::branch(condition, target, likely)
             }
-            Asm::BranchZero(condition) | Asm::BranchSign(condition, _) => {
-                let reg = self.asm_gpr_src(args.next_e(&self.goos.heap)?)?;
-                if matches!(op, Asm::BranchSign(..)) {
-                    let rhs = args.next_e(&self.goos.heap)?;
-                    if self.constant_i64(rhs)? != 0 {
-                        return Err(rhs.err("only comparisons with zero are implemented"));
-                    }
-                }
-                let condition = condition(reg);
-                let [name] = args.collect_exact(&self.goos.heap)?;
+            Asm::BranchZero(condition) => {
+                let [src, name] = args.collect_exact(&self.goos.heap)?;
+                let reg = self.asm_gpr_src(src)?;
                 let target = self.label_reference(name, form.span_e()?)?;
-                Ir::branch(condition, target, matches!(op, Asm::BranchSign(_, true)))
+                Ir::branch(condition(reg), target, false)
+            }
+            Asm::BranchSign { condition, likely, link } => {
+                let [src, rhs, name] = args.collect_exact(&self.goos.heap)?;
+                let reg = self.asm_gpr_src(src)?;
+                if self.constant_i64(rhs)? != 0 {
+                    return Err(rhs.err("only comparisons with zero are implemented"));
+                }
+                let target = self.label_reference(name, form.span_e()?)?;
+                Ir::Branch { condition: condition(reg), target, likely, link }
             }
         };
         self.emit(ir, form)?;

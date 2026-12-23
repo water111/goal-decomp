@@ -100,7 +100,7 @@ impl Ir {
                 Some(VReg(*dst))
             }
             Ir::LabelOffset(dst, ..) | Ir::AddressHi(dst, _) => Some(VReg(*dst)),
-            Ir::Branch { condition, .. } => {
+            Ir::Branch { condition, link, .. } => {
                 match condition {
                     BranchCondition::Always | BranchCondition::Cop1(_) => (),
                     BranchCondition::Truthy(reg) | BranchCondition::Falsy(reg) => {
@@ -122,7 +122,7 @@ impl Ir {
                         src.push(test.clone());
                     }
                 }
-                None
+                link.then(|| IrReg::Hreg(gprr(Gpr::RA)))
             }
             Ir::StoreGlobal(_, value) => {
                 src.push(value.clone());
@@ -169,16 +169,14 @@ fn find_basic_blocks(function: &Function) -> Vec<BasicBlock> {
             }
             [
                 ..,
-                Ir::Branch {
-                    target,
-                    likely,
-                    condition,
-                },
+                Ir::Branch { target, likely, condition, link },
                 _,
             ] if start < end => {
                 let target = starts.binary_search(&function.label_pos(*target)).unwrap();
                 successors.push(target);
-                if !likely && !matches!(condition, BranchCondition::Always) && target != i + 1 {
+                // A linked branch can return to the instruction after the delay slot.
+                let falls_through = !likely && !matches!(condition, BranchCondition::Always);
+                if (*link || falls_through) && target != i + 1 {
                     successors.push(i + 1);
                 }
             }
@@ -754,10 +752,9 @@ impl Codegen {
             if spill.eliminate {
                 continue;
             }
-            if in_slot && (!spill.loads.is_empty() || spill.store.is_some()) {
+            if in_slot && spill.store.is_some() {
                 return Err("cannot spill in a delay slot".into());
             }
-            in_slot = ir.has_delay_slot();
             if let Ir::Asm(op, _) = &ir
                 && !spill.loads.is_empty()
                 && self.ops.info(*op).operands.iter().any(|spec| {
@@ -785,6 +782,11 @@ impl Codegen {
                     continue;
                 }
 
+                // A move above can be replaced by one load in the slot.
+                // Inserting a load before another instruction would displace it.
+                if in_slot {
+                    return Err("cannot insert a reload in a delay slot".into());
+                }
                 let reg = function.new_reg(def);
                 let load = place.access(place.layout.load_op(def.kind)?, IrReg::VReg(reg));
                 emit(function, &mut instructions, load)?;
@@ -795,6 +797,7 @@ impl Codegen {
                 }
             }
 
+            in_slot = ir.has_delay_slot();
             // A copy into a spilled register can store its source directly
             // when neither the move nor the store changes register class.
             let output = spill.store.map(|(reg, slot)| (reg, slots[slot]));
@@ -860,10 +863,12 @@ impl Codegen {
         let mut positions = Vec::with_capacity(function.code.len() + 1);
         let mut word = seg.offset() / 4;
         for (ir, inst) in function.code.iter().zip(&allocated.instructions) {
-            positions.push(word as i32);
+            // A label on an alignment directive targets the aligned instruction.
             if let Ir::Align(words) = ir {
                 word = word.next_multiple_of(*words);
-            } else if !inst.eliminated {
+            }
+            positions.push(word as i32);
+            if !matches!(ir, Ir::Align(_)) && !inst.eliminated {
                 word += 1;
             }
         }
@@ -906,35 +911,28 @@ impl Codegen {
                     inst.asm_operands(function, self.ops.info(*op), args, &mut operands);
                     self.emit(seg, *op, &operands)?;
                 }
-                Ir::Branch {
-                    condition,
-                    target,
-                    likely,
-                } => {
+                Ir::Branch { condition, target, likely, link } => {
                     use BranchCondition::*;
-                    let opcode = match (condition, likely) {
-                        (Always, _) | (Eq(..) | Zero(_) | Falsy(_), false) => Opcode::Beq,
-                        (Eq(..) | Zero(_) | Falsy(_), true) => Opcode::Beql,
-                        (Ne(..) | Nonzero(_) | Truthy(_), false) => Opcode::Bne,
-                        (Ne(..) | Nonzero(_) | Truthy(_), true) => Opcode::Bnel,
-                        (GtZero(_), true) => Opcode::Bgtzl,
-                        (GtZero(_), false) => Opcode::Bgtz,
-                        (LeZero(_), true) => Opcode::Blezl,
-                        (LeZero(_), false) => Opcode::Blez,
-                        (GeZero(_), true) => Opcode::Bgezl,
-                        (GeZero(_), false) => Opcode::Bgez,
-                        (LtZero(_), true) => Opcode::Bltzl,
-                        (LtZero(_), false) => Opcode::Bltz,
-                        (Cop1(false), false) => Opcode::Bc1f,
-                        (Cop1(true), false) => Opcode::Bc1t,
-                        (Cop1(false), true) => Opcode::Bc1fl,
-                        (Cop1(true), true) => Opcode::Bc1tl,
+                    let (normal, branch_likely) = match (condition, link) {
+                        (Always | GeZero(_), true) => (Opcode::Bgezal, Opcode::Bgezall),
+                        (LtZero(_), true) => (Opcode::Bltzal, Opcode::Bltzall),
+                        (_, true) => return Err("unsupported branch-and-link condition".into()),
+                        (Always | Eq(..) | Zero(_) | Falsy(_), false) => (Opcode::Beq, Opcode::Beql),
+                        (Ne(..) | Nonzero(_) | Truthy(_), false) => (Opcode::Bne, Opcode::Bnel),
+                        (GtZero(_), false) => (Opcode::Bgtz, Opcode::Bgtzl),
+                        (LeZero(_), false) => (Opcode::Blez, Opcode::Blezl),
+                        (GeZero(_), false) => (Opcode::Bgez, Opcode::Bgezl),
+                        (LtZero(_), false) => (Opcode::Bltz, Opcode::Bltzl),
+                        (Cop1(false), false) => (Opcode::Bc1f, Opcode::Bc1fl),
+                        (Cop1(true), false) => (Opcode::Bc1t, Opcode::Bc1tl),
                     };
+                    let opcode = if *likely { branch_likely } else { normal };
                     let delta = positions[function.label_pos(*target)] - (positions[i] + 1);
                     let offset = i16::try_from(delta).map_err(|_| "branch target out of range")?;
                     let target = Imm(Immediate::BranchTarget(offset));
                     match condition {
-                        BranchCondition::Always => {
+                        Always if *link => self.emit(seg, opcode, &[reg(Gpr::R0), target])?,
+                        Always => {
                             self.emit(seg, opcode, &[reg(Gpr::R0), reg(Gpr::R0), target])?;
                         }
                         Eq(..) | Ne(..) | Zero(_) | Nonzero(_) | Truthy(_) | Falsy(_) => {
@@ -1077,6 +1075,43 @@ mod tests {
     use super::*;
     use crate::ir::imm;
     use IrReg::{Hreg, VReg};
+
+    #[test]
+    fn delay_slot_reload_must_replace_the_instruction() {
+        let codegen = Codegen::new();
+        for is_move in [true, false] {
+            let mut f = Function::default();
+            let def = VRegDef::new(RegKind::Gpr);
+            let src = f.new_reg(def);
+            let end = f.new_label();
+            f.code.push(Ir::branch(BranchCondition::Always, end, false));
+            f.code.push(if is_move {
+                Ir::copy(Hreg(gprr(Gpr::A0)), VReg(src))
+            } else {
+                Ir::Asm(Opcode::Daddiu, [
+                    crate::ir::gpr(Gpr::A0),
+                    AsmOperand::VReg(src),
+                    imm(Immediate::I16(1)),
+                ].into())
+            });
+            f.bind_label(end);
+            let instructions = codegen.ra_instructions(&f).unwrap();
+            let plan = SpillPlan {
+                slots: vec![def],
+                accesses: vec![Spill::default(), Spill { loads: vec![(src, 0)], ..Spill::default() }],
+            };
+            let result = codegen.spill(&mut f, plan, instructions);
+            if is_move {
+                let rewritten = result.unwrap();
+                assert_eq!(rewritten.len(), 2);
+                assert!(matches!(f.code[1], Ir::Asm(Opcode::Lq, _)));
+                assert!(rewritten[1].dst == Some(Hreg(gprr(Gpr::A0))));
+                assert_eq!(f.label_pos(end), 2);
+            } else {
+                assert!(matches!(result, Err(msg) if msg.contains("delay slot")));
+            }
+        }
+    }
 
     #[test]
     fn result_after_jump() {

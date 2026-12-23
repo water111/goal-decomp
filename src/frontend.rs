@@ -1675,8 +1675,14 @@ impl<'a> FileCompiler<'a> {
             Ok((Opcode::Swc1, dst))
         } else {
             let op = layout.store_op().map_err(|e| form.err(e))?;
+            if let ValKind::Constant(Constant::Int(n)) = value.kind
+                && n != 0
+            {
+                let reg = self.new_integer(n, LoadKind::Direct, form)?;
+                return Ok((op, IrReg::VReg(reg)));
+            }
             Ok((op, self.to_reg_of(&value, layout.reg_kind(), form)?))
-        }
+        } 
     }
 
     fn store_memory(

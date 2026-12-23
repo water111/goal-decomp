@@ -70,26 +70,24 @@ impl FileCompiler<'_> {
     }
 
     /// The FPU has no remainder instruction. Compute x - trunc(x / y) * y.
-    fn float_remainder(&mut self, x: VRegId, y: Val, form: Object) -> Result<VRegId, Error> {
-        let literal = match y.kind {
-            ValKind::Constant(c) => Some((y.ty, c)),
-            _ => None,
-        };
+    fn float_remainder(&mut self, x: Val, arg: Object, form: Object) -> Result<Val, Error> {
+        // Read x once. The subtraction and division each need an FPR operand.
+        // MATCH: could this be a macro instead?
+        let x = Val::reg(x.ty, self.to_reg(&x, form)?);
+        let minuend = self.to_vreg(&x, RegKind::Fpr, form)?;
+        let dividend = self.to_vreg(&x, RegKind::Fpr, form)?;
+        let y = self.math_arg(arg, MathMode::Float)?;
         let divisor = self.to_reg_of(&y, RegKind::Fpr, form)?;
         let quotient = self.new_reg(RegKind::Fpr);
-        self.asm(Opcode::Divs, [VReg(quotient), VReg(x), divisor.clone().operand()], form)?;
+        self.asm(Opcode::Divs, [VReg(quotient), VReg(dividend), divisor.operand()], form)?;
         self.asm(Opcode::Cvtws, [VReg(quotient), VReg(quotient)], form)?;
         self.asm(Opcode::Cvtsw, [VReg(quotient), VReg(quotient)], form)?;
 
-        // Reload literal operands, but only evaluate a divisor expression once.
-        let factor = match literal {
-            Some((ty, c)) => self.to_reg_of(&Val::new(ty, ValKind::Constant(c)), RegKind::Fpr, form)?,
-            None => divisor,
-        };
+        let factor = self.to_reg_of(&y, RegKind::Fpr, form)?;
         self.asm(Opcode::Muls, [VReg(quotient), VReg(quotient), factor.operand()], form)?;
         let dst = self.new_reg(RegKind::Fpr);
-        self.asm(Opcode::Subs, [VReg(dst), VReg(x), VReg(quotient)], form)?;
-        Ok(dst)
+        self.asm(Opcode::Subs, [VReg(dst), VReg(minuend), VReg(quotient)], form)?;
+        Ok(Val::reg(x.ty, dst))
     }
 
     fn emit_math(
@@ -113,9 +111,7 @@ impl FileCompiler<'_> {
             (MathOp::Sub, _) => Opcode::Dsubu,
             (MathOp::Mul, MathMode::Int | MathMode::Bint) => Opcode::Mult,
             (MathOp::Mul, MathMode::Uint) => Opcode::Multu,
-            (MathOp::Rem, MathMode::Float) => {
-                return Ok(Val::reg(ty, self.float_remainder(lhs, rhs, form)?));
-            }
+            (MathOp::Rem, MathMode::Float) => unreachable!(),
             (MathOp::Div | MathOp::Rem, MathMode::Int | MathMode::Bint) => Opcode::Div,
             (MathOp::Div | MathOp::Rem, MathMode::Uint) => Opcode::Divu,
         };
@@ -236,6 +232,10 @@ impl FileCompiler<'_> {
         };
         let kind = mode.reg_kind();
         let ty = result.ty;
+
+        if op == MathOp::Rem && mode == MathMode::Float {
+            return self.float_remainder(result, arg, form);
+        }
 
         if matches!(op, MathOp::Min | MathOp::Max) && mode != MathMode::Float {
             // Preserve the accumulator before evaluating a possibly effectful RHS.
