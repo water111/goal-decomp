@@ -202,4 +202,8 @@
 
 (define *progress-last-task-index* 0)
 
+(define-extern *level-task-data* (array level-tasks-info))
+(defun-extern calculate-completion (&key (progress progress (the progress #f))) float)
+
 (defun-extern activate-progress ((parent process) (screen progress-screen)) object)
+(defun-extern progress-allowed? () symbol)

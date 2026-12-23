@@ -102,3 +102,5 @@
 (defconstant TRANSFORM_REG_COLOR_2 vf29)
 
 (defun-extern math-camera-pos () vector)
+
+(defun-extern math-camera-pos () vector)

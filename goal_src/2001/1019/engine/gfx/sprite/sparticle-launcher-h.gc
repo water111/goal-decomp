@@ -194,3 +194,47 @@
 (set! (-> sparticle-launch-control heap-base) (size-of sparticle-launch-state))
 
 (none)
+
+(defmacro defpart (id &rest fields)
+  `(set! (-> *part-id-table* ,id)
+         (new 'static 'sparticle-launcher
+              :init-specs (new 'static 'inline-array sp-field-init-spec ,(+ 1 (length fields))
+                               ,@fields
+                               (new 'static 'sp-field-init-spec :field (sp-field-id spt-end))))))
+
+(defmacro sp-float (field value &key (range 0.0) &key (step 1.0))
+  `(new 'static 'sp-field-init-spec :field (sp-field-id ,field) :flags (sp-init-mode float)
+        :initial-valuef ,value :random-rangef ,range :random-multf ,step))
+
+(defmacro sp-int (field value &key (range 0) &key (step 1))
+  `(new 'static 'sp-field-init-spec :field (sp-field-id ,field)
+        :initial-value ,value :random-range ,range :random-mult ,step))
+
+(defmacro sp-copy (field offset)
+  `(new 'static 'sp-field-init-spec :field (sp-field-id ,field) :flags (sp-init-mode copy)
+        :initial-value ,offset :random-mult 1))
+
+(defmacro sp-item (id &key (binding 0) &key (flags '()))
+  `(new 'static 'sparticle-group-item :launcher ,id :binding ,binding
+        :flags (sp-group-item-flag ,@flags)))
+
+(defmacro defpartgroup (id name radius flag &rest specs)
+  (let ((items '()))
+    (while (not (null? specs))
+      (let ((spec (car specs)))
+        (if (eq? (car spec) 'repeat)
+            (dotimes (i (cadr spec))
+              (set! items (append items (list (caddr spec)))))
+            (set! items (append items (list spec)))))
+      (set! specs (cdr specs)))
+    `(set! (-> *part-group-id-table* ,id)
+       (new 'static 'sparticle-launch-group
+            :length ,(length items) :duration (seconds 10) :linger-duration (seconds 5)
+            :name ,(symbol->string name)
+            :flags (sp-group-flag ,flag)
+            :launcher (new 'static 'inline-array sparticle-group-item ,(length items) ,@items)
+            :bounds (static-spherem 0 0 0 ,radius)))))
+
+(defmacro sp-texture (page index)
+  `(new 'static 'sp-field-init-spec :field (sp-field-id spt-texture)
+        :tex (new 'static 'texture-id :page ,page :index ,index)))

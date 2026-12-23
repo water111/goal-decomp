@@ -206,5 +206,14 @@
 (defmacro set-time! (place)
   `(set! ,place (current-time)))
 
-(defmacro time-elapsed? (start duration)
+(defun-extern set-blackout-frames ((duration time-frame)) none)
+
+(defmacro suspend-for (duration &rest body)
+  (with-gensyms (start)
+    `(let ((,start (current-time)))
+       (until (time-passed? ,duration :start ,start)
+         ,@body
+         (suspend)))))
+
+(defmacro time-passed? (duration &key (start '(-> self state-time)))
   `(>= (- (current-time) ,start) ,duration))

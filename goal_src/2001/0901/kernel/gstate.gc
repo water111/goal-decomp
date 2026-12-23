@@ -8,6 +8,9 @@
          ((the function ,enter) ,@(map first bindings))
          (none)))))
 
+(defmacro go-virtual (name &rest args)
+  `(go (method self ,name) ,@args))
+
 ;; State system
 
 ;; Users define "states" for a certain process type, which contain

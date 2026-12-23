@@ -2,21 +2,13 @@
 (deftype-extern entity-perm structure)
 (deftype-extern game-save)
 
-(deftype game-bank (basic)
-  ((life-max-default   float)
-   (life-start-default float)
-   (life-single-inc    float)
-   (money-task-inc     float)
-   (money-oracle-inc   float))
-  (:documentation "Game parameters."))
-
-(define *GAME-bank*
-  (new 'static 'game-bank
-        :life-max-default 99.0
-        :life-start-default 5.0
-        :life-single-inc 1.0
-        :money-task-inc 90.0
-        :money-oracle-inc 120.0))
+(defbank game
+  "Game parameters."
+  (life-max-default   float 99.0)
+  (life-start-default float 5.0)
+  (life-single-inc    float 1.0)
+  (money-task-inc     float 90.0)
+  (money-oracle-inc   float 120.0))
 
 (deftype actor-id (uint32)
   ()
@@ -96,6 +88,31 @@
   (:methods
     (defmethod debug-draw! ((this _type_)) none)))
 
+(defmacro static-continue-point (level flags &key (name #f) &rest data)
+  "Build a checkpoint from trsq->continue-point output. Both positions are in meters."
+  (let ((target (assq 'target data))
+        (camera (assq 'camera data))
+        (load (assq 'load data)))
+    (cond
+      ((not (and target camera load))
+       (error "static-continue-point needs target, camera and load")))
+    `(new 'static 'continue-point
+          :name ,(or name (symbol->string level))
+          :level ',level
+          :flags (continue-flags ,@flags)
+          :trans (static-vectorm ,(list-ref target 1) ,(list-ref target 2) ,(list-ref target 3))
+          :quat (new 'static 'quaternion
+                     :x ,(list-ref target 4) :y ,(list-ref target 5)
+                     :z ,(list-ref target 6) :w ,(list-ref target 7))
+          :camera-trans (static-vectorm ,(list-ref camera 1) ,(list-ref camera 2) ,(list-ref camera 3))
+          :camera-rot (new 'static 'inline-array float 9 ,@(list-tail camera 4))
+          :load-commands '()
+          :vis-nick ,(list-ref load 1)
+          :lev0 ,(list-ref load 2)
+          :disp0 ,(list-ref load 3)
+          :lev1 ,(list-ref load 4)
+          :disp1 ,(list-ref load 5))))
+
 (deftype game-info (basic)
   ((mode                  symbol)
    (save-name             basic)
@@ -150,25 +167,25 @@
                             (cause symbol)
                             (save-to-load game-save)
                             (continue-point-override string)) _type_)
-    (defmethod adjust ((this _type_) (item symbol) (amount float) (source handle)) float)
+    (defmethod adjust ((this _type_) (item symbol) (amount float) &key (source handle INVALID_HANDLE)) float)
     (defmethod task-complete? ((this _type_) (task game-task)) symbol)
-    (defmethod lookup-entity-perm-by-aid ((this _type_) (aid actor-id)) entity-perm)
-    (defmethod get-entity-task-perm ((this _type_) (task game-task)) entity-perm)
+    (defmethod find-entity-perm ((this _type_) (aid actor-id)) entity-perm)
+    (defmethod task-perm ((this _type_) (task game-task)) entity-perm)
     (defmethod copy-perms-from-level! ((this _type_) (lev level)) none)
     (defmethod copy-perms-to-level! ((this _type_) (lev level)) none)
     (defmethod debug-print ((this _type_) (category symbol)) _type_)
-    (defmethod get-or-create-continue! ((this _type_)) continue-point)
-    (defmethod get-continue-by-name ((this _type_) (name string)) continue-point)
+    (defmethod get-continue! ((this _type_)) continue-point)
+    (defmethod find-continue ((this _type_) (name string)) continue-point)
     (defmethod set-continue! ((this _type_) (continue basic)) continue-point)
     (defmethod buzzer-count ((this _type_) (task game-task)) int)
     (defmethod seen-text? ((this _type_) (id text-id)) symbol)
-    (defmethod mark-text-as-seen ((this _type_) (id text-id)) none)
+    (defmethod mark-text-seen! ((this _type_) (id text-id)) none)
     (defmethod got-buzzer? ((this _type_) (task game-task) (index int)) symbol)
-    (defmethod save-game! ((this _type_) (save game-save) (save-name string)) none)
+    (defmethod save-game! ((this _type_) (save game-save) (save-name string)) game-save)
     (defmethod load-game! ((this _type_) (save game-save)) game-save)
     (defmethod clear-text-seen! ((this _type_) (id text-id)) none)
-    (defmethod get-death-count ((this _type_) (per-level? symbol)) int)
-    (defmethod get-health-percent-lost ((this _type_) (unused symbol)) float)))
+    (defmethod you-suck-level ((this _type_) (per-level? symbol)) int)
+    (defmethod you-suck-scale ((this _type_) (unused symbol)) float)))
 
 (define-perm *game-info* game-info
   (let ((info (new 'static 'game-info :mode 'debug :current-continue #f)))

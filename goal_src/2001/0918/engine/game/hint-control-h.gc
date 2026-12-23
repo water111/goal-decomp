@@ -35,3 +35,17 @@
     num-success-before-killing suppresses it once enough successful attempts have been
     reported, while -1 disables that cutoff. last-time-called debounces rapid repeated
     checks. The signed byte counters saturate rather than wrapping."))
+
+(deftype-extern entity)
+(deftype-extern game-task uint8)
+
+(defun-extern level-hint-spawn ((id text-id) &key (sound string #f)
+                                                 (source entity (the entity #f))
+                                                 (pool object *entity-pool*)
+                                                 (task game-task (game-task none)))
+  object)
+
+(defun-extern kill-current-level-hint ((from object) (to object) (reason symbol)) none)
+(defun-extern level-hint-surpress! () none)
+
+(defun-extern reset-all-hint-controls () none)

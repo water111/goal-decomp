@@ -1,7 +1,9 @@
 ;; Each game string has a language-independent text-id. The IDs are also
 ;; shared with short spoken clips such as Daxter hints.
 (defenum text-id
-  ()
+  ((saving-data 310)
+   (memcard-do-not-remove 312)
+   (v1-trade-orbs-hint 563))
   :type uint32)
 
 (deftype game-text (structure)
@@ -18,6 +20,8 @@
   (:documentation "Text for one language and group, sorted by id for binary search.")
   (:methods
     (defmethod lookup-text! ((this _type_) (id text-id) (return-false? symbol)) string)))
+
+(deftype-extern font-context basic)
 
 ;; One COMMON text object per language.
 (define *text-group-names* (new 'static 'array string 1 "common"))

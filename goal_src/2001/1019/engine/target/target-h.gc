@@ -48,6 +48,7 @@
 
 (none)
 
+(defun-extern target-joint-pos () vector)
 (defun-extern target-pos ((joint-index int)) vector)
 
 (none)

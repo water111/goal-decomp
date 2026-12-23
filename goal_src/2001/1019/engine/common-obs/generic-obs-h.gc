@@ -137,6 +137,8 @@
   (:states
     othercam-running))
 
+(defun-extern touch-tracker-init ((pos vector) (radius float) (duration time-frame)) none)
+
 (deftype process-hidden (process)
   ()
   (:documentation

@@ -112,7 +112,7 @@
    "Common header for art and art groups.")
   (:methods
     (defmethod login ((this _type_)) _type_)
-    (defmethod lookup-art ((this _type_) (art-name string) (expected-type type)) joint)
+    (defmethod lookup-art ((this _type_) (art-name string) (expected-type type)) art)
     (defmethod lookup-idx-of-art ((this _type_) (art-name string) (expected-type type)) int)
     (defmethod needs-link? ((this _type_)) symbol)))
 
@@ -150,8 +150,8 @@
    "A collection of indexed art elements, normally stored as an -ag file in level data.")
   (:methods
     (defmethod relocate ((this _type_) (heap kheap) (name (pointer uint8))) _type_ :replace #t)
-    (defmethod link-art! ((this _type_)) art-group)
-    (defmethod unlink-art! ((this _type_)) int)))
+    (defmethod link-spooled-anims! ((this _type_)) art-group)
+    (defmethod unlink-spooled-anims! ((this _type_)) none)))
 
 (deftype art-mesh-geo (art-element)
   ((data basic 0))
@@ -161,7 +161,9 @@
 (deftype art-joint-geo (art-element)
   ((data joint 0))
   (:inspector #f)
-  (:documentation "unused"))
+  (:documentation "Skeleton joints indexed by joint number.")
+  (:methods
+    (defmethod lookup-art ((this _type_) (joint-name string) (expected-type type)) joint :replace #t)))
 
 (deftype skeleton-group (basic)
   ((art-group-name string)

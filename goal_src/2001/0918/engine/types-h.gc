@@ -32,6 +32,29 @@
 
 (defun-extern get-current-time () time-frame)
 
+(defmacro defbank (name doc &rest fields)
+  "Define a bank of tuning parameters. Each field is (name type value &rest field-options).
+   The constant GAME_MONEY_TASK_INC reads the current value of *GAME-bank*.money-task-inc."
+  (let* ((upper (lambda (sym)
+                  (string-map (lambda (ch) (if (= ch #\-) #\_ (char-upcase ch)))
+                              (symbol->string sym))))
+         (prefix (upper name))
+         (type (string->symbol (string-append (symbol->string name) "-bank")))
+         (bank (string->symbol (string-append "*" prefix "-bank*")))
+         (field (lambda (f) `(,(car f) ,(cadr f) ,@(cdr (cddr f)))))
+         (init (lambda (f)
+                 (list (string->symbol (string-append ":" (symbol->string (car f))))
+                       (caddr f))))
+         (constant (lambda (f)
+                     (let ((key (string->symbol (string-append prefix "_" (upper (car f))))))
+                       `(defconstant ,key (-> ,bank ,(car f)))))))
+    `(begin
+       (deftype ,type (basic)
+         ,(map field fields)
+         (:documentation ,doc))
+       (define ,bank (new 'static ',type ,@(append-map init fields)))
+       ,@(map constant fields))))
+
 (deftype part-id (uint32)
   ()
   (:documentation

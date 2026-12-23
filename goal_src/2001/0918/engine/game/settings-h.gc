@@ -96,3 +96,5 @@
   (:documentation "System clock with the date and time stored in packed BCD."))
 
 (define-extern *setting-control* setting-control)
+
+(defun-extern scf-get-time ((clock scf-time)) none)

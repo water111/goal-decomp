@@ -1,3 +1,5 @@
+(defun-extern matrix-local->world ((a symbol) (b symbol)) matrix)
+
 (define *camera-read-analog* #t)
 
 (define *camera-read-buttons* #t)
@@ -13,5 +15,7 @@
 (define-perm *camera-orbit-target* (pointer process-drawable) #f)
 
 (defun-extern camera-pos () vector)
+
+(defun-extern position-in-front-of-camera! ((out vector) (distance float) (height float)) vector)
 
 (none)

@@ -233,7 +233,7 @@
 
 (defmethod update! ((this delayed-rand-float))
   "Hold the current value until the timer expires."
-  (when (time-elapsed? (-> this start-time) (-> this timer))
+  (when (time-passed? (-> this timer) :start (-> this start-time))
     (set-time! (-> this start-time))
     (set! (-> this timer) (rand-vu-int-range (-> this min-time) (-> this max-time)))
     (set! (-> this value) (rand-vu-float-range (- (-> this max-val)) (-> this max-val))))
@@ -317,12 +317,12 @@
 
 (defmethod update! ((this delayed-rand-vector))
   "Hold the current offset until the timer expires."
-  (if (time-elapsed? (-> this start-time) (-> this timer)) (reroll! this))
+  (if (time-passed? (-> this timer) :start (-> this start-time)) (reroll! this))
   (-> this value))
 
 (defmethod pulse! ((this delayed-rand-vector))
   "Return a random offset when the timer expires and zero between samples."
-  (if (time-elapsed? (-> this start-time) (-> this timer))
+  (if (time-passed? (-> this timer) :start (-> this start-time))
       (reroll! this)
       (vector-reset! (-> this value)))
   (-> this value))

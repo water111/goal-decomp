@@ -10,6 +10,9 @@
 (deftype-extern entity-links)
 (deftype-extern mood-context)
 
+(define-extern *level-load-list* pair)
+(define-extern *level-task-data-remap* (array int32))
+
 (deftype level-vis-info (basic)
   ((level              symbol)
    (from-level         symbol)
@@ -182,6 +185,8 @@
     (defmethod print-volume-sizes ((this _type_)) none)
     (defmethod level-status ((this _type_) (name symbol)) symbol)
     (defmethod level-get-most-disposable ((this _type_)) level)))
+
+(defun-extern lookup-level-info ((name symbol)) level-load-info)
 
 (defmacro level-sinks (index page merc generic)
   "Merc and generic share a texture page but draw into separate buckets."

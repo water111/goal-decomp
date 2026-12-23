@@ -1,0 +1,2506 @@
+;; Each mood has eight lighting snapshots. Separate 24-hour schedules
+;; select the snapshots for fog, vertex colors and sky textures.
+;; Each hour specifies two indices and the blend at the start and end.
+
+(defmacro mood-hour (a b start end)
+  `(new 'static 'sky-color-hour :snapshot1 ,a :snapshot2 ,b :morph-start ,start :morph-end ,end))
+
+(defmacro mood-day (&rest hours)
+  `(new 'static 'sky-color-day :hour (new 'static 'inline-array sky-color-hour 24 ,@hours)))
+
+(defmacro mood-fog-sample (fog-color fog-dists erase-color)
+  `(new 'static 'mood-fog
+     :fog-color ,fog-color
+     :fog-dists ,fog-dists
+     :erase-color ,erase-color))
+
+(defmacro mood-lights-sample (direction lgt-color prt-color amb-color shadow)
+  `(new 'static 'mood-lights
+     :direction ,direction
+     :lgt-color ,lgt-color
+     :prt-color ,prt-color
+     :amb-color ,amb-color
+     :shadow ,shadow))
+
+(defmacro mood-sun-sample (sun-color env-color)
+  `(new 'static 'mood-sun
+     :sun-color ,sun-color
+     :env-color ,env-color))
+
+(defun make-light-kit ((group light-group) (heading float) (dir0-level float) (dir1-level float) (dir2-level float))
+  "Build a three-directional-light kit. dir0 and dir1 are opposing warm diagonal lights rotated
+   around Y by heading in rotation units; dir2 points straight down. The
+   three level arguments set their respective light strengths."
+  (let ((rotation (new 'stack-no-clear 'matrix)))
+    (matrix-rotate-y! rotation heading)
+    (vector-set! (the vector (-> group dir0)) -0.612 0.5 0.612 0.0)
+    (vector-set! (-> group dir0 color) 0.8 0.775 0.7 1.0)
+    (set! (-> group dir0 levels x) dir0-level)
+    (vector-set! (the vector (-> group dir1)) 0.612 0.5 -0.612 0.0)
+    (vector-set! (-> group dir1 color) 0.8 0.775 0.7 1.0)
+    (set! (-> group dir1 levels x) dir1-level)
+    (vector-matrix*! (-> group dir0 direction) (-> group dir0 direction) rotation)
+    (vector-matrix*! (-> group dir1 direction) (-> group dir1 direction) rotation)
+    (vector-set! (the vector (-> group dir2)) 0.0 -1.0 0.0 0.0)
+    (vector-set! (-> group dir2 color) 0.8 0.775 0.7 1.0)
+    (set! (-> group dir2 levels x) dir2-level)))
+
+(defun make-village1-light-kit ((context mood-context))
+  "Initialize light groups 1 through 7 for the Village 1 and beach mood contexts."
+  (make-light-kit (-> context light-group 1) 38229.332 0.9 0.9 0.4)
+  (let ((group (-> context light-group 2)))
+    (make-light-kit group 2730.6667 1.0 1.0 0.8)
+    (vector-set! (the vector (-> group dir2)) 0.0 -1.0 0.0 0.0)
+    (vector-set! (-> group dir2 color) 0.75 0.375 0.0 1.0))
+  (make-light-kit (-> context light-group 3) 53703.11 0.9 0.9 0.5)
+  (make-light-kit (-> context light-group 4) 54613.332 0.9 0.9 0.4)
+  (make-light-kit (-> context light-group 5) 54613.332 0.9 0.9 0.4)
+  (make-light-kit (-> context light-group 6) 5461.3335 0.9 0.0 0.4)
+  (make-light-kit (-> context light-group 7) 41870.223 0.9 0.9 0.4))
+
+(defun make-misty-light-kit ((context mood-context))
+  "Initialize Misty's first light group with warm orange key and downward colors."
+  (let ((group (-> context light-group 1)))
+    (make-light-kit group 24576.0 1.0 0.4 1.0)
+    (vector-set! (-> group dir0 color) 0.75 0.3 0.0 1.0)
+    (vector-set! (-> group dir2 color) 0.75 0.3 0.0 1.0)))
+
+(defun make-village2-light-kit ((context mood-context))
+  "Initialize Village 2 light groups 1 through 6 with the directional colors and levels."
+  (let ((group (-> context light-group 1)))
+    (vector-set! (the vector (-> group dir0)) 0.0 1.0 0.0 1.0)
+    (vector-set! (-> group dir0 color) 0.375 0.25 0.25 1.0)
+    (set! (-> group dir0 levels x) 1.0)
+    (vector-set! (the vector (-> group dir1)) -0.6119 0.5 -0.6119 1.0)
+    (vector-set! (-> group dir1 color) 0.25 0.75 1.0 1.0)
+    (set! (-> group dir1 levels x) 0.666)
+    (vector-set! (the vector (-> group dir2)) 0.9961 0.0 -0.0871 1.0)
+    (vector-set! (-> group dir2 color) 0.0 0.25 1.0 1.0)
+    (set! (-> group dir2 levels x) 1.0))
+  (let ((group (-> context light-group 2)))
+    (vector-set! (the vector (-> group dir0)) 0.2239 0.5 0.836 1.0)
+    (vector-set! (-> group dir0 color) 0.8 0.8 0.8 1.0)
+    (set! (-> group dir0 levels x) 0.7)
+    (vector-set! (the vector (-> group dir1)) -0.2959 0.5 -0.8133 1.0)
+    (vector-set! (-> group dir1 color) 0.8 0.8 0.8 1.0)
+    (set! (-> group dir1 levels x) 0.7))
+  (let ((group (-> context light-group 3)))
+    (make-light-kit group 5461.3335 1.0 0.8 0.2)
+    (vector-set! (-> group dir0 color) 0.675 0.45 0.15 1.0))
+  (let ((group (-> context light-group 4)))
+    (make-light-kit group 57344.0 1.0 0.8 0.2)
+    (vector-set! (-> group dir0 color) 0.675 0.45 0.15 1.0))
+  (let ((group (-> context light-group 5)))
+    (vector-set! (the vector (-> group dir0)) 0.2425 -0.9701 0.0 0.0)
+    (vector-set! (-> group dir0 color) 2.0 1.0 0.0 1.0)
+    (set! (-> group dir1 levels x) 0.0)
+    (set! (-> group dir2 levels x) 0.0))
+  (let ((group (-> context light-group 6)))
+    (vector-set! (-> group dir0 color) 1.0 0.5 0.0 1.0)
+    (vector-set! (-> group dir1 color) 0.6 0.58125 0.525 1.0)
+    (set! (-> group dir1 levels x) 0.0)
+    (set! (-> group dir2 levels x) 0.0)))
+
+(defun make-rolling-light-kit ((context mood-context))
+  "Initialize Rolling's first six light groups with a single overhead yellow directional light."
+  (let ((group (-> context light-group 1)))
+    (make-light-kit group 0.0 1.0 0.0 0.0)
+    (vector-set! (the vector (-> group dir0)) 0.0 1.0 0.0 1.0)
+    (vector-set! (-> group dir0 color) 1.0 0.9 0.0 1.0))
+  (let ((group (-> context light-group 2)))
+    (make-light-kit group 0.0 1.0 0.0 0.0)
+    (vector-set! (the vector (-> group dir0)) 0.0 1.0 0.0 1.0)
+    (vector-set! (-> group dir0 color) 1.0 0.9 0.0 1.0))
+  (let ((group (-> context light-group 3)))
+    (make-light-kit group 0.0 1.0 0.0 0.0)
+    (vector-set! (the vector (-> group dir0)) 0.0 1.0 0.0 1.0)
+    (vector-set! (-> group dir0 color) 1.0 0.9 0.0 1.0))
+  (let ((group (-> context light-group 4)))
+    (make-light-kit group 0.0 1.0 0.0 0.0)
+    (vector-set! (the vector (-> group dir0)) 0.0 1.0 0.0 1.0)
+    (vector-set! (-> group dir0 color) 1.0 0.9 0.0 1.0))
+  (let ((group (-> context light-group 5)))
+    (make-light-kit group 0.0 1.0 0.0 0.0)
+    (vector-set! (the vector (-> group dir0)) 0.0 1.0 0.0 1.0)
+    (vector-set! (-> group dir0 color) 1.0 0.9 0.0 1.0))
+  (let ((group (-> context light-group 6)))
+    (make-light-kit group 0.0 1.0 0.0 0.0)
+    (vector-set! (the vector (-> group dir0)) 0.0 1.0 0.0 1.0)
+    (vector-set! (-> group dir0 color) 1.0 0.9 0.0 1.0)))
+
+
+(defun make-village3-light-kit ((context mood-context))
+  "Initialize Village 3 light groups 1 and 2 with cyan upper and amber downward lighting."
+  (let ((group (-> context light-group 1)))
+    (vector-set! (the vector (-> group dir0)) 0.6281 0.7208 0.2929 1.0)
+    (vector-set! (-> group dir0 color) 0.5 1.0 1.0 1.0)
+    (set! (-> group dir0 levels x) 1.0)
+    (vector-set! (the vector (-> group dir2)) 0.0 -1.0 0.0 1.0)
+    (vector-set! (-> group dir2 color) 0.625 0.375 0.1 1.0))
+  (let ((group (-> context light-group 2)))
+    (vector-set! (the vector (-> group dir0)) 0.6281 0.7208 0.2929 1.0)
+    (vector-set! (-> group dir0 color) 0.25 0.5 0.5 1.0)
+    (set! (-> group dir0 levels x) 1.0)
+    (vector-set! (the vector (-> group dir2)) 0.0 -1.0 0.0 1.0)
+    (vector-set! (-> group dir2 color) 0.625 0.375 0.1 1.0)))
+
+(defun update-mood-shadow-direction ((lights mood-lights))
+  "Point the shadow opposite the light direction. Directions more than 25 degrees from
+   vertical are clamped to 25 degrees from straight down while preserving their horizontal
+   azimuth, preventing excessively shallow projected shadows."
+  (let ((shadow-direction (-> lights shadow)))
+    (set! (-> shadow-direction x) (- (-> lights direction x)))
+    (set! (-> shadow-direction y) (- (-> lights direction y)))
+    (set! (-> shadow-direction z) (- (-> lights direction z)))
+    (when (< (-> lights direction y) 0.9063)
+      (let* ((max-horizontal 0.4226)  ;; sin(25 degrees)
+             (horizontal-scale (/ max-horizontal (sqrtf (+ (square (-> shadow-direction x)) (square (-> shadow-direction z)))))))
+        (set! (-> shadow-direction x) (* (-> shadow-direction x) horizontal-scale))
+        (set! (-> shadow-direction y) -0.9063)
+        (set! (-> shadow-direction z) (* (-> shadow-direction z) horizontal-scale)))))
+  (none))
+
+(defun update-mood-erase-color ((fog mood-fog) (lights mood-lights))
+  "Derive fog's framebuffer erase color from ambient plus the vertical directional-light
+   contribution, tint it by the shared far-ocean color, double RGB, then blend toward fog-color
+   by (255 - fog-min) / 255."
+  (let ((erase-color (-> fog erase-color)))
+    (vector+float*! erase-color (-> lights amb-color) (-> lights lgt-color) (-> lights direction y))
+    (vector*! erase-color erase-color (-> *ocean-map-village2* far-color))
+    (set! (-> erase-color x) (* 2.0 (-> erase-color x)))
+    (set! (-> erase-color y) (* 2.0 (-> erase-color y)))
+    (set! (-> erase-color z) (* 2.0 (-> erase-color z)))
+    (let ((fog-blend (* 0.003921569 (- 255.0 (-> fog fog-dists w)))))
+      (vector4-lerp! erase-color erase-color (-> fog fog-color) fog-blend)))
+  (none))
+
+(defun update-mood-erase-color2 ((fog mood-fog) (lights-a mood-lights) (lights-b mood-lights))
+  "Derive fog's framebuffer erase color by averaging the lit, far-ocean-tinted colors from two
+   lighting snapshots, then blend that average toward fog-color by (255 - fog-min) / 255."
+  (let ((erase-color (-> fog erase-color)))
+    (let ((other-erase-color (new 'stack 'vector)))
+      (vector+float*! erase-color (-> lights-a amb-color) (-> lights-a lgt-color) (-> lights-a direction y))
+      (vector*! erase-color erase-color (-> *ocean-map-village2* far-color))
+      (set! (-> erase-color x) (* 2.0 (-> erase-color x)))
+      (set! (-> erase-color y) (* 2.0 (-> erase-color y)))
+      (set! (-> erase-color z) (* 2.0 (-> erase-color z)))
+      (vector+float*! other-erase-color (-> lights-b amb-color) (-> lights-b lgt-color) (-> lights-b direction y))
+      (vector*! other-erase-color other-erase-color (-> *ocean-map-village2* far-color))
+      (set! (-> other-erase-color x) (* 2.0 (-> other-erase-color x)))
+      (set! (-> other-erase-color y) (* 2.0 (-> other-erase-color y)))
+      (set! (-> other-erase-color z) (* 2.0 (-> other-erase-color z)))
+      (vector4-lerp! erase-color erase-color other-erase-color 0.5)
+      (none))
+    (let ((fog-blend (* 0.003921569 (- 255.0 (-> fog fog-dists w)))))
+      (vector4-lerp! erase-color erase-color (-> fog fog-color) fog-blend)))
+  (none))
+
+(define *default-interp-table*
+  (mood-day
+    (mood-hour 6 7 0.2 0.4) (mood-hour 6 7 0.4 0.6) (mood-hour 6 7 0.6 0.8)
+    (mood-hour 6 7 0.8 0.99) (mood-hour 0 7 0.99 0.8) (mood-hour 0 7 0.8 0.6)
+    (mood-hour 0 7 0.6 0.0) (mood-hour 0 1 0.0 0.5) (mood-hour 0 1 0.5 0.99)
+    (mood-hour 2 1 0.99 0.66) (mood-hour 2 1 0.66 0.33) (mood-hour 2 1 0.33 0.0)
+    (mood-hour 2 3 0.0 0.33) (mood-hour 2 3 0.33 0.66) (mood-hour 2 3 0.66 0.99)
+    (mood-hour 4 3 0.99 0.75) (mood-hour 4 3 0.75 0.5) (mood-hour 4 3 0.5 0.0)
+    (mood-hour 4 5 0.0 0.99) (mood-hour 6 5 0.99 0.75) (mood-hour 6 5 0.75 0.5)
+    (mood-hour 6 5 0.5 0.25) (mood-hour 6 5 0.25 0.0) (mood-hour 6 7 0.0 0.2)))
+
+(define *village1-palette-interp-table*
+  (mood-day
+    (mood-hour 6 7 0.2 0.4) (mood-hour 6 7 0.4 0.6) (mood-hour 6 7 0.6 0.8)
+    (mood-hour 6 7 0.8 0.99) (mood-hour 0 7 0.99 0.8) (mood-hour 0 7 0.8 0.6)
+    (mood-hour 0 7 0.6 0.0) (mood-hour 0 1 0.0 0.5) (mood-hour 0 1 0.5 0.99)
+    (mood-hour 2 1 0.99 0.66) (mood-hour 2 1 0.66 0.33) (mood-hour 2 1 0.33 0.0)
+    (mood-hour 2 3 0.0 0.33) (mood-hour 2 3 0.33 0.66) (mood-hour 2 3 0.66 0.99)
+    (mood-hour 4 3 0.99 0.75) (mood-hour 4 3 0.75 0.5) (mood-hour 4 3 0.5 0.0)
+    (mood-hour 4 6 0.0 0.75) (mood-hour 4 6 0.75 0.82) (mood-hour 4 6 0.82 0.88)
+    (mood-hour 4 6 0.88 0.94) (mood-hour 4 6 0.94 0.99) (mood-hour 6 7 0.0 0.2)))
+
+(define *misty-palette-interp-table*
+  (mood-day
+    (mood-hour 1 0 0.04 0.08) (mood-hour 1 0 0.08 0.12) (mood-hour 1 0 0.12 0.16)
+    (mood-hour 1 0 0.16 0.2) (mood-hour 1 0 0.2 0.23) (mood-hour 1 0 0.23 0.25)
+    (mood-hour 1 0 0.25 0.75) (mood-hour 1 0 0.75 0.8) (mood-hour 1 0 0.8 0.85)
+    (mood-hour 1 0 0.85 0.9) (mood-hour 1 0 0.9 0.95) (mood-hour 1 0 0.95 0.99)
+    (mood-hour 1 0 0.99 0.96) (mood-hour 1 0 0.96 0.92) (mood-hour 1 0 0.92 0.88)
+    (mood-hour 1 0 0.88 0.84) (mood-hour 1 0 0.84 0.8) (mood-hour 1 0 0.8 0.75)
+    (mood-hour 1 0 0.75 0.25) (mood-hour 1 0 0.25 0.18) (mood-hour 1 0 0.18 0.12)
+    (mood-hour 1 0 0.12 0.06) (mood-hour 1 0 0.06 0.0) (mood-hour 1 0 0.0 0.04)))
+
+(define *firecanyon-palette-interp-table*
+  (mood-day
+    (mood-hour 3 0 0.0 0.08) (mood-hour 3 0 0.08 0.12) (mood-hour 3 0 0.12 0.16)
+    (mood-hour 3 0 0.16 0.2) (mood-hour 3 0 0.2 0.23) (mood-hour 3 0 0.23 0.25)
+    (mood-hour 3 0 0.25 0.99) (mood-hour 1 0 0.99 0.5) (mood-hour 1 0 0.5 0.38)
+    (mood-hour 1 0 0.38 0.26) (mood-hour 1 0 0.26 0.22) (mood-hour 1 0 0.22 0.0)
+    (mood-hour 1 2 0.0 0.1) (mood-hour 1 2 0.1 0.2) (mood-hour 1 2 0.2 0.3)
+    (mood-hour 1 2 0.3 0.4) (mood-hour 1 2 0.4 0.5) (mood-hour 1 2 0.5 0.99)
+    (mood-hour 3 2 0.99 0.25) (mood-hour 3 2 0.25 0.18) (mood-hour 3 2 0.18 0.12)
+    (mood-hour 3 2 0.12 0.06) (mood-hour 3 2 0.06 0.0) (mood-hour 3 0 0.0 0.04)))
+
+(define *rolling-palette-interp-table*
+  (mood-day
+    (mood-hour 2 3 0.2 0.4) (mood-hour 2 3 0.4 0.6) (mood-hour 2 3 0.6 0.8)
+    (mood-hour 2 3 0.8 0.99) (mood-hour 0 3 0.99 0.88) (mood-hour 0 3 0.88 0.75)
+    (mood-hour 0 3 0.75 0.25) (mood-hour 0 3 0.25 0.12) (mood-hour 0 3 0.12 0.0)
+    (mood-hour 0 1 0.0 0.16) (mood-hour 0 1 0.16 0.34) (mood-hour 0 1 0.34 0.5)
+    (mood-hour 0 1 0.5 0.66) (mood-hour 0 1 0.66 0.84) (mood-hour 0 1 0.84 0.99)
+    (mood-hour 2 1 0.99 0.84) (mood-hour 2 1 0.84 0.8) (mood-hour 2 1 0.8 0.75)
+    (mood-hour 2 1 0.75 0.25) (mood-hour 2 1 0.25 0.17) (mood-hour 2 1 0.17 0.12)
+    (mood-hour 2 1 0.12 0.06) (mood-hour 2 1 0.06 0.0) (mood-hour 2 3 0.0 0.2)))
+
+(define *village2-sky-texture-table*
+  (mood-day
+    (mood-hour 1 4 0.2 0.4) (mood-hour 1 4 0.4 0.6) (mood-hour 1 4 0.6 0.8)
+    (mood-hour 1 4 0.8 0.99) (mood-hour 5 4 0.99 0.8) (mood-hour 5 4 0.8 0.6)
+    (mood-hour 5 4 0.6 0.0) (mood-hour 5 6 0.0 0.5) (mood-hour 5 6 0.5 0.99)
+    (mood-hour 0 6 0.99 0.66) (mood-hour 0 6 0.66 0.33) (mood-hour 0 6 0.33 0.0)
+    (mood-hour 0 6 0.0 0.33) (mood-hour 0 6 0.33 0.66) (mood-hour 0 6 0.66 0.99)
+    (mood-hour 7 6 0.99 0.75) (mood-hour 7 6 0.75 0.5) (mood-hour 7 6 0.5 0.0)
+    (mood-hour 7 1 0.0 0.75) (mood-hour 7 1 0.75 0.82) (mood-hour 7 1 0.82 0.88)
+    (mood-hour 7 1 0.88 0.94) (mood-hour 7 1 0.94 0.99) (mood-hour 1 4 0.0 0.2)))
+
+(define *finalboss-interp-table*
+  (mood-day
+    (mood-hour 6 7 0.2 0.4) (mood-hour 6 7 0.4 0.6) (mood-hour 6 7 0.6 0.8)
+    (mood-hour 6 7 0.8 0.99) (mood-hour 0 7 0.99 0.8) (mood-hour 0 7 0.8 0.6)
+    (mood-hour 0 7 0.6 0.0) (mood-hour 0 1 0.0 0.5) (mood-hour 0 1 0.5 0.99)
+    (mood-hour 2 1 0.99 0.66) (mood-hour 2 1 0.66 0.33) (mood-hour 2 1 0.33 0.0)
+    (mood-hour 2 1 0.0 0.33) (mood-hour 2 1 0.33 0.66) (mood-hour 2 1 0.66 0.99)
+    (mood-hour 4 1 0.99 0.75) (mood-hour 4 1 0.75 0.5) (mood-hour 4 1 0.5 0.0)
+    (mood-hour 4 5 0.0 0.99) (mood-hour 6 5 0.99 0.75) (mood-hour 6 5 0.75 0.5)
+    (mood-hour 6 5 0.5 0.25) (mood-hour 6 5 0.25 0.0) (mood-hour 6 7 0.0 0.2)))
+
+(define *village1-mood-fog-table*
+  (new 'static 'mood-fog-table
+    :data (new 'static 'inline-array mood-fog 8
+      (mood-fog-sample
+        (static-vector 160.0 150.0 200.0 128.0)
+        (static-vector 262144.0 6717440.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 150.0 165.0 220.0 128.0)
+        (static-vector 262144.0 6717440.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 128.0 180.0 243.0 128.0)
+        (static-vector 262144.0 6717440.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 150.0 165.0 220.0 128.0)
+        (static-vector 262144.0 6717440.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 160.0 150.0 200.0 128.0)
+        (static-vector 262144.0 6717440.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 16.0 32.0 100.0 128.0)
+        (static-vector 262144.0 6717440.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 128.0)
+        (static-vector 262144.0 4984832.0 255.0 51.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 0.0 80.0 64.0 128.0)
+        (static-vector 262144.0 3690496.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0)))))
+
+(define *village1-mood-lights-table*
+  (new 'static 'mood-lights-table
+    :data (new 'static 'inline-array mood-lights 8
+      (mood-lights-sample
+        (static-vector -0.066987306 0.25000003 0.9659258 0.0)
+        (static-vector 1.558 1.454 0.228 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.4 0.266 0.6 1.0)
+        (static-vector -0.066987306 0.25000003 0.9659258 0.0))
+      (mood-lights-sample
+        (static-vector -0.1830127 0.6830127 0.70710677 0.0)
+        (static-vector 1.632 1.586 1.428 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.387 0.387 0.475 1.0)
+        (static-vector -0.1830127 0.6830127 0.70710677 0.0))
+      (mood-lights-sample
+        (static-vector -0.25881904 0.9659258 0.0 0.0)
+        (static-vector 1.644 1.598 1.438 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.362 0.362 0.425 1.0)
+        (static-vector -0.25881904 0.9659258 0.0 0.0))
+      (mood-lights-sample
+        (static-vector -0.1830127 0.6830127 -0.70710677 0.0)
+        (static-vector 1.632 1.586 1.428 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.387 0.387 0.475 1.0)
+        (static-vector -0.1830127 0.6830127 -0.70710677 0.0))
+      (mood-lights-sample
+        (static-vector -0.066987306 0.25000003 -0.9659258 0.0)
+        (static-vector 1.646 1.118 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.32 0.35 0.6 1.0)
+        (static-vector -0.066987306 0.25000003 -0.9659258 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 1.0 0.0 0.0)
+        (static-vector 0.25 0.5 1.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.31 0.29 0.35 1.0)
+        (static-vector 0.8365163 0.4829629 0.25881907 0.0))
+      (mood-lights-sample
+        (static-vector 0.8365163 0.4829629 0.25881907 0.0)
+        (static-vector 0.192 0.256 0.961 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.383 0.439 0.7 1.0)
+        (static-vector 0.8365163 0.4829629 0.25881907 0.0))
+      (mood-lights-sample
+        (static-vector 0.354 0.866 0.354 0.0)
+        (static-vector 0.0495 0.62075 0.326 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.25 0.439 0.7 1.0)
+        (static-vector 0.5393 0.7652 -0.3514 0.0)))))
+
+(update-mood-shadow-direction (-> *village1-mood-lights-table* data 0))
+(update-mood-shadow-direction (-> *village1-mood-lights-table* data 1))
+(update-mood-shadow-direction (-> *village1-mood-lights-table* data 2))
+(update-mood-shadow-direction (-> *village1-mood-lights-table* data 3))
+(update-mood-shadow-direction (-> *village1-mood-lights-table* data 4))
+(update-mood-shadow-direction (-> *village1-mood-lights-table* data 5))
+(update-mood-shadow-direction (-> *village1-mood-lights-table* data 6))
+(update-mood-shadow-direction (-> *village1-mood-lights-table* data 7))
+
+(define *village1-mood-sun-table*
+  (new 'static 'mood-sun-table
+    :data (new 'static 'inline-array mood-sun 8
+      (mood-sun-sample
+        (static-vector 255.0 128.0 0.0 128.0)
+        (static-vector 255.0 225.0 96.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 255.0 255.0 255.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 255.0 255.0 255.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 255.0 255.0 255.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 128.0 0.0 128.0)
+        (static-vector 255.0 196.0 64.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 96.0 96.0 196.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 64.0 64.0 150.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 64.0 150.0 196.0 255.0)))))
+
+(define *training-mood-fog-table*
+  (new 'static 'mood-fog-table
+    :data (new 'static 'inline-array mood-fog 8
+      (mood-fog-sample
+        (static-vector 160.0 150.0 200.0 128.0)
+        (static-vector 262144.0 10240000.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 150.0 165.0 220.0 128.0)
+        (static-vector 262144.0 10240000.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 128.0 180.0 243.0 128.0)
+        (static-vector 262144.0 10240000.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 150.0 165.0 220.0 128.0)
+        (static-vector 262144.0 10240000.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 160.0 150.0 200.0 128.0)
+        (static-vector 262144.0 10240000.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 16.0 32.0 100.0 128.0)
+        (static-vector 262144.0 10240000.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 128.0)
+        (static-vector 262144.0 10240000.0 255.0 51.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 0.0 80.0 64.0 128.0)
+        (static-vector 262144.0 10240000.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0)))))
+
+(define *snow-mood-fog-table*
+  (new 'static 'mood-fog-table
+    :data (new 'static 'inline-array mood-fog 8
+      (mood-fog-sample
+        (static-vector 210.0 183.0 160.0 128.0)
+        (static-vector 819200.0 2662400.0 255.0 51.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 190.25 198.0 195.25 128.0)
+        (static-vector 819200.0 2662400.0 255.0 51.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 180.5 203.0 220.0 128.0)
+        (static-vector 819200.0 2662400.0 255.0 51.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 192.75 190.5 197.75 128.0)
+        (static-vector 819200.0 2662400.0 255.0 51.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 205.0 178.0 175.5 128.0)
+        (static-vector 819200.0 2662400.0 255.0 51.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 48.0 44.0 64.0 128.0)
+        (static-vector 819200.0 2662400.0 255.0 51.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 8.0 16.0 32.0 128.0)
+        (static-vector 819200.0 2662400.0 255.0 51.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 16.0 64.0 60.0 128.0)
+        (static-vector 819200.0 2662400.0 255.0 51.0)
+        (static-vector 0.0 0.0 0.0 128.0)))))
+
+(define *snow-mood-lights-table*
+  (new 'static 'mood-lights-table
+    :data (new 'static 'inline-array mood-lights 8
+      (mood-lights-sample
+        (static-vector -0.067 0.25 0.966 0.0)
+        (static-vector 0.943 0.88 0.137 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.449 0.35 0.599 1.0)
+        (static-vector -0.066987306 0.25000003 0.9659258 0.0))
+      (mood-lights-sample
+        (static-vector -0.259 0.966 0.0 0.0)
+        (static-vector 0.66 0.436 0.291 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.358 0.575 0.716 1.0)
+        (static-vector -0.25881904 0.9659258 0.0 0.0))
+      (mood-lights-sample
+        (static-vector -0.067 0.25 -0.966 0.0)
+        (static-vector 1.056 0.747 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.383 0.366 0.599 1.0)
+        (static-vector -0.066987306 0.25000003 -0.9659258 0.0))
+      (mood-lights-sample
+        (static-vector 0.866 0.5 0.0 0.0)
+        (static-vector 0.067 0.089 0.333 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.304 0.409 0.76 1.0)
+        (static-vector 0.8365163 0.4829629 0.25881907 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(update-mood-shadow-direction (-> *snow-mood-lights-table* data 0))
+(update-mood-shadow-direction (-> *snow-mood-lights-table* data 1))
+(update-mood-shadow-direction (-> *snow-mood-lights-table* data 2))
+(update-mood-shadow-direction (-> *snow-mood-lights-table* data 3))
+(update-mood-erase-color (-> *snow-mood-fog-table* data 0) (-> *snow-mood-lights-table* data 0))
+(update-mood-erase-color (-> *snow-mood-fog-table* data 2) (-> *snow-mood-lights-table* data 1))
+(update-mood-erase-color (-> *snow-mood-fog-table* data 4) (-> *snow-mood-lights-table* data 2))
+(update-mood-erase-color (-> *snow-mood-fog-table* data 6) (-> *snow-mood-lights-table* data 3))
+(update-mood-erase-color2 (-> *snow-mood-fog-table* data 1)
+                          (-> *snow-mood-lights-table* data 0)
+                          (-> *snow-mood-lights-table* data 1))
+(update-mood-erase-color2 (-> *snow-mood-fog-table* data 3)
+                          (-> *snow-mood-lights-table* data 1)
+                          (-> *snow-mood-lights-table* data 2))
+(update-mood-erase-color2 (-> *snow-mood-fog-table* data 5)
+                          (-> *snow-mood-lights-table* data 2)
+                          (-> *snow-mood-lights-table* data 3))
+(update-mood-erase-color2 (-> *snow-mood-fog-table* data 7)
+                          (-> *snow-mood-lights-table* data 3)
+                          (-> *snow-mood-lights-table* data 0))
+(vector4-lerp! (-> *snow-mood-fog-table* data 0 erase-color)
+               (-> *snow-mood-fog-table* data 0 erase-color)
+               (-> *snow-mood-fog-table* data 0 fog-color)
+               0.41)
+(vector4-lerp! (-> *snow-mood-fog-table* data 1 erase-color)
+               (-> *snow-mood-fog-table* data 1 erase-color)
+               (-> *snow-mood-fog-table* data 1 fog-color)
+               0.41)
+(vector4-lerp! (-> *snow-mood-fog-table* data 2 erase-color)
+               (-> *snow-mood-fog-table* data 2 erase-color)
+               (-> *snow-mood-fog-table* data 2 fog-color)
+               0.41)
+(vector4-lerp! (-> *snow-mood-fog-table* data 3 erase-color)
+               (-> *snow-mood-fog-table* data 3 erase-color)
+               (-> *snow-mood-fog-table* data 3 fog-color)
+               0.41)
+(vector4-lerp! (-> *snow-mood-fog-table* data 4 erase-color)
+               (-> *snow-mood-fog-table* data 4 erase-color)
+               (-> *snow-mood-fog-table* data 4 fog-color)
+               0.41)
+(vector4-lerp! (-> *snow-mood-fog-table* data 5 erase-color)
+               (-> *snow-mood-fog-table* data 5 erase-color)
+               (-> *snow-mood-fog-table* data 5 fog-color)
+               0.41)
+(vector4-lerp! (-> *snow-mood-fog-table* data 6 erase-color)
+               (-> *snow-mood-fog-table* data 6 erase-color)
+               (-> *snow-mood-fog-table* data 6 fog-color)
+               0.41)
+(vector4-lerp! (-> *snow-mood-fog-table* data 7 erase-color)
+               (-> *snow-mood-fog-table* data 7 erase-color)
+               (-> *snow-mood-fog-table* data 7 fog-color)
+               0.41)
+
+(define *snow-mood-sun-table*
+  (new 'static 'mood-sun-table
+    :data (new 'static 'inline-array mood-sun 8
+      (mood-sun-sample
+        (static-vector 255.0 128.0 0.0 128.0)
+        (static-vector 192.0 176.5 96.0 255.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 128.0)
+        (static-vector 128.0 176.0 192.0 255.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 128.0)
+        (static-vector 128.0 180.0 194.0 255.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 128.0)
+        (static-vector 128.0 176.0 192.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 128.0 0.0 128.0)
+        (static-vector 192.0 176.5 96.0 255.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 128.0)
+        (static-vector 80.0 80.0 173.0 255.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 128.0)
+        (static-vector 64.0 64.0 150.0 255.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 128.0)
+        (static-vector 64.0 107.0 173.0 255.0)))))
+
+(define *jungleb-mood-fog-table*
+  (new 'static 'mood-fog-table
+    :data (new 'static 'inline-array mood-fog 8
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 128.0)
+        (static-vector 98304.0 3072000.0 255.0 150.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(define *jungleb-mood-lights-table*
+  (new 'static 'mood-lights-table
+    :data (new 'static 'inline-array mood-lights 8
+      (mood-lights-sample
+        (static-vector 0.0 1.0 0.0 0.0)
+        (static-vector 0.287 0.283 0.4 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.14125 0.1875 0.375 1.0)
+        (static-vector 0.0 -1.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(define *jungleb-mood-sun-table*
+  (new 'static 'mood-sun-table
+    :data (new 'static 'inline-array mood-sun 8
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 48.0 60.0 96.0 255.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(define *maincave-mood-fog-table*
+  (new 'static 'mood-fog-table
+    :data (new 'static 'inline-array mood-fog 8
+      (mood-fog-sample
+        (static-vector 0.0 96.0 96.0 128.0)
+        (static-vector 434176.0 1048576.0 255.0 51.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(define *maincave-mood-lights-table*
+  (new 'static 'mood-lights-table
+    :data (new 'static 'inline-array mood-lights 8
+      (mood-lights-sample
+        (static-vector 0.0 1.0 0.0 0.0)
+        (static-vector 0.25 0.6 0.75 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.15 0.2 0.25 1.0)
+        (static-vector 0.0 -1.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(define *maincave-mood-sun-table*
+  (new 'static 'mood-sun-table
+    :data (new 'static 'inline-array mood-sun 8
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 128.0 255.0 255.0 255.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(define *robocave-mood-fog-table*
+  (new 'static 'mood-fog-table
+    :data (new 'static 'inline-array mood-fog 8
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 128.0)
+        (static-vector 262144.0 2048000.0 255.0 0.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(define *darkcave-mood-fog-table*
+  (new 'static 'mood-fog-table
+    :data (new 'static 'inline-array mood-fog 8
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 128.0)
+        (static-vector 262144.0 1024000.0 255.0 0.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(define *darkcave-mood-lights-table*
+  (new 'static 'mood-lights-table
+    :data (new 'static 'inline-array mood-lights 8
+      (mood-lights-sample
+        (static-vector 0.0 -1.0 0.0 0.0)
+        (static-vector 0.3 0.4 0.5 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.3 0.4 0.5 1.0)
+        (static-vector 0.0 -1.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(define *darkcave-mood-sun-table*
+  (new 'static 'mood-sun-table
+    :data (new 'static 'inline-array mood-sun 8
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 127.5 255.0 127.5 255.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(define *misty-mood-fog-table*
+  (new 'static 'mood-fog-table
+    :data (new 'static 'inline-array mood-fog 8
+      (mood-fog-sample
+        (static-vector 186.0 148.0 164.0 128.0)
+        (static-vector 0.0 737280.0 255.0 50.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 132.0 140.0 227.0 128.0)
+        (static-vector 0.0 737280.0 255.0 50.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 132.0 140.0 243.0 128.0)
+        (static-vector 0.0 737280.0 255.0 50.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 132.0 140.0 241.0 128.0)
+        (static-vector 0.0 737280.0 255.0 50.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 186.0 148.0 164.0 128.0)
+        (static-vector 0.0 737280.0 255.0 50.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 0.0 64.0 152.0 128.0)
+        (static-vector 0.0 737280.0 255.0 50.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 0.0 32.0 96.0 128.0)
+        (static-vector 0.0 737280.0 255.0 50.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 17.0 119.0 143.0 128.0)
+        (static-vector 0.0 737280.0 255.0 50.0)
+        (static-vector 0.0 0.0 0.0 128.0)))))
+
+(define *misty-mood-lights-table*
+  (new 'static 'mood-lights-table
+    :data (new 'static 'inline-array mood-lights 8
+      (mood-lights-sample
+        (static-vector -0.25 0.9330127 0.25881904 0.0)
+        (static-vector 0.877 0.877 0.877 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.374 0.374 0.375 1.0)
+        (static-vector -0.25 0.9330127 0.25881904 0.0))
+      (mood-lights-sample
+        (static-vector 0.8365163 0.4829629 0.25881904 0.0)
+        (static-vector 0.334 0.348 0.64 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.428 0.44 0.55 1.0)
+        (static-vector 0.8365163 0.4829629 0.25881904 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(update-mood-shadow-direction (-> *misty-mood-lights-table* data 0))
+(update-mood-shadow-direction (-> *misty-mood-lights-table* data 1))
+
+(define *misty-mood-sun-table*
+  (new 'static 'mood-sun-table
+    :data (new 'static 'inline-array mood-sun 8
+      (mood-sun-sample
+        (static-vector 255.0 128.0 0.0 128.0)
+        (static-vector 186.0 148.0 164.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 132.0 140.0 227.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 132.0 140.0 243.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 132.0 140.0 241.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 128.0 0.0 128.0)
+        (static-vector 186.0 148.0 164.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 32.0 48.0 160.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 32.0 48.0 150.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 32.0 100.0 160.0 255.0)))))
+
+(define *village2-mood-fog-table*
+  (new 'static 'mood-fog-table
+    :data (new 'static 'inline-array mood-fog 8
+      (mood-fog-sample
+        (static-vector 75.0 82.0 96.0 128.0)
+        (static-vector 262144.0 1843200.0 255.0 51.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 100.0 102.0 116.0 128.0)
+        (static-vector 262144.0 1843200.0 255.0 102.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 112.0 114.0 132.0 128.0)
+        (static-vector 262144.0 1843200.0 255.0 51.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 100.0 102.0 116.0 128.0)
+        (static-vector 262144.0 1843200.0 255.0 51.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 75.0 82.0 96.0 128.0)
+        (static-vector 262144.0 1843200.0 255.0 51.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 27.5 40.0 52.0 128.0)
+        (static-vector 262144.0 1843200.0 255.0 51.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 10.0 23.0 28.0 128.0)
+        (static-vector 262144.0 1843200.0 255.0 51.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 5.0 35.0 35.0 128.0)
+        (static-vector 262144.0 1843200.0 255.0 51.0)
+        (static-vector 0.0 0.0 0.0 128.0)))))
+
+(define *village2-mood-lights-table*
+  (new 'static 'mood-lights-table
+    :data (new 'static 'inline-array mood-lights 8
+      (mood-lights-sample
+        (static-vector -0.25 0.9330127 0.25881904 0.0)
+        (static-vector 0.793 0.793 0.793 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.374 0.374 0.374 1.0)
+        (static-vector -0.25 0.9330127 0.25881904 0.0))
+      (mood-lights-sample
+        (static-vector 0.8365163 0.4829629 0.25881904 0.0)
+        (static-vector 0.173 0.259 0.432 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.463 0.412 0.55 1.0)
+        (static-vector 0.8365163 0.4829629 0.25881904 0.0))
+      (mood-lights-sample
+        (static-vector 0.40957603 0.57357645 0.7094065 0.0)
+        (static-vector 2.0 2.0 2.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.40957603 0.57357645 0.7094065 0.0))
+      (mood-lights-sample
+        (static-vector -0.40957603 0.57357645 -0.7094065 0.0)
+        (static-vector 2.0 2.0 2.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector -0.40957603 0.57357645 -0.7094065 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(update-mood-shadow-direction (-> *village2-mood-lights-table* data 0))
+(update-mood-shadow-direction (-> *village2-mood-lights-table* data 1))
+(update-mood-shadow-direction (-> *village2-mood-lights-table* data 2))
+(update-mood-shadow-direction (-> *village2-mood-lights-table* data 3))
+
+(define *village2-mood-sun-table*
+  (new 'static 'mood-sun-table
+    :data (new 'static 'inline-array mood-sun 8
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 128.0 133.0 194.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 0.0 32.0 76.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 17.0 76.0 96.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 132.0 131.0 160.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 128.0 126.0 192.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 153.0 141.0 192.0 255.0)))))
+
+(define *swamp-mood-fog-table*
+  (new 'static 'mood-fog-table
+    :data (new 'static 'inline-array mood-fog 8
+      (mood-fog-sample
+        (static-vector 22.0 89.0 101.0 128.0)
+        (static-vector 20480.0 783360.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 32.0 105.0 116.0 128.0)
+        (static-vector 20480.0 783360.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 36.0 118.0 130.0 128.0)
+        (static-vector 20480.0 783360.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 32.0 105.0 116.0 128.0)
+        (static-vector 20480.0 783360.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 22.0 89.0 101.0 128.0)
+        (static-vector 20480.0 783360.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 20.0 60.0 70.0 128.0)
+        (static-vector 20480.0 783360.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 12.0 42.0 60.0 128.0)
+        (static-vector 20480.0 783360.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 17.0 76.0 86.0 128.0)
+        (static-vector 20480.0 783360.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0)))))
+
+(define *swamp-mood-lights-table*
+  (new 'static 'mood-lights-table
+    :data (new 'static 'inline-array mood-lights 8
+      (mood-lights-sample
+        (static-vector -0.25 0.9330127 0.25881904 0.0)
+        (static-vector 0.825 0.825 0.825 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.374 0.374 0.374 1.0)
+        (static-vector -0.25 0.9330127 0.25881904 0.0))
+      (mood-lights-sample
+        (static-vector 0.8365163 0.4829629 0.25881904 0.0)
+        (static-vector 0.173 0.259 0.519 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.412 0.463 0.55 1.0)
+        (static-vector 0.8365163 0.4829629 0.25881904 0.0))
+      (mood-lights-sample
+        (static-vector 0.7094065 0.57357645 -0.40957603 0.0)
+        (static-vector 2.0 2.0 2.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.7094065 0.57357645 -0.40957603 0.0))
+      (mood-lights-sample
+        (static-vector -0.7094065 0.57357645 0.40957603 0.0)
+        (static-vector 2.0 2.0 2.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector -0.7094065 0.57357645 0.40957603 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(update-mood-shadow-direction (-> *swamp-mood-lights-table* data 0))
+(update-mood-shadow-direction (-> *swamp-mood-lights-table* data 1))
+(update-mood-shadow-direction (-> *swamp-mood-lights-table* data 2))
+(update-mood-shadow-direction (-> *swamp-mood-lights-table* data 3))
+
+(define *swamp-mood-sun-table*
+  (new 'static 'mood-sun-table
+    :data (new 'static 'inline-array mood-sun 8
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 24.0 133.0 243.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 0.0 32.0 96.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 17.0 119.0 143.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 132.0 131.0 200.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 87.0 126.0 227.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 153.0 141.0 240.0 255.0)))))
+
+(define *sunken-mood-fog-table*
+  (new 'static 'mood-fog-table
+    :data (new 'static 'inline-array mood-fog 8
+      (mood-fog-sample
+        (static-vector 16.512 26.112 54.912 128.0)
+        (static-vector 262144.0 1351680.0 255.0 0.0)
+        (static-vector 16.512 26.112 54.912 128.0))
+      (mood-fog-sample
+        (static-vector 4.096 15.744 54.912 128.0)
+        (static-vector 262144.0 1351680.0 255.0 0.0)
+        (static-vector 4.096 15.744 54.912 128.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(define *sunken-mood-lights-table*
+  (new 'static 'mood-lights-table
+    :data (new 'static 'inline-array mood-lights 8
+      (mood-lights-sample
+        (static-vector 0.0 1.0 0.0 0.0)
+        (static-vector 0.265 0.387 0.509 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.374 0.374 0.374 1.0)
+        (static-vector 0.0 -1.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 1.0 0.0 0.0)
+        (static-vector 0.172 0.185 0.298 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.463 0.412 0.55 1.0)
+        (static-vector 0.0 -1.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(update-mood-shadow-direction (-> *sunken-mood-lights-table* data 0))
+(update-mood-shadow-direction (-> *sunken-mood-lights-table* data 1))
+
+(define *sunken-mood-sun-table*
+  (new 'static 'mood-sun-table
+    :data (new 'static 'inline-array mood-sun 8
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 127.5 191.25 255.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 76.5 102.0 255.0 255.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(define *rolling-mood-fog-table*
+  (new 'static 'mood-fog-table
+    :data (new 'static 'inline-array mood-fog 8
+      (mood-fog-sample
+        (static-vector 42.0 50.0 68.0 128.0)
+        (static-vector 262144.0 2236416.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 94.0 106.0 126.0 128.0)
+        (static-vector 262144.0 2236416.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 104.0 116.0 136.0 128.0)
+        (static-vector 262144.0 2236416.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 94.0 106.0 126.0 128.0)
+        (static-vector 262144.0 2236416.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 42.0 50.0 68.0 128.0)
+        (static-vector 262144.0 2236416.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 17.0 26.0 43.0 128.0)
+        (static-vector 262144.0 2236416.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 0.0 12.0 18.0 128.0)
+        (static-vector 262144.0 2236416.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 0.0 12.0 18.0 128.0)
+        (static-vector 262144.0 2236416.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0)))))
+
+(define *rolling-mood-lights-table*
+  (new 'static 'mood-lights-table
+    :data (new 'static 'inline-array mood-lights 8
+      (mood-lights-sample
+        (static-vector -0.1830127 0.6830127 0.70710677 0.0)
+        (static-vector 0.922 0.905 0.873 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.346 0.359 0.384 1.0)
+        (static-vector -0.1830127 0.6830127 0.70710677 0.0))
+      (mood-lights-sample
+        (static-vector -0.24321035 0.90767336 -0.34202015 0.0)
+        (static-vector 0.914 0.898 0.866 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.346 0.359 0.384 1.0)
+        (static-vector -0.24321035 0.90767336 -0.34202015 0.0))
+      (mood-lights-sample
+        (static-vector 0.8365163 0.4829629 0.25881904 0.0)
+        (static-vector 0.09 0.135 0.225 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.398 0.398 0.574 1.0)
+        (static-vector 0.8365163 0.4829629 0.25881904 0.0))
+      (mood-lights-sample
+        (static-vector 0.6262 0.7098 0.3222 0.0)
+        (static-vector 0.0464 0.1344 0.1254 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.398 0.398 0.574 1.0)
+        (static-vector 0.6262 0.7098 0.3222 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(update-mood-shadow-direction (-> *rolling-mood-lights-table* data 0))
+(update-mood-shadow-direction (-> *rolling-mood-lights-table* data 1))
+(update-mood-shadow-direction (-> *rolling-mood-lights-table* data 2))
+(update-mood-shadow-direction (-> *rolling-mood-lights-table* data 3))
+
+(define *rolling-mood-sun-table*
+  (new 'static 'mood-sun-table
+    :data (new 'static 'inline-array mood-sun 8
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 128.0 133.0 194.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 0.0 32.0 76.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 17.0 76.0 96.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 132.0 131.0 160.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 128.0 126.0 192.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 153.0 141.0 192.0 255.0)))))
+
+(define *firecanyon-mood-fog-table*
+  (new 'static 'mood-fog-table
+    :data (new 'static 'inline-array mood-fog 8
+      (mood-fog-sample
+        (static-vector 180.0 113.0 80.0 128.0)
+        (static-vector 131072.0 2048000.0 255.0 119.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 180.0 113.0 80.0 128.0)
+        (static-vector 131072.0 2048000.0 255.0 119.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 180.0 113.0 80.0 128.0)
+        (static-vector 131072.0 2048000.0 255.0 119.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 180.0 113.0 80.0 128.0)
+        (static-vector 131072.0 2048000.0 255.0 119.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 180.0 113.0 80.0 128.0)
+        (static-vector 131072.0 2048000.0 255.0 119.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 140.0 64.5 60.0 128.0)
+        (static-vector 131072.0 2048000.0 255.0 119.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 128.0 44.0 40.0 128.0)
+        (static-vector 131072.0 2048000.0 255.0 119.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 140.0 50.0 60.0 128.0)
+        (static-vector 131072.0 2048000.0 255.0 119.0)
+        (static-vector 0.0 0.0 0.0 128.0)))))
+
+(define *firecanyon-mood-lights-table*
+  (new 'static 'mood-lights-table
+    :data (new 'static 'inline-array mood-lights 8
+      (mood-lights-sample
+        (static-vector -0.0278 0.6578 0.7526 0.0)
+        (static-vector 1.0979 1.0567 0.4653 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.574 0.32 0.487 1.0)
+        (static-vector -0.0278 0.6578 0.7526 0.0))
+      (mood-lights-sample
+        (static-vector -0.25881904 0.9659258 0.0 0.0)
+        (static-vector 1.644 1.598 1.438 128.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.368 0.368 0.4 1.0)
+        (static-vector -0.25881904 0.9659258 0.0 0.0))
+      (mood-lights-sample
+        (static-vector -0.0353 0.8338 -0.5508 1.0)
+        (static-vector 1.1419 0.8887 0.3513 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.347 0.362 0.487 1.0)
+        (static-vector -0.0353 0.8338 -0.5508 1.0))
+      (mood-lights-sample
+        (static-vector 0.8365 0.4829 0.2588 0.0)
+        (static-vector 0.1824 0.2574 0.6964 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.434 0.423 0.625 1.0)
+        (static-vector 0.8365 0.4829 0.2588 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 -1.0 0.0 0.0)
+        (static-vector 1.0 0.364 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 -1.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(update-mood-shadow-direction (-> *firecanyon-mood-lights-table* data 0))
+(update-mood-shadow-direction (-> *firecanyon-mood-lights-table* data 1))
+(update-mood-shadow-direction (-> *firecanyon-mood-lights-table* data 2))
+(update-mood-shadow-direction (-> *firecanyon-mood-lights-table* data 3))
+
+(define *firecanyon-mood-sun-table*
+  (new 'static 'mood-sun-table
+    :data (new 'static 'inline-array mood-sun 8
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 200.0 200.0 128.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 200.0 200.0 200.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 255.0 255.0 255.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 200.0 200.0 200.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 255.0 196.0 64.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 96.0 96.0 150.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 64.0 64.0 150.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 96.0 200.0 150.0 255.0)))))
+
+(define *ogre-mood-fog-table*
+  (new 'static 'mood-fog-table
+    :data (new 'static 'inline-array mood-fog 8
+      (mood-fog-sample
+        (static-vector 64.0 68.0 68.0 128.0)
+        (static-vector 262144.0 2236416.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 74.0 86.0 106.0 128.0)
+        (static-vector 262144.0 2236416.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 74.0 86.0 106.0 128.0)
+        (static-vector 262144.0 2236416.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 74.0 86.0 106.0 128.0)
+        (static-vector 262144.0 2236416.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 64.0 68.0 68.0 128.0)
+        (static-vector 262144.0 2236416.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 0.0 12.0 18.0 128.0)
+        (static-vector 262144.0 2236416.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 0.0 12.0 18.0 128.0)
+        (static-vector 262144.0 2236416.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 0.0 18.0 18.0 128.0)
+        (static-vector 262144.0 2236416.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0)))))
+
+(define *ogre-mood-lights-table*
+  (new 'static 'mood-lights-table
+    :data (new 'static 'inline-array mood-lights 8
+      (mood-lights-sample
+        (static-vector -0.1830127 0.6830127 0.70710677 0.0)
+        (static-vector 1.154 1.132 1.093 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.346 0.359 0.384 1.0)
+        (static-vector -0.1830127 0.6830127 0.70710677 0.0))
+      (mood-lights-sample
+        (static-vector -0.24321035 0.90767336 -0.34202015 0.0)
+        (static-vector 1.144 1.124 0.939 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.346 0.359 0.384 1.0)
+        (static-vector -0.24321035 0.90767336 -0.34202015 0.0))
+      (mood-lights-sample
+        (static-vector 0.8365163 0.4829629 0.25881904 0.0)
+        (static-vector 0.113 0.169 0.282 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.398 0.398 0.574 1.0)
+        (static-vector 0.8365163 0.4829629 0.25881904 0.0))
+      (mood-lights-sample
+        (static-vector 0.6262 0.7098 0.3222 0.0)
+        (static-vector 0.058 0.168 0.157 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.398 0.398 0.574 1.0)
+        (static-vector 0.6262 0.7098 0.3222 0.0))
+      (mood-lights-sample
+        (static-vector 0.40957603 0.57357645 0.7094065 0.0)
+        (static-vector 2.0 2.0 2.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.40957603 0.57357645 0.7094065 0.0))
+      (mood-lights-sample
+        (static-vector -0.40957603 0.57357645 -0.7094065 0.0)
+        (static-vector 2.0 2.0 2.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector -0.40957603 0.57357645 -0.7094065 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(update-mood-shadow-direction (-> *ogre-mood-lights-table* data 0))
+(update-mood-shadow-direction (-> *ogre-mood-lights-table* data 1))
+(update-mood-shadow-direction (-> *ogre-mood-lights-table* data 2))
+(update-mood-shadow-direction (-> *ogre-mood-lights-table* data 3))
+(update-mood-shadow-direction (-> *ogre-mood-lights-table* data 4))
+(update-mood-shadow-direction (-> *ogre-mood-lights-table* data 5))
+
+(define *ogre2-mood-lights-table*
+  (new 'static 'mood-lights-table
+    :data (new 'static 'inline-array mood-lights 8
+      (mood-lights-sample
+        (static-vector -0.25 0.9330127 0.25881904 0.0)
+        (static-vector 0.793 0.793 0.793 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.374 0.374 0.374 1.0)
+        (static-vector -0.25 0.9330127 0.25881904 0.0))
+      (mood-lights-sample
+        (static-vector -0.25 0.9330127 0.25881904 0.0)
+        (static-vector 0.793 0.793 0.793 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.374 0.374 0.374 1.0)
+        (static-vector -0.25 0.9330127 0.25881904 0.0))
+      (mood-lights-sample
+        (static-vector 0.8365163 0.4829629 0.25881904 0.0)
+        (static-vector 0.173 0.259 0.432 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.463 0.412 0.55 1.0)
+        (static-vector 0.8365163 0.4829629 0.25881904 0.0))
+      (mood-lights-sample
+        (static-vector 0.8365163 0.4829629 0.25881904 0.0)
+        (static-vector 0.173 0.259 0.432 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.463 0.412 0.55 1.0)
+        (static-vector 0.8365163 0.4829629 0.25881904 0.0))
+      (mood-lights-sample
+        (static-vector 0.40957603 0.57357645 0.7094065 0.0)
+        (static-vector 2.0 2.0 2.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.40957603 0.57357645 0.7094065 0.0))
+      (mood-lights-sample
+        (static-vector -0.40957603 0.57357645 -0.7094065 0.0)
+        (static-vector 2.0 2.0 2.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector -0.40957603 0.57357645 -0.7094065 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(update-mood-shadow-direction (-> *ogre2-mood-lights-table* data 0))
+(update-mood-shadow-direction (-> *ogre2-mood-lights-table* data 1))
+(update-mood-shadow-direction (-> *ogre2-mood-lights-table* data 2))
+(update-mood-shadow-direction (-> *ogre2-mood-lights-table* data 3))
+(update-mood-shadow-direction (-> *ogre2-mood-lights-table* data 4))
+(update-mood-shadow-direction (-> *ogre2-mood-lights-table* data 5))
+
+(define *ogre3-mood-fog-table*
+  (new 'static 'mood-fog-table
+    :data (new 'static 'inline-array mood-fog 8
+      (mood-fog-sample
+        (static-vector 255.0 96.0 0.0 128.0)
+        (static-vector 393216.0 7458816.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(define *ogre3-mood-lights-table*
+  (new 'static 'mood-lights-table
+    :data (new 'static 'inline-array mood-lights 8
+      (mood-lights-sample
+        (static-vector 0.0 0.666 0.745 0.0)
+        (static-vector 0.6 0.51 0.51 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.313 0.375 0.375 1.0)
+        (static-vector -0.25 0.9330127 0.25881904 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(update-mood-shadow-direction (-> *ogre3-mood-lights-table* data 0))
+
+(define *village3-mood-fog-table*
+  (new 'static 'mood-fog-table
+    :data (new 'static 'inline-array mood-fog 8
+      (mood-fog-sample
+        (static-vector 64.0 68.0 68.0 128.0)
+        (static-vector 262144.0 2236416.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 74.0 86.0 106.0 128.0)
+        (static-vector 262144.0 2236416.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 74.0 86.0 106.0 128.0)
+        (static-vector 262144.0 2236416.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 74.0 86.0 106.0 128.0)
+        (static-vector 262144.0 2236416.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 64.0 68.0 68.0 128.0)
+        (static-vector 262144.0 2236416.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 0.0 12.0 18.0 128.0)
+        (static-vector 262144.0 2236416.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 0.0 12.0 18.0 128.0)
+        (static-vector 262144.0 2236416.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 0.0 18.0 18.0 128.0)
+        (static-vector 262144.0 2236416.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0)))))
+
+(define *village3-mood-lights-table*
+  (new 'static 'mood-lights-table
+    :data (new 'static 'inline-array mood-lights 8
+      (mood-lights-sample
+        (static-vector -0.067 0.25 0.966 0.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.449 0.35 0.599 1.0)
+        (static-vector 0.0 -1.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector -0.259 0.966 0.0 0.0)
+        (static-vector 0.66 0.436 0.291 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.358 0.575 0.716 1.0)
+        (static-vector 0.0 -1.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector -0.067 0.25 -0.966 0.0)
+        (static-vector 1.056 0.747 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.383 0.366 0.599 1.0)
+        (static-vector 0.0 -1.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.866 0.5 0.0 0.0)
+        (static-vector 0.067 0.089 0.333 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.304 0.409 0.76 1.0)
+        (static-vector 0.0 -1.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(define *lavatube-mood-fog-table*
+  (new 'static 'mood-fog-table
+    :data (new 'static 'inline-array mood-fog 8
+      (mood-fog-sample
+        (static-vector 255.0 96.0 0.0 128.0)
+        (static-vector 262144.0 1851392.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(define *lavatube-mood-lights-table*
+  (new 'static 'mood-lights-table
+    :data (new 'static 'inline-array mood-lights 8
+      (mood-lights-sample
+        (static-vector 0.0 1.0 0.0 0.0)
+        (static-vector 0.19 0.128 0.128 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.31 0.372 0.372 1.0)
+        (static-vector 0.0 -1.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 -1.0 0.0 0.0)
+        (static-vector 1.0 0.364 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 -1.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 -1.0 0.0 0.0)
+        (static-vector 1.0 0.364 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 -1.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 -1.0 0.0 0.0)
+        (static-vector 1.0 0.364 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 -1.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 -1.0 0.0 0.0)
+        (static-vector 1.0 0.364 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 -1.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 -1.0 0.0 0.0)
+        (static-vector 1.0 0.364 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 -1.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 -1.0 0.0 0.0)
+        (static-vector 1.0 0.364 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 -1.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 -1.0 0.0 0.0)
+        (static-vector 1.0 0.364 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 -1.0 0.0 0.0)))))
+
+(update-mood-shadow-direction (-> *lavatube-mood-lights-table* data 0))
+
+(define *lavatube-mood-sun-table*
+  (new 'static 'mood-sun-table
+    :data (new 'static 'inline-array mood-sun 8
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 255.0 175.0 128.0 255.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(define *finalboss-mood-sun-table*
+  (new 'static 'mood-sun-table
+    :data (new 'static 'inline-array mood-sun 8
+      (mood-sun-sample
+        (static-vector 255.0 128.0 0.0 128.0)
+        (static-vector 255.0 225.0 96.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 255.0 255.0 255.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 255.0 255.0 255.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 109.0 64.0 160.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 128.0 0.0 128.0)
+        (static-vector 255.0 196.0 64.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 96.0 96.0 196.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 64.0 64.0 150.0 255.0))
+      (mood-sun-sample
+        (static-vector 255.0 225.0 96.0 128.0)
+        (static-vector 64.0 150.0 196.0 255.0)))))
+
+(define *finalboss-mood-fog-table*
+  (new 'static 'mood-fog-table
+    :data (new 'static 'inline-array mood-fog 8
+      (mood-fog-sample
+        (static-vector 160.0 150.0 200.0 128.0)
+        (static-vector 262144.0 22528000.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 150.0 165.0 220.0 128.0)
+        (static-vector 262144.0 22528000.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 128.0 180.0 243.0 128.0)
+        (static-vector 262144.0 22528000.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 45.0 0.0 96.0 128.0)
+        (static-vector 909312.0 1912832.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 160.0 150.0 200.0 128.0)
+        (static-vector 262144.0 22528000.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 16.0 32.0 100.0 128.0)
+        (static-vector 262144.0 22528000.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 128.0)
+        (static-vector 262144.0 22528000.0 255.0 51.0)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 0.0 80.0 64.0 128.0)
+        (static-vector 262144.0 22528000.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0)))))
+
+(update-mood-erase-color (-> *finalboss-mood-fog-table* data 0) (-> *village1-mood-lights-table* data 0))
+(update-mood-erase-color (-> *finalboss-mood-fog-table* data 1) (-> *village1-mood-lights-table* data 1))
+(update-mood-erase-color (-> *finalboss-mood-fog-table* data 2) (-> *village1-mood-lights-table* data 2))
+(update-mood-erase-color (-> *finalboss-mood-fog-table* data 3) (-> *village1-mood-lights-table* data 3))
+(update-mood-erase-color (-> *finalboss-mood-fog-table* data 4) (-> *village1-mood-lights-table* data 4))
+(update-mood-erase-color (-> *finalboss-mood-fog-table* data 6) (-> *village1-mood-lights-table* data 6))
+(update-mood-erase-color (-> *finalboss-mood-fog-table* data 7) (-> *village1-mood-lights-table* data 7))
+(vector4-lerp! (-> *finalboss-mood-fog-table* data 5 erase-color)
+               (-> *finalboss-mood-fog-table* data 4 erase-color)
+               (-> *finalboss-mood-fog-table* data 6 erase-color)
+               0.5)
+(vector4-lerp! (-> *finalboss-mood-fog-table* data 0 erase-color)
+               (-> *finalboss-mood-fog-table* data 0 erase-color)
+               (-> *finalboss-mood-fog-table* data 0 fog-color)
+               0.41)
+(vector4-lerp! (-> *finalboss-mood-fog-table* data 1 erase-color)
+               (-> *finalboss-mood-fog-table* data 1 erase-color)
+               (-> *finalboss-mood-fog-table* data 1 fog-color)
+               0.41)
+(vector4-lerp! (-> *finalboss-mood-fog-table* data 2 erase-color)
+               (-> *finalboss-mood-fog-table* data 2 erase-color)
+               (-> *finalboss-mood-fog-table* data 2 fog-color)
+               0.41)
+(vector4-lerp! (-> *finalboss-mood-fog-table* data 3 erase-color)
+               (-> *finalboss-mood-fog-table* data 3 erase-color)
+               (-> *finalboss-mood-fog-table* data 3 fog-color)
+               1.0)
+(vector4-lerp! (-> *finalboss-mood-fog-table* data 4 erase-color)
+               (-> *finalboss-mood-fog-table* data 4 erase-color)
+               (-> *finalboss-mood-fog-table* data 4 fog-color)
+               0.41)
+(vector4-lerp! (-> *finalboss-mood-fog-table* data 5 erase-color)
+               (-> *finalboss-mood-fog-table* data 5 erase-color)
+               (-> *finalboss-mood-fog-table* data 5 fog-color)
+               0.41)
+(vector4-lerp! (-> *finalboss-mood-fog-table* data 6 erase-color)
+               (-> *finalboss-mood-fog-table* data 6 erase-color)
+               (-> *finalboss-mood-fog-table* data 6 fog-color)
+               0.41)
+(vector4-lerp! (-> *finalboss-mood-fog-table* data 7 erase-color)
+               (-> *finalboss-mood-fog-table* data 7 erase-color)
+               (-> *finalboss-mood-fog-table* data 7 fog-color)
+               0.41)
+
+(define *citadel-mood-fog-table*
+  (new 'static 'mood-fog-table
+    :data (new 'static 'inline-array mood-fog 8
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 128.0)
+        (static-vector 262144.0 2252800.0 255.0 25.5)
+        (static-vector 0.0 0.0 0.0 128.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-fog-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(define *citadel-mood-lights-table*
+  (new 'static 'mood-lights-table
+    :data (new 'static 'inline-array mood-lights 8
+      (mood-lights-sample
+        (static-vector 0.0 1.0 0.0 0.0)
+        (static-vector 0.75 0.725 0.5 1.0)
+        (static-vector 0.0 0.0 0.0 1.0)
+        (static-vector 0.3 0.3 0.3 1.0)
+        (static-vector 0.0 -1.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-lights-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(define *citadel-mood-sun-table*
+  (new 'static 'mood-sun-table
+    :data (new 'static 'inline-array mood-sun 8
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 128.0)
+        (static-vector 96.0 96.0 96.0 255.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0))
+      (mood-sun-sample
+        (static-vector 0.0 0.0 0.0 0.0)
+        (static-vector 0.0 0.0 0.0 0.0)))))
+
+(defmacro define-mood (name fog lights sun fog-times palette-times sky-times stars)
+  `(begin
+     (define ,name (new 'global 'mood-context))
+     (set! (-> ,name mood-fog-table) ,fog)
+     (set! (-> ,name mood-lights-table) ,lights)
+     (set! (-> ,name mood-sun-table) ,sun)
+     (set! (-> ,name fog-interp) ,fog-times)
+     (set! (-> ,name palette-interp) ,palette-times)
+     (set! (-> ,name sky-texture-interp) ,sky-times)
+     (set! (-> ,name num-stars) ,stars)))
+
+(define-mood *default-mood*
+  *village1-mood-fog-table* *village1-mood-lights-table* *village1-mood-sun-table*
+  *default-interp-table* *village1-palette-interp-table* *default-interp-table* 85.0)
+
+(define-mood *village1-mood*
+  *village1-mood-fog-table* *village1-mood-lights-table* *village1-mood-sun-table*
+  *default-interp-table* *village1-palette-interp-table* *default-interp-table* 85.0)
+
+(make-village1-light-kit *village1-mood*)
+
+(define-mood *beach-mood*
+  *village1-mood-fog-table* *village1-mood-lights-table* *village1-mood-sun-table*
+  *default-interp-table* *village1-palette-interp-table* *default-interp-table* 85.0)
+
+(make-village1-light-kit *beach-mood*)
+
+(define-mood *jungle-mood*
+  *village1-mood-fog-table* *village1-mood-lights-table* *village1-mood-sun-table*
+  *default-interp-table* *village1-palette-interp-table* *default-interp-table* 85.0)
+
+(define-mood *jungleb-mood*
+  *jungleb-mood-fog-table* *jungleb-mood-lights-table* *jungleb-mood-sun-table*
+  *default-interp-table* *default-interp-table* *default-interp-table* 0.0)
+
+(define-mood *misty-mood*
+  *misty-mood-fog-table* *misty-mood-lights-table* *misty-mood-sun-table*
+  *default-interp-table* *misty-palette-interp-table* *default-interp-table* 85.0)
+
+(make-misty-light-kit *misty-mood*)
+
+(define-mood *firecanyon-mood*
+  *firecanyon-mood-fog-table* *firecanyon-mood-lights-table* *firecanyon-mood-sun-table*
+  *default-interp-table* *firecanyon-palette-interp-table* *default-interp-table* 85.0)
+
+(define-mood *village2-mood*
+  *village2-mood-fog-table* *village2-mood-lights-table* *village2-mood-sun-table*
+  *default-interp-table* *misty-palette-interp-table* *village2-sky-texture-table* 0.0)
+
+(make-village2-light-kit *village2-mood*)
+
+(define-mood *swamp-mood*
+  *swamp-mood-fog-table* *swamp-mood-lights-table* *swamp-mood-sun-table*
+  *default-interp-table* *misty-palette-interp-table* *village2-sky-texture-table* 0.0)
+
+(define-mood *sunken-mood*
+  *sunken-mood-fog-table* *sunken-mood-lights-table* *sunken-mood-sun-table*
+  *misty-palette-interp-table* *misty-palette-interp-table* *misty-palette-interp-table* 0.0)
+
+(define-mood *sunkenb-mood*
+  *sunken-mood-fog-table* *sunken-mood-lights-table* *sunken-mood-sun-table*
+  *misty-palette-interp-table* *misty-palette-interp-table* *misty-palette-interp-table* 0.0)
+
+(define-mood *rolling-mood*
+  *rolling-mood-fog-table* *rolling-mood-lights-table* *rolling-mood-sun-table*
+  *default-interp-table* *rolling-palette-interp-table* *village2-sky-texture-table* 0.0)
+
+(make-rolling-light-kit *rolling-mood*)
+
+(define-mood *training-mood*
+  *training-mood-fog-table* *village1-mood-lights-table* *village1-mood-sun-table*
+  *default-interp-table* *village1-palette-interp-table* *default-interp-table* 85.0)
+
+(define-mood *maincave-mood*
+  *maincave-mood-fog-table* *maincave-mood-lights-table* *maincave-mood-sun-table*
+  *default-interp-table* *village1-palette-interp-table* *default-interp-table* 0.0)
+
+(define-mood *darkcave-mood*
+  *darkcave-mood-fog-table* *darkcave-mood-lights-table* *darkcave-mood-sun-table*
+  *default-interp-table* *village1-palette-interp-table* *default-interp-table* 0.0)
+
+(define-mood *robocave-mood*
+  *robocave-mood-fog-table* *maincave-mood-lights-table* *maincave-mood-sun-table*
+  *default-interp-table* *village1-palette-interp-table* *default-interp-table* 0.0)
+
+(define-mood *snow-mood*
+  *snow-mood-fog-table* *snow-mood-lights-table* *snow-mood-sun-table*
+  *default-interp-table* *firecanyon-palette-interp-table* *default-interp-table* 0.0)
+
+(define-mood *ogre-mood*
+  *ogre-mood-fog-table* *ogre-mood-lights-table* *rolling-mood-sun-table*
+  *default-interp-table* *rolling-palette-interp-table* *village2-sky-texture-table* 0.0)
+
+(define-mood *ogre2-mood*
+  *ogre-mood-fog-table* *ogre2-mood-lights-table* *rolling-mood-sun-table*
+  *default-interp-table* *rolling-palette-interp-table* *village2-sky-texture-table* 0.0)
+
+(define-mood *ogre3-mood*
+  *ogre3-mood-fog-table* *ogre3-mood-lights-table* *rolling-mood-sun-table*
+  *default-interp-table* *rolling-palette-interp-table* *village2-sky-texture-table* 0.0)
+
+(define-mood *village3-mood*
+  *village3-mood-fog-table* *village3-mood-lights-table* *village1-mood-sun-table*
+  *default-interp-table* *firecanyon-palette-interp-table* *default-interp-table* 0.0)
+
+(make-village3-light-kit *village3-mood*)
+
+(define-mood *finalboss-mood*
+  *finalboss-mood-fog-table* *village1-mood-lights-table* *finalboss-mood-sun-table*
+  *finalboss-interp-table* *village1-palette-interp-table* *finalboss-interp-table* 85.0)
+
+(define-mood *finalboss2-mood*
+  *finalboss-mood-fog-table* *village1-mood-lights-table* *finalboss-mood-sun-table*
+  *finalboss-interp-table* *village1-palette-interp-table* *finalboss-interp-table* 0.0)
+
+(define-mood *lavatube-mood*
+  *lavatube-mood-fog-table* *lavatube-mood-lights-table* *lavatube-mood-sun-table*
+  *default-interp-table* *default-interp-table* *default-interp-table* 0.0)
+
+(define-mood *citadel-mood*
+  *citadel-mood-fog-table* *citadel-mood-lights-table* *citadel-mood-sun-table*
+  *default-interp-table* *default-interp-table* *default-interp-table* 0.0)

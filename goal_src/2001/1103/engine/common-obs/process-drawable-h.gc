@@ -74,4 +74,48 @@
    lets callers hold an animation on an explicitly selected frame."
   (-> channel frame-num))
 
+(defun-extern ja-channel-push! ((count int) &key (blend time-frame)) int)
+(defun-extern ja-channel-set! ((count int)) int)
+(defun-extern ja-aframe-num ((channel int)) float)
+
+(defmacro ja-channel (&key (chan 0))
+  `(-> self skel root-channel ,chan))
+
+(defmacro ja-group (&key (chan 0))
+  "Return the animation on an active channel, or #f."
+  `(when (> (-> self skel active-channels) ,chan)
+     (-> (ja-channel :chan ,chan) frame-group)))
+
+(defmacro ja (&key (chan 0) &key (group! #f) &key (num! #f)
+              &key (frame-num #f) &key (eval? #t))
+  "Set the animation and playback mode on a joint channel.
+   min holds the first frame, (loop!) repeats and (seek!) advances to the last frame."
+  (with-gensyms (channel)
+    (let ((update (if eval? 'joint-control-channel-group-eval! 'joint-control-channel-group!))
+          (group (or group! `(-> ,channel frame-group)))
+          (func (cond
+                  ((not num!) #f)
+                  ((eq? num! 'min) 'num-func-identity)
+                  ((equal? num! '(loop!)) 'num-func-loop!)
+                  ((equal? num! '(seek!)) 'num-func-seek!)
+                  (else (error "unknown ja :num!" num!)))))
+      `(let ((,channel (ja-channel :chan ,chan)))
+         ,@(if (and group! (not (eq? num! 'min)))
+               `((set! (-> ,channel frame-group) ,group!))
+               '())
+         ,@(cond
+             ((eq? func 'num-func-loop!)
+              `((set! (-> ,channel param 0) 1.0)))
+             ((eq? func 'num-func-seek!)
+              `((set! (-> ,channel param 0) (the float (1- (-> ,group data 0 length))))
+                (set! (-> ,channel param 1) 1.0)))
+             (else '()))
+         ,@(if frame-num `((set! (-> ,channel frame-num) ,frame-num)) '())
+         ,@(if func `((,update ,channel (the art-joint-anim ,group!) ,func)) '())
+         ,@(if (eq? num! 'min) `((set! (-> ,channel frame-num) 0.0)) '())))))
+
+(defmacro ja-no-eval (&rest args)
+  "Install the playback function without advancing the animation."
+  `(ja :eval? #f ,@args))
+
 (none)

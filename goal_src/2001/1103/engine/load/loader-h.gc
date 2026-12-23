@@ -2,6 +2,8 @@
 
 (deftype-extern art-group)
 
+(defun-extern art-group-load-check ((name string) (heap kheap) (version int)) art-group)
+
 (deftype load-dir (basic)
   ((level        level)
    (name-array   (array string))
@@ -11,10 +13,10 @@
   (:methods
     (defmethod new ((allocation symbol) (type-to-make type) (capacity int) (level level))
       _type_)
-    (defmethod load-to-heap-by-name ((this _type_) (name string) (reload? symbol)
-                                    (heap kheap) (version int))
+    (defmethod get-by-name ((this _type_) (name string) (reload? symbol)
+                         (heap kheap) (version int))
       art-group)
-    (defmethod set-loaded-art ((this _type_) (group art-group)) art-group)))
+    (defmethod set-art ((this _type_) (group art-group)) art-group)))
 
 (deftype load-dir-art-group (load-dir)
   ((art-group-array (array art-group) :overlay-at data-array))
@@ -68,12 +70,12 @@
   (:methods
     (defmethod new ((allocation symbol) (type-to-make type) (index int)) _type_)
     (defmethod set-pending-file ((this _type_) (name string) (part int) (owner handle)
-                                 (priority float)) int)
-    (defmethod update ((this _type_)) int)
+                                 (priority float)) none)
+    (defmethod update ((this _type_)) none)
     (defmethod inactive? ((this _type_)) symbol)
     (defmethod file-status ((this _type_) (name string) (part int)) symbol)
     (defmethod link-file ((this _type_) (group art-group)) art-group)
-    (defmethod unlink-file ((this _type_) (group art-group)) int)
+    (defmethod unlink-file ((this _type_) (group art-group)) none)
     (defmethod unlock! ((this _type_)) symbol)))
 
 (defmethod new external-art-buffer ((allocation symbol) (type-to-make type) (index int))
@@ -118,13 +120,13 @@
   (:documentation "Pick which animation requests get the two streaming buffers.")
   (:methods
     (defmethod new ((allocation symbol) (type-to-make type)) _type_)
-    (defmethod update ((this _type_) (debug-print symbol)) int)
-    (defmethod clear-rec ((this _type_)) int)
+    (defmethod update ((this _type_) (debug-print symbol)) none)
+    (defmethod clear-rec ((this _type_)) none)
     (defmethod spool-push ((this _type_) (name string) (part int) (requester process)
-                           (priority float)) int)
+                           (priority float)) none)
     (defmethod file-status ((this _type_) (name string) (part int)) symbol)
     (defmethod reserve-alloc ((this _type_)) kheap)
-    (defmethod reserve-free ((this _type_) (heap kheap)) int)
+    (defmethod reserve-free ((this _type_) (heap kheap)) none)
     (defmethod none-reserved? ((this _type_)) symbol)
     (defmethod try-preload-stream ((this _type_) (name string) (part int) (requester process)
                                    (priority float)) int)))

@@ -7,11 +7,20 @@
    user-set-from-cstage
    complete
    force-birth
-   real-complete
+   task-complete
    suppress-birth
    suppress-birth-2) ;; TODO: terrible name
   :bit-list #t
   :type uint16)
+
+(defconstant ENTITY_TRY_RESET_MASK
+  (entity-perm-status birth-blocked error dead no-kill user-set-from-cstage complete suppress-birth))
+
+(defmacro entity-status-set! (status &rest flags)
+  `(logior! ,status (entity-perm-status ,@flags)))
+
+(defmacro entity-level (entity)
+  `(-> ,entity links level))
 
 (define *generate-actor-vis* #f)
 
@@ -138,15 +147,15 @@
 (when (zero? entity-nav-login)
   (set! entity-nav-login (the (function entity-actor none) nothing)))
 
-(deftype actor-bank (basic)
-  ((pause-dist float)
-   (birth-dist float)
-   (birth-max  int32))
-  (:documentation
-   "Dynamic actor population limits. Processes pause outside pause-dist, eligible entities
-    can be born inside birth-dist, and birth-max is the limit for changes processed
-    during one update."))
+(defbank actor
+  "Dynamic actor population limits. Processes pause outside pause-dist, eligible entities
+   can be born inside birth-dist, and birth-max is the limit for changes processed
+   during one update."
+  (pause-dist float (meters 50))
+  (birth-dist float (meters 220))
+  (birth-max  int32 10))
 
-(define *ACTOR-bank* (new 'static 'actor-bank :pause-dist (meters 50) :birth-dist (meters 220) :birth-max 10))
+(define-extern *spawn-actors* symbol)
+(defun-extern reset-actors ((cause symbol)) none)
 
 (none)

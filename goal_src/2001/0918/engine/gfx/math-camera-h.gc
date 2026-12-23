@@ -80,3 +80,5 @@
 (defconstant TRANSFORM_REG_COLOR_0 vf27)
 (defconstant TRANSFORM_REG_COLOR_1 vf28)
 (defconstant TRANSFORM_REG_COLOR_2 vf29)
+
+(defun-extern math-camera-pos () vector)

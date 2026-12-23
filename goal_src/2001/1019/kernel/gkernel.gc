@@ -1379,7 +1379,7 @@
 
     ;; bail out
     (cond
-      ((eq? (-> *kernel-context* current-process) this)
+      ((process-current? this)
        ;; kill current process, abandon and return to kernel.
        (set! (-> this status) 'dead)
        (abandon))

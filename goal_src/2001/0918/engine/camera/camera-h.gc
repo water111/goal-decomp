@@ -79,33 +79,19 @@
   :bit-list #t
   :type uint32)
 
-(deftype camera-bank (basic)
-  ((collide-move-rad        float)
-   (joypad                  uint32)
-   (min-detectable-velocity float)
-   (attack-timeout          time-frame)
-   (default-string-max-y    float :print-as meters)
-   (default-string-min-y    float :print-as meters)
-   (default-string-max-z    float :print-as meters)
-   (default-string-min-z    float :print-as meters)
-   (default-string-push-z   float :print-as meters)
-   (default-tilt-adjust     float :print-as deg))
-  (:documentation
-   "Shared gameplay-camera tuning used for collision movement, input response, attack
-    timing, the default third-person distance envelope, and view tilt."))
-
-(define *CAMERA-bank*
-  (new 'static
-        'camera-bank
-        :collide-move-rad 1638.4
-        :min-detectable-velocity 40.96
-        :attack-timeout (seconds 0.25)
-        :default-string-max-y (meters 3)
-        :default-string-min-y (meters 1)
-        :default-string-max-z (meters 12.5)
-        :default-string-min-z (meters 5)
-        :default-string-push-z (meters 10)
-        :default-tilt-adjust (deg -6.5000005)))
+(defbank camera
+  "Shared gameplay-camera tuning used for collision movement, input response, attack
+   timing, the default third-person distance envelope, and view tilt."
+  (collide-move-rad        float      1638.4)
+  (joypad                  uint32     0)
+  (min-detectable-velocity float      40.96)
+  (attack-timeout          time-frame (seconds 0.25))
+  (default-string-max-y    float      (meters 3) :print-as meters)
+  (default-string-min-y    float      (meters 1) :print-as meters)
+  (default-string-max-z    float      (meters 12.5) :print-as meters)
+  (default-string-min-z    float      (meters 5) :print-as meters)
+  (default-string-push-z   float      (meters 10) :print-as meters)
+  (default-tilt-adjust     float      (deg -6.5000005) :print-as deg))
 
 (deftype cam-index (structure)
   ((flags cam-index-options)

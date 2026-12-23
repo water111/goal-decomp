@@ -35,9 +35,12 @@
 
 (define *sound-iop-info* (new 'global 'sound-iop-info))
 
+(defconstant STR_TICKS_PER_SECOND 1024.0)
+(defconstant STR_NO_POSITION -1)
+
 (defun str-is-playing? ()
   "Check whether the IOP reports an active audio stream."
-  (!= (-> *sound-iop-info* strpos) -1))
+  (!= (-> *sound-iop-info* strpos) STR_NO_POSITION))
 
 (defun current-str-id ()
   "Return the ID of the current audio stream."
@@ -508,6 +511,11 @@
                               (/ (-> *sound-iop-info* freemem2) 1024))
                   buf 32 64 :flags (font-flags shadow))
   (none))
+
+(defmacro sound-play (name &key (volume 1024) &key (pitch 0) &key (bend 0) &key (pos #t))
+  "Play a named sound effect with a fresh playback ID."
+  `(sound-play-by-name (static-sound-name ,name) (new-sound-id)
+                       ,volume ,pitch ,bend (sound-group sfx) ,pos))
 
 (defun-debug make-sqrt-table ()
   "Print the IOP's square root lookup table as C source."

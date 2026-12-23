@@ -126,4 +126,7 @@
   (:documentation "A colored quad covering the entire screen."))
 
 (defun-extern paused? () symbol)
+(defun-extern start ((mode symbol) (point basic)) none)
+(defun-extern stop ((mode symbol)) none)
+
 (defun-extern movie? () symbol)

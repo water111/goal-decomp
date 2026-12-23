@@ -1,0 +1,624 @@
+;; This file implements the spooled animation system.
+;; The first part is the art-group book-keeping.
+;; This logic is used for spooled animations, but also other art that's
+;; loaded separately.
+
+;; load-dir holds loaded art. There's one per level.
+
+(defmethod inspect ((this load-dir))
+  "Print each entry in the directory and its memory usage."
+  (declare (segment debug))
+  (format #t "[~8x] ~A~%" this (-> this type))
+  (format #t "~Tlevel: ~A~%" (-> this level))
+  (format #t "~Tallocated-length: ~D~%" (-> this name-array allocated-length))
+  (format #t "~Tlength: ~D~%" (-> this name-array length))
+  (dotimes (i (-> this name-array length))
+    (format #t
+            "~T  [~D] ~S ~A  (~D bytes)~%"
+            i
+            (-> this name-array i)
+            (-> this data-array i)
+            (mem-size (-> this data-array i) #f (mem-usage-flags))))
+  this)
+
+(defmethod mem-usage ((this load-dir) (usage memory-usage-block) (flags mem-usage-flags))
+  "Add memory."
+  (declare (segment debug))
+  (mem-usage-add! usage array 1 (asize-of this))
+  (mem-usage-add! usage array 0 (asize-of (-> this name-array)))
+  (mem-usage-add! usage array 0 (asize-of (-> this data-array)))
+  (dotimes (i (-> this data-array length) (the load-dir #f))
+    (mem-usage (-> this data-array i) usage flags)))
+
+(defmethod get-by-name ((this load-dir-art-group) (art-name string) (do-reload symbol) (heap kheap) (version int))
+  "Get the art by name, loading it if it doesn't exist, or if do-reload is #t."
+  ;; look for the slot
+  (let ((name-array (-> this name-array)))
+    (dotimes (i (-> name-array length))
+      (when (string= art-name (-> name-array i))
+        (when do-reload
+          (let ((reloaded-group (art-group-load-check art-name heap version)))
+            (if reloaded-group (set! (-> this art-group-array i) reloaded-group))))
+        (return (-> this art-group-array i))))
+    ;; didn't find it, load it.
+    (let ((new-group (art-group-load-check art-name heap version)))
+      (when new-group
+        (set! (-> name-array (-> name-array length)) art-name)
+        (set! (-> this art-group-array (-> name-array length)) new-group)
+        (+! (-> name-array length) 1)
+        (+! (-> this art-group-array length) 1))
+      new-group)))
+
+(defmethod set-art ((this load-dir-art-group) (group art-group))
+  "Insert an already loaded group."
+  (let ((name-array (-> this name-array)))
+    (dotimes (i (-> name-array length))
+      (when (string= (-> group name) (-> name-array i))
+        (set! (-> this art-group-array i) group)
+        (return (-> this art-group-array i))))
+    (set! (-> name-array (-> name-array length)) (-> group name))
+    (set! (-> this art-group-array (-> name-array length)) group)
+    (+! (-> name-array length) 1))
+  (set! (-> this art-group-array length) (+ (-> this art-group-array length) 1))
+  group)
+
+;; Switch to the kernel stack if the caller is on a process stack.
+(defmacro with-loader-stack (&rest body)
+  `(protect (sp)
+     (when (< sp *stack-top*)
+       (set! sp (&+ *kernel-sp* -1024)))
+     ,@body))
+
+(defun drawable-load ((source basic) (heap kheap))
+  "Load a drawable by filename or log in an existing drawable."
+  (cond
+    ((type-type? (-> source type) string)
+     (with-loader-stack
+       (let ((obj (the drawable (loado (the string source) heap))))
+         (when (and obj (type-type? (-> obj type) drawable))
+           (login obj)))))
+    ((type-type? (-> source type) drawable) (login (the drawable source)))))
+
+(defun art-load ((name string) (heap kheap))
+  "Load an art object and run its login method."
+  (with-loader-stack
+    (let ((obj (the art (loado name heap))))
+      (if (type-type? (-> obj type) art)
+          (login obj)
+          #f))))
+
+(defun art-group-load-check ((name string) (heap kheap) (version int))
+  "Load an art group and check the file version before logging it in."
+  (when *debug-segment*
+    (with-loader-stack
+      (let ((group (the art-group (loado (make-file-name (file-kind art-group) name :version version) heap))))
+        (cond
+          ((not group)
+           (format 0 "ERROR: art-group ~A is not a valid file.~%" name)
+           (the art-group #f))
+          ((not (type-type? (-> group type) art-group))
+           (format 0 "ERROR: art-group ~A is not a art-group.~%" name)
+           (the art-group #f))
+          ((not (file-info-correct-version? (-> group info) (file-kind art-group) :version version))
+           (the art-group #f))
+          (else (login group)))))))
+
+;; Two adjacent heaps in low memory above the EE kernel.
+(defconstant SPOOL_HEAP_BASE #x84000)
+(defconstant SPOOL_HEAP_SIZE (* 247 1024))
+
+;; Lower values take priority. A new reservation can displace preloads,
+;; but playback takes precedence until the reservation is granted.
+(defconstant SPOOL_PRIORITY_RESERVED -110.0)
+(defconstant SPOOL_PRIORITY_PLAYING -20.0)
+(defconstant SPOOL_PRIORITY_NEXT -10.0)
+(defconstant SPOOL_PRIORITY_WAITING -9.0)
+(defconstant SPOOL_PRIORITY_RESERVE -0.5)
+(defconstant SPOOL_PRIORITY_RECALC -99.0)
+
+;; Start the animation about one frame ahead of the audio.
+(defconstant SPOOL_START_TICKS -17.0)
+(defconstant SPOOL_FRAMES_PER_TICK (/ NTSC_FRAMES_PER_SECOND STR_TICKS_PER_SECOND))
+
+(defmethod set-pending-file ((this external-art-buffer) (name string) (part int) (owner handle))
+  "Request a file part for owner."
+  (set! (-> this pending-load-file) name)
+  (set! (-> this pending-load-file-part) part)
+  (set! (-> this pending-load-file-owner) owner)
+  (none))
+
+(defmethod unlock! ((this external-art-buffer))
+  "Clear the activation lock."
+  (set! (-> this locked?) #f)
+  #f)
+
+(defmethod inactive? ((this external-art-buffer))
+  "True when the buffer has no active art group."
+  (declare (inline))
+  (!= (-> this status) 'active))
+
+(defmethod file-status ((this external-art-buffer) (name string) (part int))
+  "Return this part's load status, 'pending if queued, or #f if unrequested."
+  (when (and (name= (-> this pending-load-file) name) (= (-> this pending-load-file-part) part))
+    (if (and (name= (-> this load-file) name) (= (-> this load-file-part) part))
+      (-> this status) ;; file is loaded or loading
+      'pending)))
+
+(defmethod link-spooled-anims! ((this art-group))
+  "Install each streamed animation at its original index or the last free slot."
+  (when this
+    (countdown (i (-> this length))
+      (let* ((elt (-> this data i))
+             (anim (if (and (nonzero? elt) (type-type? (-> elt type) art-joint-anim))
+                       (the art-joint-anim elt))))
+        (when anim
+          (let ((group (art-group-get-by-name *level* (-> anim master-art-group-name))))
+            (cond
+              (group
+               ;; BUG: A negative index also passes the length check.
+               (cond
+                 ((and (< (-> anim master-art-group-index) (-> group length))
+                       (not (-> group data (-> anim master-art-group-index))))
+                  (set! (-> group data (-> anim master-art-group-index)) anim))
+                 (else
+                   (block found
+                     (countdown (slot (-> group length))
+                       (unless (-> group data slot)
+                         (set! (-> group data slot) anim)
+                         (return-from found #f)))))))
+              (else
+                (format 0 "ERROR: ~A could not find a master slot to link for ~A.~%" (-> this name) anim))))))))
+  this)
+
+(defmethod unlink-spooled-anims! ((this art-group))
+  "Remove the streamed animations from their master groups."
+  (when this
+    (countdown (i (-> this length))
+      (let* ((elt (-> this data i))
+             (anim (if (and (nonzero? elt) (type-type? (-> elt type) art-joint-anim))
+                       (the art-joint-anim elt))))
+        (when anim
+          (let ((group (art-group-get-by-name *level* (-> anim master-art-group-name))))
+            (cond
+              (group
+               (block found
+                 (countdown (slot (-> group length))
+                   (when (= anim (-> group data slot))
+                     (set! (-> group data slot) #f)
+                     (return-from found #f)))))
+              (else
+                (format 0 "ERROR: ~A could not find a master slot to unlink for ~A.~%" (-> this name) anim))))))))
+  (none))
+
+(defmethod link-file ((this external-art-buffer) (group art-group))
+  "Install the spooled animations and keep the group until the buffer is released."
+  (when group
+    (link-spooled-anims! group)
+    (set! (-> this art-group) group))
+  group)
+
+(defmethod unlink-file ((this external-art-buffer) (group art-group))
+  "Remove this buffer's animations from their master groups."
+  (when group
+    (unlink-spooled-anims! group)
+    (set! (-> this art-group) #f))
+  (none))
+
+(defmethod update ((this external-art-buffer))
+  "Start or cancel a transfer, poll the IOP, and link or release the art as needed."
+  (when (or (not (name= (-> this pending-load-file) (-> this load-file)))
+            (!= (-> this pending-load-file-part) (-> this load-file-part)))
+    (unless (handle->process (-> this pending-load-file-owner))
+      (set! (-> this pending-load-file) #f)
+      (set! (-> this pending-load-file-part) -1)
+      (set! (-> this pending-load-file-owner) (the handle #f)))
+    (when (= (-> this status) 'initialize)
+      (let ((buffer-heap (-> this heap))
+            (base (the pointer SPOOL_HEAP_BASE)))
+        (set! (-> buffer-heap base) (&+ base (* SPOOL_HEAP_SIZE (-> this index))))
+        (set! (-> buffer-heap cur) (-> buffer-heap base))
+        (set! (-> buffer-heap top-base) (&+ (-> buffer-heap base) SPOOL_HEAP_SIZE))
+        (set! (-> buffer-heap top) (-> buffer-heap top-base)))
+      (set! (-> this status) 'inactive))
+    (cond
+      ((-> this load-file)
+       (if (= (-> this status) 'loading)
+         (str-load-cancel))
+       (set! (-> this load-file) #f)
+       (set! (-> this load-file-part) -1)
+       (set! (-> this load-file-owner) (the handle #f)))
+      (else
+       (set! (-> this load-file) (-> this pending-load-file))
+       (set! (-> this load-file-part) (-> this pending-load-file-part))
+       (set! (-> this load-file-owner) (-> this pending-load-file-owner)))))
+  ;; A completed transfer can be linked on the same update.
+  (label check-status)
+  (cond
+    ((-> this load-file)
+     (case (-> this status)
+       (('active 'reserved))
+       (('error)
+        (set! (-> this status) 'inactive)
+        (set! (-> this load-file) #f)
+        (set! (-> this load-file-part) -1)
+        (set! (-> this load-file-owner) (the handle #f))
+        (set! (-> this pending-load-file) #f)
+        (set! (-> this pending-load-file-part) -1)
+        (set! (-> this pending-load-file-owner) (the handle #f))
+        (set! (-> this art-group) #f))
+       (('inactive)
+        (let ((heap (-> this heap)))
+          (set! (-> heap cur) (-> heap base)))
+        ;; A request named "reserved" borrows the heap without loading a file.
+        (cond
+          ((string= (-> this load-file) "reserved")
+           (cond
+             ((-> *art-control* reserve-buffer)
+              (format 0 "ERROR: trying double reserve ~A when ~A is reserved~%" this (-> *art-control* reserve-buffer)))
+             (else
+              (set! (-> this status) 'reserved)
+              (set! (-> *art-control* reserve-buffer) this))))
+          ((str-load (-> this load-file) (-> this load-file-part) (align& (-> this heap cur) 64) #x3fc00)
+           (set! (-> this status) 'loading))))
+       (('loading)
+        (case (str-load-status (&-> this len))
+          (('error)
+           (set! (-> this status) 'error))
+          (('busy))
+          (else
+           (set! (-> this buf) (align& (-> this heap cur) 64))
+           (set! (-> this status) 'loaded)
+           (goto check-status))))
+       (('loaded)
+        (let ((file-data (-> this buf)))
+          (set! (-> this art-group)
+                (the art-group (link (the pointer file-data) (-> this load-file data) (-> this len) (-> this heap) 0))))
+        (let ((loaded-group (-> this art-group))
+              (file-name (-> this load-file)))
+          (cond
+            ((not loaded-group)
+             (format 0 "ERROR: art-group ~A part ~D is not a valid file.~%" file-name (-> this load-file-part))
+             (set! (-> this status) 'error))
+            ((not (type-type? (-> loaded-group type) art-group))
+             (format 0 "ERROR: art-group ~A part ~D is not a art-group.~%" file-name (-> this load-file-part))
+             (set! (-> this status) 'error))
+            ((not (file-info-correct-version? (-> loaded-group info) (file-kind art-group)))
+             (set! (-> this status) 'error))
+            (else
+             (login loaded-group)
+             (set! (-> this status) 'locked)))))
+       (('locked)
+        (when (and (not (-> this locked?)) (handle->process (-> this load-file-owner)))
+          (link-file this (-> this art-group))
+          (set! (-> this other locked?) #t) ;; prevent it from becoming active
+          (set! (-> this status) 'active)
+          (goto check-status)))))
+    (else
+     (case (-> this status)
+       (('initialize))
+       (('reserved)
+        (cond
+          ((= (-> *art-control* reserve-buffer) this)
+           (set! (-> *art-control* reserve-buffer) #f)
+           (set! (-> this status) 'inactive))
+          (else (format 0 "ERROR: trying tro free ~A when ~A is reserved~%" this (-> *art-control* reserve-buffer)))))
+       (('active)
+        (unlink-file this (-> this art-group))
+        (let ((buffer-heap (-> this heap)))
+          (set! (-> buffer-heap cur) (-> buffer-heap base)))
+        (set! (-> this art-group) #f)
+        (set! (-> this status) 'inactive)
+        (when (-> this other locked?)
+          (unlock! (-> this other))
+          (update (-> this other))))
+       (else
+        (let ((buffer-heap (-> this heap)))
+          (set! (-> buffer-heap cur) (-> buffer-heap base)))
+        (set! (-> this art-group) #f)
+        (set! (-> this status) 'inactive)))))
+  (none))
+
+;; Allow nearby actors to preload an animation before playback starts.
+(define *preload-spool-anims* #t)
+
+(defmethod file-status ((this external-art-control) (name string) (part int))
+  "Return the load status of this part in either buffer, or #f if unrequested."
+  (dotimes (i 2 #f)
+    (let ((status (file-status (-> this buffer i) name part)))
+      (when status (return status)))))
+
+(defmethod update ((this external-art-control) (debug-print symbol))
+  "Assign the two streaming buffers to the highest priority requests and update both buffers."
+  (if (nonzero? (-> this reserve-buffer-count))
+    (spool-push this "reserved" 0 *dproc*
+                (if (-> this reserve-buffer) SPOOL_PRIORITY_RESERVED SPOOL_PRIORITY_RESERVE)))
+  (dotimes (i 2)
+    (set! (-> this buffer i frame-lock) #f))
+  (dotimes (i 3)
+    (set! (-> this rec i buffer) #f))
+  ;; Keep existing loads when the file and part match.
+  (dotimes (request-index 2)
+    (let ((request (-> this rec request-index)))
+      (when (-> request name)
+        (dotimes (buffer-index 2)
+          (when (and (file-status (-> this buffer buffer-index) (-> request name) (-> request parts))
+                     (not (-> this buffer buffer-index frame-lock)))
+            (set! (-> this buffer buffer-index frame-lock) #t)
+            (set! (-> request buffer) (-> this buffer buffer-index))
+            (set! (-> this buffer buffer-index pending-load-file-owner) (-> request owner))
+            (set! (-> this buffer buffer-index load-file-owner) (-> request owner))
+            (return-from dotimes #f))))))
+  ;; Assign the remaining requests to free buffers.
+  (dotimes (request-index 2)
+    (block next-request
+      (let ((request (-> this rec request-index)))
+        (when (and (-> request name) (not (-> request buffer)))
+          (if (and (not *preload-spool-anims*) (>= (-> request priority) 0.0))
+            (return-from next-request #f))
+          (dotimes (buffer-index 2)
+            (when (not (-> this buffer buffer-index frame-lock))
+              (set! (-> this buffer buffer-index frame-lock) #t)
+              (set-pending-file (-> this buffer buffer-index)
+                                (-> request name)
+                                (-> request parts)
+                                (-> request owner))
+              (set! (-> request buffer) (-> this buffer buffer-index))
+              (return-from dotimes #f)))))))
+  (when (not (-> this reserve-buffer))
+    (let ((highest-buffer (-> this rec 0 buffer)))
+      (if (and highest-buffer
+               (-> highest-buffer locked?)
+               (not (string= (-> highest-buffer pending-load-file) "reserved"))
+               (not (string= (-> highest-buffer other pending-load-file) "reserved")))
+        (set-pending-file (-> highest-buffer other) (the string #f) -1 (the handle #f)))))
+  (dotimes (i 2)
+    (update (-> this buffer i)))
+  (when (and debug-print *display-art-control*)
+    (dotimes (i 3)
+      (format *stdcon*
+              "rec ~d ~S ~D ~f ~A~%"
+              i
+              (-> this rec i name)
+              (-> this rec i parts)
+              (-> this rec i priority)
+              (handle->name (-> this rec i owner))))
+    (dotimes (i 2)
+      (format *stdcon*
+              "buf ~d ~C ~S ~D ~A ~A~%"
+              i
+              (if (-> this buffer i locked?) #\l #\space)
+              (-> this buffer i pending-load-file)
+              (-> this buffer i pending-load-file-part)
+              (-> this buffer i status)
+              (handle->name (-> this buffer i pending-load-file-owner)))))
+  (none))
+
+(defmethod none-reserved? ((this external-art-control))
+  "True when no heap reservation is outstanding."
+  (zero? (-> this reserve-buffer-count)))
+
+(defmethod reserve-alloc ((this external-art-control))
+  "Request a buffer and return its heap once the reservation is active."
+  (set! (-> this reserve-buffer-count) 1)
+  (if (-> this reserve-buffer) (-> this reserve-buffer heap)))
+
+(defmethod reserve-free ((this external-art-control) (heap kheap))
+  "Release the reserved heap and make its buffer available for streaming again."
+  (cond
+    ((zero? (-> this reserve-buffer-count))
+     (format 0 "ERROR: illegal attempt to free a buffer #x~X which had not been reserved (none reserved).~%" heap))
+    ((not (-> this reserve-buffer)) (set! (-> this reserve-buffer-count) 0))
+    ((= (-> this reserve-buffer heap) heap)
+     (set-pending-file (-> this reserve-buffer) (the string #f) -1 (the handle #f))
+     (update (-> this reserve-buffer))
+     (set! (-> this reserve-buffer-count) 0))
+    (else (format 0 "ERROR: illegal attempt to free a buffer #x~X which had not been reserved (buffer unknown).~%" heap)))
+  (none))
+
+(defmacro copy-spool-request! (dst src)
+  "Copy the entire record, including its type tag."
+  `(mem-copy! (the pointer (- (the int ,dst) *gtype-basic-offset*))
+              (the pointer (- (the int ,src) *gtype-basic-offset*))
+              (size-of spool-anim)))
+
+(defmethod clear-rec ((this external-art-control))
+  "Clear all requests in game mode. Otherwise remove only the heap reservation."
+  (cond
+    ((!= *master-mode* 'game)
+     (dotimes (i 3)
+       (when (name= (-> this rec i name) "reserved")
+         (case i
+           ((0)
+            (copy-spool-request! (-> this rec 0) (-> this rec 1))
+            (copy-spool-request! (-> this rec 1) (-> this rec 2)))
+           ((1) (copy-spool-request! (-> this rec 1) (-> this rec 2))))
+         (set! (-> this rec 2 type) spool-anim)
+         (set! (-> this rec 2 name) #f)
+         (set! (-> this rec 2 priority) SPOOL_PRIORITY_LOWEST)
+         (set! (-> this rec 2 owner) (the handle #f)))))
+    (else
+     (dotimes (i 3)
+       (set! (-> this rec i type) spool-anim)
+       (set! (-> this rec i name) #f)
+       (set! (-> this rec i priority) SPOOL_PRIORITY_LOWEST)
+       (set! (-> this rec i owner) (the handle #f)))))
+  (none))
+
+(defmacro spool-calc-priority (priority proc)
+  "Use distance to the target for requests without an explicit priority."
+  `(when (and (= ,priority SPOOL_PRIORITY_RECALC) ,proc)
+     (let ((target-trans (target-pos 0)))
+       (set! ,priority (vector-vector-distance target-trans (-> (the process-drawable ,proc) root trans))))))
+
+(defmethod spool-push ((this external-art-control) (name string) (part int) (requester process) (priority float))
+  "Keep the three highest-ranked requests, with one entry per file and part."
+  (spool-calc-priority priority requester)
+  (cond
+    ((and (= part (-> this rec 0 parts)) (name= name (-> this rec 0 name)))
+     (if (>= priority (-> this rec 0 priority)) (return (the int #f)))
+     (copy-spool-request! (-> this rec 0) (-> this rec 1))
+     (copy-spool-request! (-> this rec 1) (-> this rec 2))
+     (set! (-> this rec 2 name) #f)
+     (set! (-> this rec 2 owner) (the handle #f)))
+    ((and (= part (-> this rec 1 parts)) (name= name (-> this rec 1 name)))
+     (if (>= priority (-> this rec 1 priority)) (return (the int #f)))
+     (copy-spool-request! (-> this rec 1) (-> this rec 2))
+     (set! (-> this rec 2 name) #f)
+     (set! (-> this rec 2 owner) (the handle #f)))
+    ((and (= part (-> this rec 2 parts)) (name= name (-> this rec 2 name)))
+     (if (>= priority (-> this rec 2 priority)) (return (the int #f)))
+     (set! (-> this rec 2 name) #f)
+     (set! (-> this rec 2 owner) (the handle #f))))
+  (cond
+    ((< priority (-> this rec 0 priority))
+     (copy-spool-request! (-> this rec 2) (-> this rec 1))
+     (copy-spool-request! (-> this rec 1) (-> this rec 0))
+     (set! (-> this rec 0 name) name)
+     (set! (-> this rec 0 parts) part)
+     (set! (-> this rec 0 priority) priority)
+     (set! (-> this rec 0 owner) (process->handle requester)))
+    ((< priority (-> this rec 1 priority))
+     (copy-spool-request! (-> this rec 2) (-> this rec 1))
+     (set! (-> this rec 1 name) name)
+     (set! (-> this rec 1 parts) part)
+     (set! (-> this rec 1 priority) priority)
+     (set! (-> this rec 1 owner) (process->handle requester)))
+    ((< priority (-> this rec 2 priority))
+     (set! (-> this rec 2 name) name)
+     (set! (-> this rec 2 parts) part)
+     (set! (-> this rec 2 priority) priority)
+     (set! (-> this rec 2 owner) (process->handle requester))))
+  (none))
+
+(defmacro spool-idle (anim)
+  `(if ,anim
+       (when (!= (ja-group) ,anim)
+         (ja-channel-push! 1 :blend (seconds 0.05))
+         (ja :group! ,anim :num! min))
+       (ja-channel-set! 0)))
+
+(define-extern ja-abort-spooled-anim (function spool-anim art-joint-anim int int :behavior process-drawable))
+
+(defbehavior ja-play-spooled-anim process-drawable
+    ((request spool-anim) (idle-anim art-joint-anim) (exit-anim art-joint-anim)
+     (break-func (function process-drawable symbol)))
+  "Stream an animation in parts. Play idle-anim while waiting for the lock or for art."
+  (let ((part 0)
+        (start SPOOL_START_TICKS)
+        (old-status (-> self skel status))
+        (old-pos (1- STR_NO_POSITION)) ;; Below every position the IOP can report.
+        (good-time (the time-frame 0))
+        (old-time (the time-frame 0))
+        (good-count 0))
+    (declare (stack-reg))
+    (backup-load-state-and-set-cmds *load-state* (-> request command-list))
+    (setting-reset *setting-control* self 'spooling (as-ppointer self) 0.0 0)
+    (logior! (-> self skel status) (janim-status inited drawn done))
+    (kill-current-level-hint '() '() 'die)
+    (level-hint-surpress!)
+    (block finish
+      ;; While another animation owns the stream, queue our first part just
+      ;; below its next part in priority.
+      (when (or (handle->process (-> *art-control* spool-lock)) (!= *master-mode* 'game))
+        (spool-idle idle-anim)
+        (while (or (handle->process (-> *art-control* spool-lock)) (!= *master-mode* 'game))
+          (when (break-func self) (return-from finish #f))
+          (spool-push *art-control* (-> request name) part self SPOOL_PRIORITY_WAITING)
+          (suspend)
+          (when idle-anim (ja :num! (loop!)))))
+      (set! (-> *art-control* spool-lock) (process->handle self))
+      (set! old-time (current-time))
+      (while (< part (-> request parts))
+        ;; Keep requesting this part each frame until it has been linked.
+        (spool-push *art-control* (-> request name) part self SPOOL_PRIORITY_PLAYING)
+        (update *art-control* #f)
+        (spool-push *art-control* (-> request name) part self SPOOL_PRIORITY_PLAYING)
+        (when (!= (file-status *art-control* (-> request name) part) 'active)
+          (spool-idle idle-anim)
+          (while (!= (file-status *art-control* (-> request name) part) 'active)
+            (when (break-func self) (return-from finish #f))
+            (spool-push *art-control* (-> request name) part self SPOOL_PRIORITY_PLAYING)
+            (suspend)
+            (when idle-anim (ja :num! (loop!)))))
+        (spool-push *art-control* (-> request name) part self SPOOL_PRIORITY_PLAYING)
+        (let ((anim (the art-joint-anim
+                         (lookup-art (-> self draw art-group) (-> request name) art-joint-anim))))
+          (cond
+            (anim
+             (ja-channel-set! 1)
+             (ja-no-eval :group! anim :num! (seek!) :frame-num 0.0)
+             ;; A single audio track spans all parts. The last frame of one
+             ;; part and the first frame of the next share a timestamp.
+             (when (zero? part)
+               (str-play-async (-> request name)))
+             (let* ((rate (* SPOOL_FRAMES_PER_TICK (-> anim speed)))
+                    (end (+ start (/ (the float (1- (-> anim data 0 length))) rate))))
+               (let ((pos (current-str-pos)))
+                 (declare (stack-reg))
+                 (set! good-time (current-time))
+                 (until (>= (the float (set! pos (current-str-pos))) end)
+                   ;; Stream 0 is ours. Hold the previous position while another
+                   ;; stream is playing and use -1 when the IOP reports no stream.
+                   (cond
+                     ((zero? (current-str-id)) #f)
+                     ((= (current-str-id) -1) (set! pos STR_NO_POSITION))
+                     (else (set! pos (max 0 old-pos))))
+                   (when (= (ja-channel) (-> self skel channel))
+                     (logior! (-> self skel status) (janim-status spool)))
+                   (spool-push *art-control* (-> request name) part self SPOOL_PRIORITY_PLAYING)
+                   ;; Allow two seconds for startup. After more than 60 updates
+                   ;; with forward progress, stop as soon as the clock resets.
+                   (when (or (break-func self)
+                             (and (<= pos 0) (time-passed? (seconds 2) :start good-time))
+                             (and (< 60 good-count) (<= pos 0)))
+                     (return-from finish #f))
+                   (if (< (1+ part) (-> request parts))
+                       (spool-push *art-control* (-> request name) (1+ part) self SPOOL_PRIORITY_NEXT)
+                       (logclear! (-> self skel status) (janim-status done)))
+                   (execute-commands-up-to *load-state* (ja-aframe-num 0))
+                   (when (and (< old-pos pos) (zero? (current-str-id)))
+                     (+! good-count 1)
+                     (set! good-time (current-time)))
+                   (set! old-pos pos)
+                   (set! old-time (current-time))
+                   (suspend)
+                   ;; Seek from the audio clock each frame to avoid accumulating drift.
+                   (let ((frame (* (- (the float (current-str-pos)) start) rate)))
+                     (ja-no-eval :num! (seek!) :frame-num frame))))
+               (set! start end))
+             (logclear! (-> self skel status) (janim-status spool)))
+            (else
+              ;; BUG: The format string ends with an incomplete directive.
+              (format 0 "ERROR: <asg> ~A in spool anim loop for ~A ~D, but not loaded.~" self (-> request name) part)
+              (return-from finish #f))))
+        (+! part 1))
+      (+! part -1))
+
+    (ja-abort-spooled-anim request exit-anim part)
+    (the int r0)))
+
+(defbehavior ja-abort-spooled-anim process-drawable
+    ((request spool-anim) (exit-anim art-joint-anim) (part int))
+  "Stop streaming and release the lock once the last part has blended out."
+  (restore-load-state-and-cleanup *load-state*)
+  (str-play-stop (-> request name))
+  (logclear! (-> self skel status) (janim-status drawn done))
+  ;; BUG: This test leaves the inited bit unchanged.
+  (unless (logtest? (-> self skel status) (janim-status inited))
+    (logclear! (-> self skel status) (janim-status inited)))
+  (setting-unset *setting-control* self 'spooling)
+  (cond
+    ((and exit-anim (>= part 0))
+     (ja-channel-push! 1 :blend (seconds 0.1))
+     (ja :group! exit-anim)
+     ;; Keep the last part resident until the blend finishes.
+     (while (!= (ja-channel) (-> self skel channel))
+       (spool-push *art-control* (-> request name) part self SPOOL_PRIORITY_PLAYING)
+       (suspend)
+       (ja :num! (seek!))))
+    (else (ja-channel-set! 0)))
+  (set! (-> *art-control* spool-lock) (the handle #f))
+  (the int r0))
+
+(when (zero? *art-control*)
+  (set! *art-control* (new 'global 'external-art-control)))
