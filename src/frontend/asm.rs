@@ -119,6 +119,7 @@ impl Asm {
             sym!("add.vh") => Self::Generic(Opcode::Paddh),
             sym!("add.vw") => Self::Generic(Opcode::Paddw),
             sym!("max.vw") => Self::Generic(Opcode::Pmaxw),
+            sym!("min.vw") => Self::Generic(Opcode::Pminw),
             sym!("sl.vh") => Self::Generic(Opcode::Psllh),
             sym!("mfhl.lw") => Self::Generic(Opcode::PmfhlLw),
             sym!("mfhl.lh") => Self::Generic(Opcode::PmfhlLh),

@@ -317,7 +317,6 @@
 ;; VU1 memory map in quadwords. VIF alternates input buffers at 0 and 400.
 ;; The renderer alternates output buffers after every XGKICK.
 (defconstant SPRITE_VEC_QWC (/ (size-of sprite-vec-data-2d) 16))
-(defconstant SPRITE_ADGIF_QWC (/ (size-of adgif-shader) 16))
 (defconstant SPRITE_VEC_BLOCK_QWC (* SPRITE_CHUNK_COUNT SPRITE_VEC_QWC))
 (defconstant SPRITE_VU_VEC_DATA 1)
 (defconstant SPRITE_VU_ADGIF_DATA (+ SPRITE_VU_VEC_DATA SPRITE_VEC_BLOCK_QWC))
@@ -1034,7 +1033,7 @@
 (defmacro new-sprite-array (vec-type group0 group1)
   `(let* ((count (+ ,group0 ,group1))
           (vec-qwc (* SPRITE_VEC_QWC count))
-          (adgif-qwc (* SPRITE_ADGIF_QWC count))
+          (adgif-qwc (* ADGIF_QWC count))
           (result (object-new (+ (-> type-to-make size) (* (+ (1- adgif-qwc) vec-qwc) 16)))))
      (set! (-> result num-sprites 0) ,group0)
      (set! (-> result num-sprites 1) ,group1)
@@ -1054,12 +1053,17 @@
   "Allocate space for oriented sprites. Only the first group is used."
   (new-sprite-array sprite-vec-data-3d group-0-size group-1-size))
 
-(define *sprite-array-2d* (new 'global 'sprite-array-2d 1920 128))
-(define *sprite-array-3d* (new 'global 'sprite-array-3d 256 0))
+(defconstant SPRITE_WORLD_COUNT 1920)
+(defconstant SPRITE_SCREEN_COUNT 128)
+(defconstant SPRITE_3D_COUNT 256)
+
+(define *sprite-array-2d* (new 'global 'sprite-array-2d SPRITE_WORLD_COUNT SPRITE_SCREEN_COUNT))
+(define *sprite-array-3d* (new 'global 'sprite-array-3d SPRITE_3D_COUNT 0))
 
 (defun sprite-set-3d-quaternion! ((sprite-data sprite-vec-data-3d) (quat quaternion))
   "Store xyz with the sign chosen so the missing w is nonnegative.
    Keep the sprite's y scale in the fourth component."
+  (declare (inline))
   (rlet ((packed :reg vf1) (rotation :reg vf2))
     (cond
       ((< (-> quat w) 0.0)
@@ -1076,6 +1080,7 @@
 
 (defun sprite-get-3d-quaternion! ((quat quaternion) (sprite-data sprite-vec-data-3d))
   "Recover the nonnegative w component of a unit quaternion."
+  (declare (inline))
   (let ((x (-> sprite-data qx))
         (y (-> sprite-data qy))
         (z (-> sprite-data qz)))
@@ -1163,7 +1168,7 @@
          (dma-buffer-add-ref-vif2 ,buf ,qwc (-> ,sprites vec-data ,start)
            (new 'static 'vif-tag :cmd (vif-tag-type nop))
            (sprite-unpack SPRITE_VU_VEC_DATA ,qwc :relative 1)))
-       (let ((,qwc (* SPRITE_ADGIF_QWC ,count)))
+       (let ((,qwc (* ADGIF_QWC ,count)))
          (dma-buffer-add-ref-vif2 ,buf ,qwc (-> ,sprites adgif-data ,start)
            (new 'static 'vif-tag :cmd (vif-tag-type nop))
            (sprite-unpack SPRITE_VU_ADGIF_DATA ,qwc :relative 1)))
@@ -1228,7 +1233,7 @@
       (set! (-> dst a) 40.0))
     (&+! (-> buf base) (size-of sprite-vec-data-3d)))
 
-  (let ((qwc (* SPRITE_ADGIF_QWC count)))
+  (let ((qwc (* ADGIF_QWC count)))
     (dma-buffer-add-cnt-vif2 buf qwc
       (new 'static 'vif-tag :cmd (vif-tag-type nop))
       (sprite-unpack SPRITE_VU_ADGIF_DATA qwc :relative 1)))
@@ -1261,8 +1266,7 @@
       (sprite-init-distorter buf (-> disp frames (-> disp on-screen) draw frame1 fbp))
       (sprite-draw-distorters buf)
       (dma-buffer-add-gs-set buf
-        :test-1 (new 'static 'gs-test :ate 1 :atst (gs-atest gequal) :aref #x26 :afail 1
-                     :zte 1 :ztst (gs-ztest gequal))
+        :test-1 *gs-atest-trans*
         :clamp-1 (new 'static 'gs-clamp :wms (gs-tex-wrap-mode clamp) :wmt (gs-tex-wrap-mode clamp)))
       (dma-buffer-add-vu-function buf sprite-vu1-block 1)
       (sprite-add-frame-data buf (-> disp frames (-> disp on-screen) draw frame1 fbp))

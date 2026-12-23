@@ -170,7 +170,7 @@
    (bounds          sphere :inline #t))
   (:documentation "Launchers and playback settings for a particle effect.")
   (:methods
-    (defmethod create-launch-control ((this _type_) (proc process)) sparticle-launch-control)))
+    (defmethod make-control ((this _type_) (proc process)) sparticle-launch-control)))
 
 (deftype sparticle-launch-control (inline-array-class)
   ((group        sparticle-launch-group)
@@ -186,9 +186,9 @@
    "One running instance of a launch group, with a separate launch state for each item.")
   (:methods
     (defmethod initialize ((this _type_) (group sparticle-launch-group) (proc process)) none)
-    (defmethod is-visible? ((this _type_) (offset vector)) symbol)
-    (defmethod spawn ((this _type_) (pos vector)) object)
-    (defmethod kill-and-free-particles ((this _type_)) none)
+    (defmethod visible? ((this _type_) (offset vector)) symbol)
+    (defmethod spawn ((this _type_) (pos vector)) none)
+    (defmethod reset! ((this _type_)) none)
     (defmethod kill-particles ((this _type_)) none)))
 
 (set! (-> sparticle-launch-control heap-base) (size-of sparticle-launch-state))

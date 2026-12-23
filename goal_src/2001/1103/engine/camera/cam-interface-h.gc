@@ -13,6 +13,5 @@
 (define-perm *camera-orbit-target* (pointer process-drawable) #f)
 
 (defun-extern camera-pos () vector)
-(defun-extern math-camera-pos () vector)
 
 (none)

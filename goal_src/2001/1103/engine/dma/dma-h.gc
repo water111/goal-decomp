@@ -132,6 +132,8 @@
    (spr  uint8 :size 1))           ;; bit set to indicate if addr is is RAM (0) or scratchpad (1)
   (:inspector #t))
 
+(defconstant DMA_TAG_ADDR_OFFSET 4)
+
 ;; Bucket system
 ;; GOAL organizes DMA transfers into buckets per render, then chains the buckets together.
 
@@ -233,6 +235,8 @@
    (irq uint8 :size 1))
   (:inspector #t)
   (:documentation "VIF command."))
+
+(defconstant VIF_TAG_NUM_OFFSET 2)
 
 (defconstant VIF_STCYCL_4_4
   (new 'static 'vif-tag :cmd (vif-tag-type stcycl)

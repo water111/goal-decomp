@@ -167,6 +167,29 @@
    (w    uint32 :overlay-at (-> word 3)))
   (:documentation "One GIF A+D payload."))
 
+(defmacro set-ad-cmd! (place reg &rest data)
+  "Set the GS register byte. Omit the data word for registers like TEXFLUSH."
+  `(begin
+     (set! (-> ,place cmd) (gs-reg ,reg))
+     ,@(if (null? data) '() `((set! (-> ,place data) ,(car data))))))
+
+(defmacro dma-buffer-add-ad (buf &rest writes)
+  "Append a packed GIF tag and one ad-cmd per register."
+  (with-gensyms (dest)
+    (let ((count (length writes))
+          (i 0))
+      `(begin
+         (dma-buffer-add-gif-tag ,buf
+           (new 'static 'gif-tag64 :nloop ,count :eop 1 :nreg 1)
+           (gs-reg-list ad))
+         (let ((,dest (the (inline-array ad-cmd) (-> ,buf base))))
+           ,@(map (lambda (write)
+                    (let ((store `(set-ad-cmd! (-> ,dest ,i) ,@write)))
+                      (+! i 1)
+                      store))
+                  writes))
+         (&+! (-> ,buf base) (* ,count (size-of ad-cmd)))))))
+
 (deftype generic-envmap-consts (structure)
   ((consts vector :inline #t)
    (strgif generic-gif-tag :inline #t)

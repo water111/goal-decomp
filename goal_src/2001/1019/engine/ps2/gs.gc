@@ -257,6 +257,15 @@
   (new 'static 'gs-test :ate 1 :atst (gs-atest gequal) :aref #x26
                         :zte 1 :ztst (gs-ztest gequal)))
 
+;; Below the alpha threshold, write color but leave Z alone.
+(defconstant *gs-atest-trans*
+  (new 'static 'gs-test :ate 1 :atst (gs-atest gequal) :aref #x26 :afail 1
+                        :zte 1 :ztst (gs-ztest gequal)))
+
+(defconstant *gs-atest-sprite*
+  (new 'static 'gs-test :ate 1 :atst (gs-atest gequal) :aref #x80 :afail 1
+                        :zte 1 :ztst (gs-ztest gequal)))
+
 (defconstant *gs-atest-always*
   (new 'static 'gs-test :zte 1 :ztst (gs-ztest always)))
 
@@ -588,17 +597,21 @@
                        bits))
                    regs))))
 
-(defmacro dma-buffer-add-gs-set-vif (buf cmd &rest regs)
-  "Write the named GS registers via DIRECT."
-  (let ((count (/ (length regs) 2))
-        (data '()))
-    (if (or (< count 1) (> count 16))
-        (error "expected 1 to 16 GS register writes")
-        #f)
+(defmacro dma-buffer-add-ad64 (buf &rest regs)
+  "Append A+D payloads as pairs of 64-bit words under an existing GIF tag."
+  (let ((data '()))
     (while (not (null? regs))
       (let ((reg (keyword->symbol (car regs))))
         (set! data `(,@data ,(cadr regs) (gs-reg ,reg))))
       (set! regs (cddr regs)))
+    `(dma-buffer-add-uint64 ,buf ,@data)))
+
+(defmacro dma-buffer-add-gs-set-vif (buf cmd &rest regs)
+  "Write the named GS registers via DIRECT."
+  (let ((count (/ (length regs) 2)))
+    (if (or (< count 1) (> count 16))
+        (error "expected 1 to 16 GS register writes")
+        #f)
     ;; One quadword for the tag and one per write. NREG of zero means 16.
     `(begin
        (dma-buffer-add-cnt-vif2 ,buf ,(+ count 1)
@@ -607,7 +620,7 @@
        (dma-buffer-add-gif-tag ,buf
          (new 'static 'gif-tag :nloop 1 :eop 1 :nreg ,(if (= count 16) 0 count))
          (gs-reg-list ad ad ad ad ad ad ad ad ad ad ad ad ad ad ad ad))
-       (dma-buffer-add-uint64 ,buf ,@data))))
+       (dma-buffer-add-ad64 ,buf ,@regs))))
 
 (defmacro dma-buffer-add-gs-set-flusha (buf &rest regs)
   `(dma-buffer-add-gs-set-vif ,buf flusha ,@regs))

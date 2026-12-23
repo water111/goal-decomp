@@ -1,0 +1,425 @@
+;; Keep the low 24 bits so each tick fits exactly in a float.
+
+(defmacro sync-clock (info)
+  `(+ (-> ,info offset) (the float (logand #xffffff (current-time)))))
+
+(defmethod init! ((this sync-info) (period float) (phase float)
+                  (ease-out float) (ease-in float))
+  "Set the period in ticks and the starting phase in cycles."
+  (set! (-> this period) period)
+  (set! (-> this offset) (mod (* phase period) period))
+  (none))
+
+(defmethod init! ((this sync-info-eased) (period float) (phase float)
+                  (ease-out float) (ease-in float))
+  "Accelerate, coast, then slow down on each leg."
+  (set! (-> this period) period)
+  (set! (-> this offset) (mod (* phase period) period))
+  (if (< ease-out 0.0) (set! ease-out 0.0))
+  (if (< 1.0 ease-out) (set! ease-out 1.0))
+  (if (< ease-in 0.001) (set! ease-in 0.001))
+  (if (< 1.0 ease-in) (set! ease-in 1.0))
+  (let ((ramps (+ ease-out ease-in)))
+    (when (< 1.0 ramps)
+      (set! ramps 1.0)
+      (set! ease-out (- 1.0 ease-in)))
+    ;; tlo and thi bound the constant-speed part of the curve.
+    (let* ((coast (- 1.0 ramps))
+           (tlo ease-out)
+           (thi (+ ease-out coast))
+           (ylo (* tlo tlo))
+           (yhi (+ (* 2.0 (- thi tlo) tlo) ylo))
+           (m2 (/ tlo (- 1.0 thi)))
+           (yend (+ (* (- 1.0 thi) (- 1.0 thi) m2) yhi)))
+      (set! (-> this tlo) tlo)
+      (set! (-> this thi) thi)
+      (set! (-> this ylo) ylo)
+      (set! (-> this m2) m2)
+      (set! (-> this yend) yend)))
+  (none))
+
+(defmethod init! ((this sync-info-paused) (period float) (phase float)
+                  (hold-out float) (hold-in float))
+  "Hold at 1 and 0 for the specified fractions of a cycle."
+  (set! (-> this period) period)
+  (set! (-> this offset) (mod (* phase period) period))
+  (cond
+    ((< hold-out 0.0) (set! hold-out 0.0))
+    ((< 1.0 hold-out) (set! hold-out 1.0)))
+  (cond
+    ((< hold-in 0.0) (set! hold-in 0.0))
+    ((< (- 1.0 hold-out) hold-in) (set! hold-in (- 1.0 hold-out))))
+  (set! (-> this pause-after-in) hold-in)
+  (set! (-> this pause-after-out) hold-out)
+  (none))
+
+;; The 'sync resource stores seconds. The default period is already in ticks.
+(defmethod load! ((this sync-info) (proc process) (period float) (phase float)
+                  (ease-out float) (ease-in float))
+  "Read period and phase from 'sync. Return #f if the resource is missing."
+  (let ((tag (the res-tag 0)))
+    (declare (stack-reg))
+    (let ((params (res-lump-data (-> proc entity) 'sync (pointer float) :tag-ptr (& tag))))
+      (cond
+        (params
+         (init! this (fseconds (-> params 0)) (-> params 1) 0.15 0.15)
+         #t)
+        (else
+          (init! this period phase 0.15 0.15)
+          #f)))))
+
+(defmethod load! ((this sync-info-eased) (proc process) (period float) (phase float)
+                  (ease-out float) (ease-in float))
+  "Read period, phase and optional easing from 'sync. Return #f if the resource is missing."
+  (let ((tag (the res-tag 0)))
+    (declare (stack-reg))
+    (let ((params (res-lump-data (-> proc entity) 'sync (pointer float) :tag-ptr (& tag))))
+      (cond
+        (params
+         (if (>= (-> tag elt-count) 4)
+             (init! this (fseconds (-> params 0)) (-> params 1)
+                    (-> params 2) (-> params 3))
+             (init! this (fseconds (-> params 0)) (-> params 1)
+                    ease-out ease-in))
+         #t)
+        (else
+          (init! this period phase ease-out ease-in)
+          #f)))))
+
+(defmethod load! ((this sync-info-paused) (proc process) (period float) (phase float)
+                  (hold-out float) (hold-in float))
+  "Read period, phase and optional pauses from 'sync. Return #f if the resource is missing."
+  (let ((tag (the res-tag 0)))
+    (declare (stack-reg))
+    (let ((params (res-lump-data (-> proc entity) 'sync (pointer float) :tag-ptr (& tag))))
+      (cond
+        (params
+         (if (>= (-> tag elt-count) 4)
+             (init! this (fseconds (-> params 0)) (-> params 1)
+                    (-> params 2) (-> params 3))
+             (init! this (fseconds (-> params 0)) (-> params 1)
+                    hold-out hold-in))
+         #t)
+        (else
+          (init! this period phase hold-out hold-in)
+          #f)))))
+
+(defmethod raw-phase ((this sync-info))
+  "Fraction of the cycle elapsed, ignoring pauses and easing."
+  (let* ((period (-> this period))
+         (time (sync-clock this)))
+    (/ (mod time period) period)))
+
+(defmethod phase-offset ((this sync-info))
+  "Starting phase in cycles."
+  (let ((period (-> this period)))
+    (/ (mod (-> this offset) period) period)))
+
+(defmethod set-phase! ((this sync-info) (desired float))
+  "Shift the clock to the requested phase and return the new offset in ticks."
+  (let ((period (-> this period)))
+    (set! desired (mod desired period))
+    (let* ((time (sync-clock this))
+           (phase (/ (mod time period) period))
+           (offset (+ (* (- desired phase) period) period (-> this offset))))
+      (set! (-> this offset) (mod offset period)))))
+
+(defmethod phase ((this sync-info))
+  "Ramp from 0 to 1 once per cycle."
+  (let* ((period (-> this period))
+         (time (sync-clock this)))
+    (/ (mod time period) period)))
+
+(defmethod phase ((this sync-info-paused))
+  "Ramp to 1, then hold until the next cycle."
+  (let* ((period (-> this period))
+         (time (sync-clock this))
+         (phase (/ (mod time period) (* period (- 1.0 (-> this pause-after-out))))))
+    (when (< 1.0 phase)
+      (set! phase 1.0))
+    phase))
+
+(defmethod value ((this sync-info) (max-value float))
+  "Ramp from 0 to the limit once per cycle."
+  (let* ((period (-> this period))
+         (time (sync-clock this)))
+    (* (/ (mod time period) period) max-value)))
+
+(defmethod value ((this sync-info-paused) (max-value float))
+  "Ramp to the limit and hold."
+  (* (phase this) max-value))
+
+(defmethod mirror-phase ((this sync-info))
+  "Go from 0 to 1 and back in one cycle."
+  (let* ((period (-> this period))
+         (scale 2.0)
+         (time (sync-clock this))
+         (t (* scale (/ (mod time period) period))))
+    (if (>= t 1.0) (set! t (- 2.0 t)))
+    t))
+
+(defmethod mirror-phase ((this sync-info-eased))
+  "Ease into and out of each half of the cycle."
+  (let* ((period (-> this period))
+         (scale 2.0)
+         (time (sync-clock this))
+         (t (* scale (/ (mod time period) period)))
+         (returning? #f))
+    (when (>= t 1.0)
+      (set! returning? #t)
+      (set! t (+ -1.0 t)))
+    (let ((tlo (-> this tlo)))
+      (cond
+        ((< t tlo)
+         (set! t (* t t)))
+        ((< t (-> this thi))
+         (set! t (+ (* 2.0 (- t tlo) tlo) (-> this ylo))))
+        (else
+          (let ((left (- 1.0 t)))
+            (set! t (- (-> this yend) (* (* left left) (-> this m2))))))))
+    (set! t (/ t (-> this yend)))
+    (if returning? (set! t (- 1.0 t)))
+    t))
+
+(defmethod mirror-phase ((this sync-info-paused))
+  "Pause at both ends of the round trip."
+  (let* ((period (-> this period))
+         (scale 2.0)
+         (time (sync-clock this))
+         (t (* scale (/ (mod time period) period)))
+         (back (- 1.0 (* 2.0 (-> this pause-after-in))))
+         (out (- 1.0 (* 2.0 (-> this pause-after-out)))))
+    (cond
+      ((>= t (+ 1.0 back)) (set! t 0.0))
+      ((< 1.0 t) (set! t (- 1.0 (/ (+ -1.0 t) back))))
+      ((>= t out) (set! t 1.0))
+      (else (set! t (/ t out))))
+    t))
+
+(defmethod mirror-value ((this sync-info) (max-value float))
+  "Go from 0 to the limit and back in one cycle."
+  (let* ((period (-> this period))
+         (scale 2.0)
+         (time (sync-clock this))
+         (t (* scale (/ (mod time period) period))))
+    (if (>= t 1.0) (set! t (- 2.0 t)))
+    (* t max-value)))
+
+(defmethod mirror-value ((this sync-info-eased) (max-value float))
+  "Scale the eased phase by the limit."
+  (* (mirror-phase this) max-value))
+
+(defmethod mirror-value ((this sync-info-paused) (max-value float))
+  "Scale the paused phase by the limit."
+  (* (mirror-phase this) max-value))
+
+(defmethod init! ((this delayed-rand-float) (min-delay int) (max-delay int) (range float))
+  "Start at zero. The random range is centered on zero."
+  (set! (-> this min-time) min-delay)
+  (set! (-> this max-time) max-delay)
+  (set! (-> this max-val) (* range 0.5))
+  (set! (-> this start-time) 0)
+  (set! (-> this timer) 0)
+  (set! (-> this value) 0.0)
+  (-> this value))
+
+(defmethod update! ((this delayed-rand-float))
+  "Hold the current value until the timer expires."
+  (when (time-elapsed? (-> this start-time) (-> this timer))
+    (set-time! (-> this start-time))
+    (set! (-> this timer) (rand-vu-int-range (-> this min-time) (-> this max-time)))
+    (set! (-> this value) (rand-vu-float-range (- (-> this max-val)) (-> this max-val))))
+  (-> this value))
+
+(defmethod init! ((this oscillating-float) (initial float)
+                  (accel float) (max-vel float) (damping float))
+  "Start the spring at rest at the given value."
+  (set! (-> this value) initial)
+  (set! (-> this target) initial)
+  (set! (-> this vel) 0.0)
+  (set! (-> this max-vel) max-vel)
+  (set! (-> this damping) damping)
+  (set! (-> this accel) accel)
+  (-> this value))
+
+(defmethod update! ((this oscillating-float) (offset float))
+  "Move toward the offset target. Limit velocity before applying damping."
+  (let ((dv (* (- (+ (-> this target) offset) (-> this value))
+              (* (-> this accel) (time-ratio)))))
+    (+! (-> this vel) dv)
+    (set! (-> this vel) (min (-> this max-vel) (max (- (-> this max-vel)) (-> this vel))))
+    (set! (-> this vel) (* (-> this vel) (-> this damping)))
+    (+! (-> this value) (* (-> this vel) (time-ratio))))
+  (-> this value))
+
+(defmethod init! ((this bouncing-float) (initial float) (max-value float) (min-value float)
+                  (elasticity float) (accel float) (max-vel float) (damping float))
+  "Set the spring limits and the fraction of speed retained on each bounce."
+  (init! (-> this osc) initial accel max-vel damping)
+  (set! (-> this max-value) max-value)
+  (set! (-> this min-value) min-value)
+  (set! (-> this elasticity) elasticity)
+  (set! (-> this state) (bouncing-float-state free))
+  (-> this osc value))
+
+(defmethod update! ((this bouncing-float) (offset float))
+  "Reflect outward velocity when the spring hits either limit."
+  (update! (-> this osc) offset)
+  (set! (-> this state) (bouncing-float-state free))
+  (when (>= (-> this osc value) (-> this max-value))
+    (set! (-> this osc value) (-> this max-value))
+    (if (< 0.0 (-> this osc vel))
+        (set! (-> this osc vel) (* (-> this osc vel) (- (-> this elasticity)))))
+    (set! (-> this state) (bouncing-float-state at-maximum)))
+  (when (>= (-> this min-value) (-> this osc value))
+    (set! (-> this osc value) (-> this min-value))
+    (if (< (-> this osc vel) 0.0)
+        (set! (-> this osc vel) (* (-> this osc vel) (- (-> this elasticity)))))
+    (set! (-> this state) (bouncing-float-state at-minimum)))
+  (-> this osc value))
+
+(defmethod at-min? ((this bouncing-float))
+  "True if the last update hit the lower limit."
+  (= (-> this state) (bouncing-float-state at-minimum)))
+
+(defmethod at-max? ((this bouncing-float))
+  "True if the last update hit the upper limit."
+  (= (-> this state) (bouncing-float-state at-maximum)))
+
+(defmethod init! ((this delayed-rand-vector) (min-delay int) (max-delay int)
+                  (xz-range float) (y-range float))
+  "Start at zero with separate horizontal and vertical ranges."
+  (set! (-> this min-time) min-delay)
+  (set! (-> this max-time) max-delay)
+  (set! (-> this xz-max) (* xz-range 0.5))
+  (set! (-> this y-max) (* y-range 0.5))
+  (set! (-> this start-time) 0)
+  (set! (-> this timer) 0)
+  (vector-reset! (-> this value))
+  (-> this value))
+
+(defmethod reroll! ((this delayed-rand-vector))
+  "Pick a new offset and restart the timer."
+  (set-time! (-> this start-time))
+  (set! (-> this timer) (rand-vu-int-range (-> this min-time) (-> this max-time)))
+  (set! (-> this value x) (rand-vu-float-range (- (-> this xz-max)) (-> this xz-max)))
+  (set! (-> this value y) (rand-vu-float-range (- (-> this y-max)) (-> this y-max)))
+  (set! (-> this value z) (rand-vu-float-range (- (-> this xz-max)) (-> this xz-max)))
+  (-> this value))
+
+(defmethod update! ((this delayed-rand-vector))
+  "Hold the current offset until the timer expires."
+  (if (time-elapsed? (-> this start-time) (-> this timer)) (reroll! this))
+  (-> this value))
+
+(defmethod pulse! ((this delayed-rand-vector))
+  "Return a random offset when the timer expires and zero between samples."
+  (if (time-elapsed? (-> this start-time) (-> this timer))
+      (reroll! this)
+      (vector-reset! (-> this value)))
+  (-> this value))
+
+(defmethod init! ((this oscillating-vector) (initial vector)
+                  (accel float) (max-vel float) (damping float))
+  "Start at rest. Use the origin if no position is supplied."
+  (cond
+    (initial
+     (vector-copy! (-> this value) initial)
+     (vector-copy! (-> this target) initial))
+    (else
+      (vector-reset! (-> this value))
+      (vector-reset! (-> this target))))
+  (vector-reset! (-> this vel))
+  (set! (-> this max-vel) max-vel)
+  (set! (-> this damping) damping)
+  (set! (-> this accel) accel)
+  (-> this value))
+
+(defmethod update! ((this oscillating-vector) (offset vector))
+  "Move toward the target plus an optional offset. Limit speed before damping."
+  (let ((dv (new 'stack-no-clear 'vector)))
+    (cond
+      (offset
+       (vector+! dv (-> this target) offset)
+       (vector-! dv dv (-> this value)))
+      (else (vector-! dv (-> this target) (-> this value))))
+    (vector-float*! dv dv (* (-> this accel) (time-ratio)))
+    (vector+! (-> this vel) (-> this vel) dv)
+    (let ((speed (vector-length (-> this vel))))
+      (if (< (-> this max-vel) speed)
+          (vector-float*! (-> this vel) (-> this vel) (/ (-> this max-vel) speed))))
+    (vector-float*! (-> this vel) (-> this vel) (-> this damping))
+    (vector-float*! dv (-> this vel) (time-ratio))
+    (vector+! (-> this value) (-> this value) dv))
+  (-> this value))
+
+(defmethod pos-at! ((this trajectory) (t float) (out vector))
+  "Compute the position t ticks after launch."
+  (vector-copy! out (-> this initial-position))
+  (+! (-> out x) (* t (-> this initial-velocity x)))
+  (+! (-> out y) (* t (-> this initial-velocity y)))
+  (+! (-> out z) (* t (-> this initial-velocity z)))
+  (+! (-> out y) (* (* t 0.5) t (-> this gravity)))
+  out)
+
+(defmethod vel-at! ((this trajectory) (t float) (out vector))
+  "Compute the velocity t ticks after launch."
+  (vector-copy! out (-> this initial-velocity))
+  (+! (-> out y) (* t (-> this gravity)))
+  out)
+
+(defmethod aim-time! ((this trajectory) (from vector) (to vector)
+                      (duration float) (gravity float))
+  "Solve for the launch velocity given the flight time."
+  (vector-copy! (-> this initial-position) from)
+  (set! (-> this gravity) gravity)
+  (set! (-> this time) duration)
+  (let ((xz-speed (/ (vector-vector-xz-distance to from) duration)))
+    (vector-! (-> this initial-velocity) to from)
+    (vector-xz-normalize! (-> this initial-velocity) xz-speed))
+  (let ((dy (- (-> to y) (-> from y))))
+    (set! (-> this initial-velocity y)
+          (- (/ dy duration) (* (* duration 0.5) (-> this gravity)))))
+  (none))
+
+(defmethod aim-xz-speed! ((this trajectory) (from vector) (to vector)
+                          (xz-speed float) (gravity float))
+  "Set the flight time from the horizontal speed."
+  (let ((duration (/ (vector-vector-xz-distance to from) xz-speed)))
+    (aim-time! this from to duration gravity))
+  (none))
+
+(defmethod aim-y-vel! ((this trajectory) (from vector) (to vector) (vy float) (gravity float))
+  "Use the later crossing of the target height. Fall back to three seconds if unreachable."
+  (let ((disc (- (square vy) (* 2.0 gravity (- (-> from y) (-> to y)))))
+        (duration (fseconds 3.0)))
+    (when (>= disc 0.0)
+      (let ((root (sqrtf disc)))
+        (set! duration (max (/ (- (- vy) root) gravity)
+                           (/ (+ (- vy) root) gravity)))))
+    (aim-time! this from to duration gravity))
+  (none))
+
+(defmethod aim-height! ((this trajectory) (from vector) (to vector)
+                        (height float) (gravity float))
+  "Measure the apex above the higher endpoint."
+  (let* ((apex (+ height (max (-> from y) (-> to y))))
+         (vy2 (* 2.0 gravity (- (-> from y) apex)))
+         (vy (meters 1)))
+    (if (< 0.0 vy2) (set! vy (sqrtf vy2)))
+    (aim-y-vel! this from to vy gravity))
+  (none))
+
+(defmethod debug-draw! ((this trajectory))
+  "Draw the arc in ten red segments."
+  (let ((prev (new 'stack-no-clear 'vector))
+        (pos (new 'stack-no-clear 'vector))
+        (steps 10))
+    (vector-copy! pos (-> this initial-position))
+    (dotimes (i steps)
+      (vector-copy! prev pos)
+      (let ((t (* (-> this time) (/ (+ 1.0 (the float i)) (the float steps)))))
+        (pos-at! this t pos))
+      (add-debug-line #t (vu1-bucket debug-no-zbuf) prev pos
+                      (new 'static 'rgba :r #xff :a #x80))))
+  (none))

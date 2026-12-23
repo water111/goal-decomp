@@ -194,6 +194,8 @@
    (next       shader-ptr :overlay-at (-> prims 5) :print-as hex))
   (:documentation "Five GIF A+D writes to set up the GS configuration."))
 
+(defconstant ADGIF_QWC (/ (size-of adgif-shader) 16))
+
 (make-inline-array-class adgif-shader)
 
 (define *sky-base-vram-word* 0)

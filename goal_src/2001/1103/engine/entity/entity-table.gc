@@ -1,0 +1,52 @@
+;; Each entry describes an actor's process type, package, art groups and heap.
+;; Level packages define most of the types, so the table includes the number
+;; of method slots to reserve when the engine links.
+
+(defmacro actor-info (name methods package heap-size &rest art)
+  `(new 'static 'entity-info
+     :ptype (type-ref ,name :method-count ,methods)
+     :package ,package
+     :art-group ',art
+     :pool '*16k-dead-pool*
+     :heap-size ,heap-size))
+
+(define *entity-info*
+  (new 'static 'array entity-info 0
+    (actor-info sage-finalboss 53 "l1" #x8000)
+    (actor-info robotboss 21 "l1" #x8000)
+    (actor-info assistant-levitator 53 "l1" #x8000)
+    (actor-info babak 76 "l1" #x2800 "babak")
+    (actor-info racer 24 "game" #x4000 "racer")
+    (actor-info springbox 20 "game" #x1400 "bounceytarp")
+    (actor-info launcher 20 "game" #x400)
+    (actor-info pickup-spawner 30 "game" #xc00)
+    (actor-info bucket 30 "game" #xc00)
+    (actor-info barrel 30 "game" #xc00)
+    (actor-info crate 30 "game" #xc00)
+    (actor-info orb-cache-top 29 "game" #x1000 "orb-cache-top")
+    (actor-info eco 31 "game" #x1000)
+    (actor-info ecovent 21 "game" #x1000)
+    (actor-info fuel-cell 31 "game" #x1400)
+    (actor-info buzzer 31 "game" #x1000)
+    (actor-info money 31 "game" #x800)
+    (actor-info water-vol 30 "game" #xc00)
+    (actor-info target-start 15 "game" #x400)))
+
+(defconstant ENTITY_INFO_SLOT 13)
+
+(defun entity-info-lookup ((entity-type type))
+  "Cache the spawn settings on the process type after the first lookup."
+  (the entity-info
+    (cond
+      ((!= (-> entity-type method-table ENTITY_INFO_SLOT) 0)
+       (-> entity-type method-table ENTITY_INFO_SLOT))
+      (else
+       (let ((table *entity-info*)
+             (i 0))
+         (while (< i (-> table length))
+           (when (= entity-type (-> table i ptype))
+             (set! (-> entity-type method-table ENTITY_INFO_SLOT) (the function (-> table i)))
+             (return (-> table i)))
+           (+! i 1)))
+       (set! (-> entity-type method-table ENTITY_INFO_SLOT) #f)
+       #f))))

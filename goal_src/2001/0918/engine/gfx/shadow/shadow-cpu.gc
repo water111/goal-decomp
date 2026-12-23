@@ -1,0 +1,1521 @@
+;; A shadow volume has two caps and a wall along each silhouette edge.
+;; One cap is some triangles in the skinned mesh. The other is its projection onto the
+;; bottom plane. VU1 draws both caps and the walls against the scene depth.
+;;
+;; Clear frame buffer alpha to 96, then draw the volume with RGB and depth
+;; writes masked. Front and back faces change alpha in opposite directions.
+;; Where the scene surface is inside the volume, the crossings don't cancel.
+;; The last pass darkens those pixels by drawing the frame buffer over itself.
+
+(defmethod asize-of ((this shadow-geo))
+  (-> this total-size))
+
+(defmethod mem-usage ((this shadow-geo) (usage memory-usage-block) (flags mem-usage-flags))
+  (declare (segment debug))
+  (mem-usage-add! usage shadow-geo 1 (-> this total-size))
+  this)
+
+(define *shadow-debug* #f)
+
+;; FRAME uses 8 KB pages and TEX0 uses 256-byte blocks.
+(defconstant GS_BLOCKS_PER_PAGE (/ 8192 256))
+(defconstant SHADOW_RGB_MASK #xffffff)
+(defconstant SHADOW_ALPHA_CLEAR #x60)
+(defconstant SHADOW_STRIP_WIDTH 32)
+(defconstant SHADOW_SCALE_S (/ 1.0 (the float SCREEN_SX)))
+(defconstant SHADOW_SCALE_T (/ 1.0 (the float PAL_SCREEN_SY)))
+
+(define *shadow-data*
+  (new 'static 'shadow-data
+    ;; VU1 computes ST from screen coordinates relative to the center.
+    ;; Sample at pixel centers in the 512 x 256 frame buffer texture.
+    :texoffset (new 'static 'vector :x (+ (the float SCREEN_HX) 0.5)
+                                    :y (+ (the float NTSC_SCREEN_HY) 0.5))
+    :texscale (new 'static 'vector :x SHADOW_SCALE_S :y SHADOW_SCALE_T)
+    ;; Unpacked GS RGBA. Debug mode also writes red and green to RGB.
+    :clrs (new 'static 'inline-array vector4w 2
+            (new 'static 'vector4w :x #x80 :w #x82)
+            (new 'static 'vector4w :y #x80 :w #x7f))
+    :dma-unpack-template (new 'static 'dma-packet
+                           :dma (new 'static 'dma-tag :id (dma-tag-id cnt))
+                           :vif0 (new 'static 'vif-tag :cmd (vif-tag-type flusha))
+                           :vif1 (new 'static 'vif-tag :cmd (vif-tag-type unpack-v4-32)))
+    :dma-cnt (new 'static 'dma-tag :id (dma-tag-id cnt))
+    :vif-unpack-v4-8 (new 'static 'vif-tag :cmd (vif-tag-type unpack-v4-8))))
+
+(defconstant SHADOW_ALPHA (new 'static 'gs-alpha :b 1 :d 1))
+(defconstant SHADOW_DEPTH_TEST
+  (new 'static 'gs-test :ate 1 :atst (gs-atest always) :zte 1 :ztst (gs-ztest gequal)))
+
+(defmacro shadow-frame (page mask)
+  `(new 'static 'gs-frame :fbw SCREEN_PAGES_WIDE :fbmsk ,mask :fbp ,page))
+
+(defmacro shadow-xyz (x y)
+  `(new 'static 'gs-xyzf :z #x1ffff :x (* ,x 16) :y (* ,y 16)))
+
+(defun shadow-dma-init ((buf dma-buffer))
+  "Clear alpha in vertical strips and set up the depth test for the volume faces."
+  (let* ((display *display*)
+         (page (-> display frames (-> display on-screen) draw frame1 fbp))
+         (tex-base (* page GS_BLOCKS_PER_PAGE)))
+    #f ;; MATCH: The texture base above is computed but never read.
+    (let ((width SCREEN_SX)
+          (height (-> *video-parms* screen-sy))
+          (left SCREEN_MINX)
+          (top (-> *video-parms* screen-miny))
+          (right SCREEN_MAXX)
+          (bottom (-> *video-parms* screen-maxy)))
+      (let ((strips (/ width SHADOW_STRIP_WIDTH))
+             (y-offset (* top 16)))
+        (with-cnt-vif-block (buf)
+          (dma-buffer-add-ad buf
+            (texflush)
+            (test-1 (new 'static 'gs-test :ate 1 :atst (gs-atest always)
+                          :zte 1 :ztst (gs-ztest always)))
+            (alpha-1 SHADOW_ALPHA)
+            (frame-1 (shadow-frame page SHADOW_RGB_MASK))
+            (zbuf-1 *gs-zbuf-off*)
+            (xyoffset-1 (new 'static 'gs-xy-offset :ofy y-offset :ofx (* left 16)))
+            (tex0-1 (new 'static 'gs-tex0 :tbw SCREEN_PAGES_WIDE :tw 9 :th 8
+                          :tcc 1 :tbp0 (* page GS_BLOCKS_PER_PAGE)))
+            (tex1-1 0)
+            (miptbp1-1 0)
+            (clamp-1 (new 'static 'gs-clamp :maxu (1- width)
+                           :wms (gs-tex-wrap-mode region-clamp)
+                           :wmt (gs-tex-wrap-mode region-clamp)
+                           :maxv (1- height))))
+
+          (dma-buffer-add-gif-tag buf
+            (new 'static 'gif-tag64 :nloop 1 :eop 1 :flg (gif-flag reg-list) :nreg 2)
+            (gs-reg-list prim rgbaq))
+          (dma-buffer-add-uint64 buf
+            (new 'static 'gs-prim :prim (gs-prim-type sprite))
+            (new 'static 'gs-rgbaq :a SHADOW_ALPHA_CLEAR))
+          (dma-buffer-add-gif-tag buf
+            (new 'static 'gif-tag64 :eop 1 :flg (gif-flag reg-list) :nreg 2 :nloop strips)
+            (gs-reg-list xyz2 xyz2))
+          (let ((x 0))
+            (dotimes (i strips)
+              (dma-buffer-add-uint64 buf
+                (shadow-xyz (+ left x) top)
+                (shadow-xyz (+ left SHADOW_STRIP_WIDTH x) bottom))
+              (+! x SHADOW_STRIP_WIDTH)))
+
+          (dma-buffer-add-gif-tag buf
+            (new 'static 'gif-tag64 :nloop 4 :eop 1 :nreg 1)
+            (gs-reg-list ad))
+          (if *shadow-debug*
+              (dma-buffer-add-ad64 buf
+                :test-1 SHADOW_DEPTH_TEST
+                :zbuf-1 *gs-zbuf-on*
+                :frame-1 (shadow-frame page 0)
+                :texflush 0)
+              (dma-buffer-add-ad64 buf
+                :test-1 SHADOW_DEPTH_TEST
+                :zbuf-1 *gs-zbuf-off*
+                :frame-1 (shadow-frame page SHADOW_RGB_MASK)
+                :texflush 0)))
+        buf))))
+
+(defun shadow-dma-end ((buf dma-buffer))
+  "Draw the frame buffer over itself where alpha changed, then restore the half-line offset."
+  (let* ((display *display*)
+         (page (-> display frames (-> display on-screen) draw frame1 fbp))
+         (tex-base (* page GS_BLOCKS_PER_PAGE)))
+    #f ;; MATCH: The texture base above is computed but never read.
+    (let ((width SCREEN_SX)
+          (height (-> *video-parms* screen-sy))
+          (left SCREEN_MINX)
+          (top (-> *video-parms* screen-miny))
+          (right SCREEN_MAXX)
+          (bottom (-> *video-parms* screen-maxy)))
+      (let ((strips (/ width SHADOW_STRIP_WIDTH))
+             (y-offset (+ (* *oddeven* 8) (* top 16))))
+        (dma-buffer-add-gs-set-flusha buf
+          :texflush 0
+          :test-1 (new 'static 'gs-test :ate 1 :atst (gs-atest notequal) :aref SHADOW_ALPHA_CLEAR
+                       :zte 1 :ztst (gs-ztest always))
+          :frame-1 (shadow-frame page 0)
+          :texflush 0)
+        (with-cnt-vif-block (buf flusha)
+          (dma-buffer-add-uint64 buf
+            (new 'static 'gif-tag64 :nloop 1 :flg (gif-flag reg-list) :nreg 2)
+            (gs-reg-list prim rgbaq)
+            (new 'static 'gs-prim :prim (gs-prim-type sprite) :tme 1 :abe 1)
+            (new 'static 'gs-rgbaq :r 64 :g 64 :b 64 :a 128 :q 1.0)
+            (new 'static 'gif-tag64 :eop 1 :flg (gif-flag reg-list) :nreg 4 :nloop strips)
+            (gs-reg-list st xyz2 st xyz2))
+          (let ((x 0)
+                (y 0))
+            (dotimes (i strips)
+              (let ((start x))
+                (+! x SHADOW_STRIP_WIDTH)
+                (dma-buffer-add-uint64 buf
+                  (new 'static 'gs-st :t (* SHADOW_SCALE_T (+ 0.5 (the float y)))
+                       :s (* SHADOW_SCALE_S (+ 0.5 (the float start))))
+                  (shadow-xyz (+ left start) (+ top y))
+                  (new 'static 'gs-st :t (* SHADOW_SCALE_T (+ 0.5 (the float height)))
+                       :s (* SHADOW_SCALE_S (+ 0.5 (the float x))))
+                  (shadow-xyz (+ left x) (+ top height)))
+                x)))) ;; MATCH: The original keeps the updated X after the strip.
+        (dma-buffer-add-gs-set buf
+          :test-1 *gs-atest-default*
+          :xyoffset-1 (new 'static 'gs-xy-offset :ofy y-offset :ofx (* left 16))
+          :alpha-1 SHADOW_ALPHA
+          :frame-1 (shadow-frame page 0)
+          :zbuf-1 *gs-zbuf-on*
+          :texflush 0)
+        buf))))
+
+(deftype shadow-stats (structure)
+  ((num-single-tris  uint32)
+   (num-double-tris  uint32)
+   (num-single-edges uint32)
+   (num-double-edges uint32))
+  (:documentation "Triangle and silhouette edge counts for this frame."))
+
+(deftype shadow-dcache (structure)
+  ((vtx-table              pointer :print-as hex)
+   (single-edge-table      pointer :print-as hex)
+   (double-edge-table      pointer :print-as hex)
+   (double-tri-table       pointer :print-as hex)
+   (dcache-top             pointer :print-as hex)
+   (num-facing-single-tris uint32)
+   (num-single-edges       uint32)
+   (num-double-edges       uint32)
+   (single-tri-list        pointer :print-as hex)
+   (single-edge-list       pointer :print-as hex)
+   (double-edge-list       pointer :print-as hex)
+   (ptr-dual-verts         pointer :print-as hex)
+   (stats                  shadow-stats :inline #t)
+   (center                 vector :inline #t)
+   (plane                  vector :inline #t)
+   (top-plane              vector :inline #t)
+   (near-plane             vector :inline #t)
+   (light-dir              vector :inline #t)
+   (vtx-min                vector :inline #t)
+   (data                   uint8 0))
+  (:documentation
+   "Workspace for one shadow mesh in *gsf-buffer*. The tables point into the
+    mesh in scratchpad. Starting at data, the EE appends the projected vertices,
+    pointers to facing triangles and two lists of silhouette edges.
+    dcache-top points to the next free byte."))
+
+;; The EE passes four triangles to classify and reads the sign of each Y result.
+;;   result[i].y = dot(cross(b[i] - a[i], c[i] - a[i]), light-dir)
+;;
+;; The second entry starts four projections while finishing the preceding
+;; group. This build uses shadow-calc-dual-verts for the projection instead.
+;;   ray = locus - point
+;;   t = dot(plane, point) / dot(plane.xyz, ray.xyz)
+;;   dual = point - t * ray
+(defvu shadow-vu0-block :vu0
+  (rlet ((light-dir :reg vf1)
+         (a-0 :reg vf2)
+         (b-0 :reg vf3)
+         (c-0 :reg vf4)
+         (ab0 :reg vf5)
+         (ac0 :reg vf6)
+         (a-1 :reg vf7)
+         (b-1 :reg vf8)
+         (c-1 :reg vf9)
+         (ab1 :reg vf10)
+         (ac1 :reg vf11)
+         (a-2 :reg vf12)
+         (b-2 :reg vf13)
+         (c-2 :reg vf14)
+         (ab2 :reg vf15)
+         (ac2 :reg vf16)
+         (a-3 :reg vf17)
+         (b-3 :reg vf18)
+         (c-3 :reg vf19)
+         (ab3 :reg vf20)
+         (ac3 :reg vf21)
+         (dot0 :reg vf22)
+         (dot1 :reg vf23)
+         (dot2 :reg vf24)
+         (dot3 :reg vf25))
+
+    (label classify)
+
+    (nop)                                        (sub ab0 b-0 a-0)
+    (nop)                                        (sub ac0 c-0 a-0)
+    (nop)                                        (sub ab1 b-1 a-1)
+    (nop)                                        (sub ac1 c-1 a-1)
+    (nop)                                        (sub ab2 b-2 a-2)
+    (nop)                                        (sub ac2 c-2 a-2)
+    (nop)                                        (sub ab3 b-3 a-3)
+    (nop)                                        (sub ac3 c-3 a-3)
+    (nop)                                        (opmul acc ab0 ac0)
+    (nop)                                        (opmsub ab0 acc ac0 ab0)
+    (nop)                                        (opmul acc ab1 ac1)
+    (nop)                                        (opmsub ab1 acc ac1 ab1)
+    (nop)                                        (opmul acc ab2 ac2)
+    (nop)                                        (opmsub ab2 acc ac2 ab2)
+    (nop)                                        (opmul acc ab3 ac3)
+    (nop)                                        (opmsub ab3 acc ac3 ab3)
+    (nop)                                        (mul ab0 :xyz ab0 light-dir)
+    (nop)                                        (mul ab1 :xyz ab1 light-dir)
+    (nop)                                        (mul ab2 :xyz ab2 light-dir)
+    (nop)                                        (mul ab3 :xyz ab3 light-dir)
+    (nop)                                        (add ab0 :y ab0 ab0 :x)
+    (nop)                                        (add ab1 :y ab1 ab1 :x)
+    (nop)                                        (add ab2 :y ab2 ab2 :x)
+    (nop)                                        (add ab3 :y ab3 ab3 :x)
+    (nop)                                        (add dot0 :y ab0 ab0 :z)
+    (nop)                                        (add dot1 :y ab1 ab1 :z)
+    (nop)                                        (add dot2 :y ab2 ab2 :z :e)
+    (nop)                                        (add dot3 :y ab3 ab3 :z))
+
+  (rlet ((locus :reg vf1)
+         (plane :reg vf2)
+         (input0 :reg vf3)
+         (input1 :reg vf4)
+         (input2 :reg vf5)
+         (input3 :reg vf6)
+         (point0 :reg vf7)
+         (point1 :reg vf8)
+         (point2 :reg vf9)
+         (point3 :reg vf10)
+         (distance0 :reg vf11)
+         (distance1 :reg vf12)
+         (distance2 :reg vf13)
+         (distance3 :reg vf14)
+         (slope0 :reg vf15)
+         (slope1 :reg vf16)
+         (slope2 :reg vf17)
+         (slope3 :reg vf18)
+         (ray0 :reg vf19)
+         (ray1 :reg vf20)
+         (ray2 :reg vf21)
+         (ray3 :reg vf22)
+         (prev1 :reg vf23)
+         (prev2 :reg vf24)
+         (prev3 :reg vf25)
+         (delta1 :reg vf26)
+         (delta2 :reg vf27)
+         (delta3 :reg vf28)
+         (prev-dist :reg vf29)
+         (prev-slope :reg vf30))
+
+    (label project)
+
+    (div Q distance2 :x slope2 :x)               (sub ray0 locus input0)
+    (m point0 input0)                            (sub ray1 locus input1)
+    (m point1 input1)                            (sub ray2 locus input2)
+    (m point2 input2)                            (sub ray3 locus input3)
+    (m point3 input3)                            (sub prev1 prev1 delta1)
+    (nop)                                        (mul distance0 point0 plane)
+    (nop)                                        (mul slope0 :xyz ray0 plane)
+    (div Q prev-dist :x prev-slope :x)           (mul distance1 point1 plane)
+    (nop)                                        (mul delta2 delta2 Q)
+    (nop)                                        (mul slope1 :xyz ray1 plane)
+    (nop)                                        (add distance0 :x distance0 distance0 :y)
+    (nop)                                        (add slope0 :x slope0 slope0 :y)
+    (nop)                                        (sub prev2 prev2 delta2)
+    (nop)                                        (add distance1 :x distance1 distance1 :y)
+    (nop)                                        (mul delta3 delta3 Q)
+    (nop)                                        (add slope1 :x slope1 slope1 :y)
+    (nop)                                        (add distance0 :x distance0 distance0 :z)
+    (nop)                                        (add slope0 :x slope0 slope0 :z)
+    (nop)                                        (sub prev3 prev3 delta3)
+    (nop)                                        (add distance1 :x distance1 distance1 :z)
+    (nop)                                        (add slope1 :x slope1 slope1 :z)
+    (nop)                                        (add distance0 :x distance0 distance0 :w)
+    (nop)                                        (add distance1 :x distance1 distance1 :w)
+    (nop)                                        (mul distance2 point2 plane)
+    (nop)                                        (mul slope2 :xyz ray2 plane)
+    (nop)                                        (mul distance3 point3 plane)
+    (div Q distance0 :x slope0 :x)               (mul slope3 :xyz ray3 plane)
+    (nop)                                        (add distance2 :x distance2 distance2 :y)
+    (nop)                                        (add slope2 :x slope2 slope2 :y)
+    (nop)                                        (add distance3 :x distance3 distance3 :y)
+    (nop)                                        (add slope3 :x slope3 slope3 :y)
+    (nop)                                        (add distance2 :x distance2 distance2 :z)
+    (nop)                                        (add slope2 :x slope2 slope2 :z)
+    (div Q distance1 :x slope1 :x)               (add distance3 :x distance3 distance3 :z)
+    (nop)                                        (mul ray0 ray0 Q)
+    (nop)                                        (add slope3 :x slope3 slope3 :z)
+    (nop)                                        (add distance2 :x distance2 distance2 :w)
+    (nop)                                        (add distance3 :x distance3 distance3 :w)
+    (nop)                                        (sub point0 point0 ray0 :e)
+    (nop)                                        (mul ray1 ray1 Q)))
+
+;; After the geometry comes the REF tag for the joint matrices. Joint 0
+;; indexes the second matrix in that transfer.
+(defconstant SHADOW_MATRIX_BIAS (+ (size-of dma-packet) (size-of merc-matrix)))
+
+;; For each vertex v and its joint references (j, k):
+;;   p = (v.xyz, 1) * matrix[j]
+;;   if v is in the last num-twos vertices:
+;;     q = (v.xyz, 1) * matrix[k]
+;;     v.xyz = v.w * p.xyz + (1 - v.w) * q.xyz
+;;     v.w = 1
+;;   else:
+;;     v.xyz = p.xyz
+;;
+;; The rigid path leaves w alone. The joint transforms already include the
+;; camera transform, so the result is in camera space.
+;; MATCH: Keep the register copies between loads in the scheduled loops.
+(defun shadow-xform-verts ((geo shadow-header) (work shadow-dcache))
+  "Skin the vertices in place. The two-joint vertices come last."
+  (rlet ((matrices :reg v1) (header :reg a0 :type shadow-header)
+         (cache :reg a1 :type shadow-dcache) (refs :reg a1 :type shadow-matrix-ref)
+         (points :reg a2) (left :reg a3) (joint0 :reg a4) (unused :reg a5) (blended-left :reg a0)
+         (joint1 :reg a3) (matrix0 :reg a4 :type merc-matrix) (matrix1 :reg a3 :type merc-matrix)
+         (mx :reg vf1) (my :reg vf2) (mz :reg vf3) (trans :reg vf4) (nx :reg vf5) (ny :reg vf6)
+         (nz :reg vf7) (offset :reg vf8) (point :reg vf9) (tmp :reg vf10))
+    (m cache work)                               (m header geo)
+    (nop)                                        (l.w matrices (&-> header qwc-data))
+    (nop)                                        (l.w points (&-> header ofs-verts))
+    (sl.l matrices matrices 4)                   (l.w joint0 (&-> header ofs-refs))
+    (add points points header)                   (l.h left (&-> header num-verts))
+    (add joint0 joint0 header)                   (l.w unused (&-> header num-joints))
+    (add matrices header matrices)               (s.w points (&-> cache vtx-table))
+    (add matrices matrices SHADOW_MATRIX_BIAS)   (nop)
+    (m refs joint0)                              (l.h joint0 (&-> header num-twos))
+    (or.l points points r0)                      (nop)
+    ;; MATCH: Both loops overwrite #x70000a30 before reading it.
+    (sub left left joint0)                       (lui joint0 (ash SPR_BASE -16))
+    (or.l joint0 joint0 #xa30)                   (b.z left start-blended)
+    (nop)
+
+    ;; Each matrix occupies 128 bytes. Skinning uses the first four rows.
+    (label rigid)
+    (add left left -1)                           (set! joint0 (-> refs joint-0))
+    (nop)                                        (set! unused (-> refs joint-1))
+    (nop)                                        (add refs refs (size-of shadow-matrix-ref))
+    (sl.l joint0 joint0 7)                       (nop)
+    (add matrix0 joint0 matrices)                (nop)
+    (nop)                                        (set! mx (-> matrix0 quad 0))
+    (nop)                                        (set! my (-> matrix0 quad 1))
+    (nop)                                        (set! mz (-> matrix0 quad 2))
+    (nop)                                        (set! trans (-> matrix0 quad 3))
+    (nop)                                        (l.q point points)
+    (mul acc trans vf0 :w)                       (nop)
+    (madd acc acc mx point :x)                   (nop)
+    (madd acc acc my point :y)                   (nop)
+    (madd point :xyz acc mz point :z)            (nop)
+    (nop)                                        (s.q point points)
+    (add points points 16)                       (nop)
+    (b.nz left rigid)                            (nop)
+
+    (label start-blended)
+    (nop)                                        (l.h blended-left (&-> header num-twos))
+    (b.z blended-left done)                      (nop)
+
+    (label blended)
+    (add blended-left blended-left -1)           (set! joint0 (-> refs joint-0))
+    (nop)                                        (set! joint1 (-> refs joint-1))
+    (sl.l joint0 joint0 7)                       (add refs refs (size-of shadow-matrix-ref))
+    (sl.l joint1 joint1 7)                       (add matrix0 joint0 matrices)
+    (add matrix1 joint1 matrices)                (set! mx (-> matrix0 quad 0))
+    (nop)                                        (set! my (-> matrix0 quad 1))
+    (nop)                                        (set! mz (-> matrix0 quad 2))
+    (nop)                                        (set! trans (-> matrix0 quad 3))
+    (nop)                                        (l.q point points)
+    (nop)                                        (set! nx (-> matrix1 quad 0))
+    (nop)                                        (set! ny (-> matrix1 quad 1))
+    (nop)                                        (set! nz (-> matrix1 quad 2))
+    (nop)                                        (set! offset (-> matrix1 quad 3))
+    (sub tmp :w vf0 point :w)                    (nop)
+    (mul acc trans vf0 :w)                       (nop)
+    (madd acc acc mx point :x)                   (nop)
+    (madd acc acc my point :y)                   (nop)
+    (madd tmp :xyz acc mz point :z)              (nop)
+    (mul acc offset vf0 :w)                      (nop)
+    (madd acc acc nx point :x)                   (nop)
+    (madd acc acc ny point :y)                   (nop)
+    (madd point :xyz acc nz point :z)            (nop)
+    (mul acc :xyz tmp point :w)                  (nop)
+    (madd point :xyz acc point tmp :w)           (nop)
+    (add point :w vf0 vf0 :x)                    (nop)
+    (nop)                                        (s.q point points)
+    (add points points 16)                       (nop)
+    (b.nz blended-left blended)                  (nop)
+    (nop)                                        (nop)
+
+    (label done)
+    (none)))
+
+;; Each mesh vertex P has a second vertex D, called its dual. The two have
+;; the same index in separate arrays. Intersect the line through P and the
+;; locus with the bottom plane dot(n, X) + d = 0.
+;;   for P in vertices:
+;;     ray = locus.xyz - P.xyz
+;;     t = (dot(n, P.xyz) + d) / dot(n, ray)
+;;     append (P.xyz - t * ray, 1) to duals
+(defun shadow-calc-dual-verts ((geo shadow-header) (work shadow-dcache))
+  "Project the mesh onto the bottom plane to form the second cap."
+  (rlet ((header :reg a0 :type shadow-header) (src :reg v1) (count :reg a0)
+         (cache :reg a1 :type shadow-dcache) (base :reg a2) (dst :reg a3)
+         (point :reg vf1) (locus :reg vf2) (plane :reg vf3) (ray :reg vf4) (distance :reg vf5)
+         (slope :reg vf6))
+    (m cache work)                               (m header geo)
+    (nop)                                        (l.w base (&-> cache dcache-top))
+    (nop)                                        (l.w src (&-> cache vtx-table))
+    (add base base 15)                           (set! locus (-> cache center quad))
+    (sr.l base base 4)                           (set! plane (-> cache plane quad))
+    (sl.l base base 4)                           (l.h count (&-> header num-verts))
+    (m dst base)                                 (s.w base (&-> cache ptr-dual-verts))
+    (or.l src src r0)                            (nop)
+    (b.z count done)                             (nop)
+
+    (label project)
+    (l.q point src)                              (add src src 16)
+    (sub ray locus point)                        (mul distance point plane)
+    (mul slope :xyz ray plane)                   (add distance :x distance distance :y)
+    (add slope :x slope slope :y)                (add distance :x distance distance :z)
+    (add slope :x slope slope :z)                (add distance :x distance distance :w)
+    (div Q distance :x slope :x)                 (wait.q)
+    (mul ray ray Q)                              (sub point point ray)
+    (s.q point dst)                              (add dst dst 16)
+    (add count count -1)                         (b.nz count project)
+    (nop)
+
+    (label done)
+    (s.w dst (&-> cache dcache-top))             (none)))
+
+;; Clip each extrusion against z = 2 * camera.d. Only a crossing changes
+;; an endpoint. A pair entirely behind the plane stays as it was.
+;;   for each (P, D) in zip(vertices, duals):
+;;     a = P.z - 2 * camera.d
+;;     b = D.z - 2 * camera.d
+;;     if a and b have different signs:
+;;       hit = P + (D - P) * a / (P.z - D.z)
+;;       if a < 0: P = hit
+;;       else:     D = hit
+(defun shadow-scissor-edges ((geo shadow-header) (work shadow-dcache))
+  "Shorten extrusions that cross the near clipping plane."
+  (rlet ((header :reg a0 :type shadow-header) (count :reg v1) (duals :reg a0)
+         (cache :reg a1 :type shadow-dcache) (points :reg a1) (point-side :reg a2)
+         (dual-side :reg a3)
+         (point :reg vf1) (dual :reg vf2) (plane :reg vf3) (delta :reg vf4) (distance :reg vf5)
+         (span :reg vf6) (point-z :reg vf7) (dual-z :reg vf8))
+    (m cache work)                               (m header geo)
+    (nop)                                        (l.w dual-side (&-> cache ptr-dual-verts))
+    (nop)                                        (l.w point-side (&-> cache vtx-table))
+    (nop)                                        (set! plane (-> cache near-plane quad))
+    (nop)                                        (l.h count (&-> header num-verts))
+    (m duals dual-side)                          (nop)
+    (m points point-side)                        (nop)
+    (b.z count done)                             (nop)
+
+    (label clip)
+    (l.q point points)                           (l.q dual duals)
+    (add point-z :z point plane :w)              (add dual-z :z dual plane :w)
+    (sub span :z point dual :z)                  (add distance :z point plane :w)
+    ;; A move to a GPR puts the sign of lane Y in bit 63.
+    (add point-z :y vf0 point-z :z)              (add dual-z :y vf0 dual-z :z)
+    (sub delta :xyz dual point)                  (m point-side point-z)
+    (m dual-side dual-z)                         (b.lt point-side 0 check-dual)
+    (nop)                                        (b.gt dual-side 0 next)
+    (nop)                                        (b clip-dual)
+    (nop)
+
+    (label check-dual)
+    (b.lt dual-side 0 next)                      (nop)
+    (div Q distance :z span :z)                  (wait.q)
+    (mul delta delta Q)                          (add point point delta)
+    (b next)                                     (s.q point points)
+
+    (label clip-dual)
+    (div Q distance :z span :z)                  (wait.q)
+    (mul delta delta Q)                          (add point point delta)
+    (b next)                                     (s.q point duals)
+
+    (label next)
+    (add points points 16)                       (add duals duals 16)
+    (add count count -1)                         (b.nz count clip)
+    (nop)
+
+    (label done)
+    (none)))
+
+;; Only the mesh end of the extrusion is clipped here. D stays on the
+;; bottom plane. For the top plane (n, d):
+;;   for each (P, D) in zip(vertices, duals):
+;;     height = dot(n, P.xyz) + d
+;;     if height >= 0:
+;;       delta = D - P
+;;       P -= delta * height / dot(n, delta.xyz)
+(defun shadow-scissor-top ((geo shadow-header) (work shadow-dcache))
+  "Intersect the projection line with the top plane for vertices above it."
+  (rlet ((header :reg a0 :type shadow-header) (points :reg v1) (count :reg a0)
+         (cache :reg a1 :type shadow-dcache) (duals :reg a1) (side :reg a2)
+         (point :reg vf1) (dual :reg vf2) (plane :reg vf3) (delta :reg vf4) (distance :reg vf5)
+         (slope :reg vf6))
+    (m cache work)                               (m header geo)
+    (nop)                                        (l.w side (&-> cache ptr-dual-verts))
+    (nop)                                        (l.w points (&-> cache vtx-table))
+    (nop)                                        (set! plane (-> cache top-plane quad))
+    (nop)                                        (l.h count (&-> header num-verts))
+    (m duals side)                               (nop)
+    (or.l points points r0)                      (nop)
+    (b.z count done)                             (nop)
+
+    (label clip)
+    (l.q point points)                           (l.q dual duals)
+    (sub delta dual point)                       (mul distance point plane)
+    (mul slope :xyz delta plane)                 (add distance :y distance distance :x)
+    (add slope :x slope slope :y)                (add distance :y distance distance :z)
+    (add slope :x slope slope :z)                (add distance :y distance distance :w)
+    (m side distance)                            (nop)
+    (b.lt side 0 next)                           (nop)
+    (div Q distance :y slope :x)                 (wait.q)
+    (mul delta delta Q)                          (sub point point delta)
+    (s.q point points)
+
+    (label next)
+    (add points points 16)                       (add duals duals 16)
+    (add count count -1)                         (b.nz count clip)
+    (nop)
+
+    (label done)
+    (none)))
+
+;; Let R and T be the rotation and translation of the world-to-camera
+;; matrix. Translation affects the locus and the plane offsets.
+;;   light = light * R
+;;   locus = locus * R + T
+;;   for (normal, d) in [bottom, top]:
+;;     normal = normal * R
+;;     d -= dot(T, normal)
+(defun shadow-init-vars ((geo shadow-header) (work shadow-dcache))
+  "Transform the light, locus and clipping planes into camera space."
+  (rlet ((camera :reg v1 :type math-camera) (cache :reg a1 :type shadow-dcache)
+         (light :reg vf1) (locus :reg vf2) (mx :reg vf7) (my :reg vf8) (mz :reg vf9)
+         (trans :reg vf10) (bottom :reg vf11) (top :reg vf12) (bottom-dot :reg vf13)
+         (top-dot :reg vf14))
+    (m cache work)
+    (m camera *math-camera*)
+    (or.l camera camera r0)
+    (set! mx (-> camera camera-rot quad 0))
+    (set! my (-> camera camera-rot quad 1))
+    (set! mz (-> camera camera-rot quad 2))
+    (set! trans (-> camera camera-rot quad 3))
+    (set! light (-> cache light-dir quad))
+    (set! bottom (-> cache plane quad))
+    (set! top (-> cache top-plane quad))
+    (set! locus (-> cache center quad))
+    (mul acc mx light :x)
+    (madd acc acc my light :y)
+    (madd light acc mz light :z)
+    (mul acc mx bottom :x)
+    (madd acc acc my bottom :y)
+    (madd bottom :xyz acc mz bottom :z)
+    (mul acc mx top :x)
+    (madd acc acc my top :y)
+    (madd top :xyz acc mz top :z)
+    (mul bottom-dot trans bottom)
+    (mul acc trans vf0 :w)
+    (madd acc acc mx locus :x)
+    (mul top-dot trans top)
+    (sub bottom-dot :w bottom-dot bottom-dot :x)
+    (sub top-dot :w top-dot top-dot :x)
+    (madd acc acc my locus :y)
+    (madd locus acc mz locus :z)
+    (sub bottom-dot :w bottom-dot bottom-dot :y)
+    (sub top-dot :w top-dot top-dot :y)
+    (sub bottom :w bottom-dot bottom-dot :z)
+    (sub top :w top-dot top-dot :z)
+    (set! (-> cache center quad) locus)
+    (set! (-> cache light-dir quad) light)
+    (set! (-> cache plane quad) bottom)
+    (set! (-> cache top-plane quad) top)
+    (none)))
+
+;; For each triangle in the single-sided mesh:
+;;   A, B, C = vertices[triangle.indices]
+;;   normal = cross(B - A, C - A)
+;;   if dot(normal, light-dir) < 0:
+;;     triangle.faces = 1
+;;     append &triangle to single-tri-list
+;;
+;; Each triangle starts with faces = 0. Expand four sets of byte indices
+;; to vertex addresses, then load the next four triangles while VU0 tests
+;; the current group. Test the last one to three triangles on the EE.
+(defun shadow-find-facing-single-tris ((geo shadow-header) (work shadow-dcache))
+  "Mark the facing byte of each single-sided triangle. Keep pointers to the front faces."
+  (rlet ((header :reg a0 :type shadow-header) (start :reg v1) (vertices :reg a0)
+         (cache :reg a1 :type shadow-dcache) (dst :reg a2) (tris :reg a3 :type shadow-tri)
+         (left :reg a4) (facing :reg a5) (packed :reg a6) (sign0 :reg a7) (sign1 :reg t0)
+         (pair0 :reg t1) (pair1 :reg t2) (pair2 :reg t3) (addr0 :reg t4) (addr1 :reg t5)
+         (addr2 :reg ra) (addr3 :reg cgp) (addr4 :reg s5) (addr5 :reg s4)
+         (light :reg vf1) (a-0 :reg vf2) (b-0 :reg vf3) (c-0 :reg vf4) (ab0 :reg vf5)
+         (ac0 :reg vf6) (a-1 :reg vf7) (b-1 :reg vf8) (c-1 :reg vf9) (ac1 :reg vf11)
+         (a-2 :reg vf12) (b-2 :reg vf13) (c-2 :reg vf14) (a-3 :reg vf17) (b-3 :reg vf18)
+         (c-3 :reg vf19) (dot0 :reg vf22) (dot1 :reg vf23) (dot2 :reg vf24) (dot3 :reg vf25))
+    (m cache work)                                     (m header geo)
+    (m start *math-camera*)                            (or.l start start r0)
+    (l.w start (&-> cache dcache-top))                 (l.h left (&-> header num-single-tris))
+    (m dst start)                                      (l.w tris (&-> header ofs-single-tris))
+    (add vertices tris header)                         (m tris vertices)
+    (set! a-0 (-> cache center quad))                  (set! light (-> cache light-dir quad))
+    (set! ac1 (-> cache plane quad))                   (l.w vertices (&-> cache vtx-table))
+    (mer.vw lo vertices vertices vertices)             (mer.vw lo vertices vertices vertices)
+    (add left left -4)                                 (add.w facing r0 1)
+    (b.lt left 0 tail)                                 (add left left 4)
+    (nop)                                              (l.q sign0 tris)
+    (nop)                                              (nop)
+    (mer.vb hi packed r0 sign0)                        (m r0 f31)
+    (mer.vb lo sign0 r0 sign0)                         (m r0 f31)
+    (sl.vh packed packed 4)                            (m r0 f31)
+    (sl.vh sign1 sign0 4)                              (m r0 f31)
+    (mer.vh hi sign0 r0 sign1)                         (m r0 f31)
+    (mer.vh lo sign1 r0 sign1)                         (m r0 f31)
+    (mer.vh hi pair2 r0 packed)                        (m r0 f31)
+    (mer.vh lo pair0 r0 packed)                        (m r0 f31)
+    (add.vw pair1 sign1 vertices)                      (m r0 f31)
+    (mer.vl hi sign1 r0 pair1)                         (l.q packed pair1)
+    (add.vw addr0 sign0 vertices)                      (l.q sign0 sign1)
+    (mer.vl hi addr1 r0 addr0)                         (l.q sign1 addr0)
+    (sr.l pair1 pair1 32)                              (sr.l addr0 addr0 32)
+    (add.vw addr4 pair0 vertices)                      (l.q pair0 addr1)
+    (mer.vl hi addr1 r0 addr4)                         (l.q pair1 pair1)
+    (add.vw addr3 pair2 vertices)                      (l.q pair2 addr0)
+    (mer.vl hi addr2 r0 addr3)                         (l.q addr0 addr4)
+    (sr.l addr4 addr4 32)                              (sr.l addr5 addr3 32)
+    (nop)                                              (l.q addr4 addr4)
+    (nop)                                              (l.q addr1 addr1)
+    (nop)                                              (l.q addr3 addr3)
+    (nop)                                              (l.q addr5 addr5)
+    (nop)                                              (l.q addr2 addr2)
+    (nop)                                              (m.ni a-0 packed)
+    (nop)                                              (m.ni b-0 pair1)
+    (nop)                                              (m.ni c-0 sign0)
+    (nop)                                              (m.ni a-1 sign1)
+    (nop)                                              (m.ni b-1 pair2)
+    (nop)                                              (m.ni c-1 pair0)
+    (nop)                                              (m.ni a-2 addr0)
+    (nop)                                              (m.ni b-2 addr4)
+    (nop)                                              (m.ni c-2 addr1)
+    (nop)                                              (m.ni a-3 addr3)
+    (nop)                                              (m.ni b-3 addr5)
+    (nop)                                              (m.ni c-3 addr2)
+
+    ;; Start the facing tests and gather the next group in parallel.
+    (label group)
+    (nop)                                              (l.q sign0 tris (size-of qword))
+    (add left left -4)                                 (call.vu shadow-vu0-block classify)
+    (mer.vb hi packed r0 sign0)                        (m r0 f31)
+    (mer.vb lo sign0 r0 sign0)                         (m r0 f31)
+    (sl.vh packed packed 4)                            (m r0 f31)
+    (sl.vh sign1 sign0 4)                              (m r0 f31)
+    (mer.vh hi sign0 r0 sign1)                         (m r0 f31)
+    (mer.vh lo sign1 r0 sign1)                         (m r0 f31)
+    (mer.vh hi pair2 r0 packed)                        (m r0 f31)
+    (mer.vh lo pair0 r0 packed)                        (m r0 f31)
+    (add.vw pair1 sign1 vertices)                      (m r0 f31)
+    (mer.vl hi sign1 r0 pair1)                         (l.q packed pair1)
+    (add.vw addr0 sign0 vertices)                      (l.q sign0 sign1)
+    (mer.vl hi addr1 r0 addr0)                         (l.q sign1 addr0)
+    (sr.l pair1 pair1 32)                              (sr.l addr0 addr0 32)
+    (add.vw addr4 pair0 vertices)                      (l.q pair0 addr1)
+    (mer.vl hi addr1 r0 addr4)                         (l.q pair1 pair1)
+    (add.vw addr3 pair2 vertices)                      (l.q pair2 addr0)
+    (mer.vl hi addr2 r0 addr3)                         (l.q addr0 addr4)
+    (sr.l addr4 addr4 32)                              (sr.l addr5 addr3 32)
+    (nop)                                              (l.q addr4 addr4)
+    (nop)                                              (l.q addr1 addr1)
+    (nop)                                              (l.q addr3 addr3)
+    (nop)                                              (l.q addr5 addr5)
+    (nop)                                              (l.q addr2 addr2)
+    (nop)                                              (m.ni a-0 packed)
+    (nop)                                              (m.ni b-0 pair1)
+    (nop)                                              (m.ni c-0 sign0)
+    (nop)                                              (m.ni a-1 sign1)
+    (nop)                                              (m.ni b-1 pair2)
+    (nop)                                              (m.ni c-1 pair0)
+    (nop)                                              (m.ni a-2 addr0)
+    (nop)                                              (m.ni b-2 addr4)
+    (nop)                                              (m.ni c-2 addr1)
+    (nop)                                              (m.ni a-3 addr3)
+    (nop)                                              (m.ni b-3 addr5)
+    (nop)                                              (m.ni c-3 addr2)
+    (nop)                                              (m.ni sign0 dot0)
+    (nop)                                              (m.ni sign1 dot1)
+    (nop)                                              (m.ni packed dot2)
+    (b.ge sign0 0 second)                              (m.ni sign0 dot3)
+    (set! (-> tris faces) facing)                      (nop)
+    (s.w tris dst)                                     (add dst dst 4)
+
+    (label second)
+    (b.ge sign1 0 third)                               (add tris tris (size-of shadow-tri))
+    (set! (-> tris faces) facing)                      (nop)
+    (s.w tris dst)                                     (add dst dst 4)
+
+    (label third)
+    (b.ge packed 0 fourth)                             (add tris tris (size-of shadow-tri))
+    (set! (-> tris faces) facing)                      (nop)
+    (s.w tris dst)                                     (add dst dst 4)
+
+    (label fourth)
+    (b.ge sign0 0 advance)                             (add tris tris (size-of shadow-tri))
+    (set! (-> tris faces) facing)                      (nop)
+    (s.w tris dst)                                     (add dst dst 4)
+
+    (label advance)
+    (b.gt left 0 group)                                (add tris tris (size-of shadow-tri))
+
+    ;; Test any remaining triangles without another VU0 call.
+    (label tail)
+    (b.le left 0 done)                                 (nop)
+
+    (label last)
+    (set! packed (-> tris ind-0))                      (set! sign0 (-> tris ind-1))
+    (set! facing (-> tris ind-2))                      (sl.l packed packed 4)
+    (sl.l sign0 sign0 4)                               (sl.l facing facing 4)
+    (add packed packed vertices)                       (add sign0 sign0 vertices)
+    (add facing facing vertices)                       (l.q a-0 packed)
+    (l.q b-0 sign0)                                    (l.q c-0 facing)
+    (sub ab0 b-0 a-0)                                  (sub ac0 c-0 a-0)
+    (opmul acc ab0 ac0)                                (opmsub ab0 acc ac0 ab0)
+    (mul ab0 :xyz ab0 light)                           (add ab0 :y ab0 ab0 :x)
+    (add ab0 :y ab0 ab0 :z)                            (m facing ab0)
+    (nop)                                              (b.ge facing 0 next)
+    (add.w facing r0 1)                                (s.w tris dst)
+    (add dst dst 4)                                    (set! (-> tris faces) facing)
+
+    (label next)
+    (add left left -1)                                 (b.nz left last)
+    (add tris tris (size-of shadow-tri))
+
+    (label done)
+    (sub vertices dst start)                           (sr.l vertices vertices 2)
+    (set! (-> cache num-facing-single-tris) vertices)  (s.w start (&-> cache single-tri-list))
+    (s.w dst (&-> cache dcache-top))                   (none)))
+
+(deftype shadow-wall (structure)
+  ((edge-offset int16)
+   (keep-order  int16))
+  (:runtime-type #f)
+  (:pad-inline-arrays #f)
+  (:documentation
+   "Byte offset into the mesh's edge table and the winding for the side quad.
+    VU1 swaps the two endpoints when keep-order is zero."))
+
+;; Each edge names two adjacent triangles. A missing neighbor counts as
+;; a face pointing away from the light.
+;;   for edge in single-edges:
+;;     a = tris[edge.tri-0].faces
+;;     b = 0 if edge.tri-1 == #xff else tris[edge.tri-1].faces
+;;     if a != b:
+;;       append (byte offset of edge, !a) to single-edge-list
+(defun shadow-find-single-edges ((geo shadow-header) (work shadow-dcache))
+  "Collect silhouette edges of the single-sided mesh."
+  (rlet ((header :reg a0 :type shadow-header) (dst :reg v1 :type (inline-array shadow-wall))
+         (tris :reg a0) (cache :reg a1 :type shadow-dcache) (start :reg a2) (left :reg a3)
+         (edges :reg a4) (edge :reg a5 :type shadow-edge) (boundary :reg a6) (face0 :reg a7)
+         (face1 :reg t0) (other :reg t1))
+    (m cache work)                               (m header geo)
+    (l.w start (&-> cache dcache-top))           (l.h left (&-> header num-single-edges))
+    (m dst start)                                (l.w edges (&-> header ofs-single-edges))
+    (b.z left done)                              (l.w edge (&-> header ofs-single-tris))
+    (add edges edges header)                     (s.w start (&-> cache single-edge-list))
+    (add tris edge header)                       (s.w edges (&-> cache single-edge-table))
+    (m edge edges)                               (add.w boundary r0 #xff)
+    (nop)
+
+    (label edge-loop)
+    (add left left -1)                           (set! face1 (-> edge tri-1))
+    (nop)                                        (set! other (-> edge tri-0))
+    (b (= face1 boundary) boundary-edge)         (m face0 r0)
+    (sl.l face0 other 2)                         (sl.l face1 face1 2)
+    (add face0 face0 tris)                       (add other face1 tris)
+    (nop)                                        (l.bu face1 face0 (offset-of shadow-tri faces))
+    (nop)                                        (l.bu other other (offset-of shadow-tri faces))
+    (slt.ul face0 face1 1)                       (nop)
+    (b (= face1 other) next)                     (nop)
+    (b append)                                   (nop)
+
+    (label boundary-edge)
+    (sl.l face1 other 2)                         (nop)
+    (add face1 face1 tris)                       (nop)
+    (nop)                                        (l.bu face1 face1 (offset-of shadow-tri faces))
+    (b.z face1 next)                             (nop)
+
+    (label append)
+    (sub face1 edge edges)                       (set! (-> dst 0 keep-order) face0)
+    (set! (-> dst 0 edge-offset) face1)          (add dst dst (size-of shadow-wall))
+
+    (label next)
+    (b.nz left edge-loop)                        (add edge edge (size-of shadow-edge))
+
+    (label done)
+    (sub tris dst start)                         (sr.l tris tris 2)
+    (set! (-> cache num-single-edges) tris)      (s.w dst (&-> cache dcache-top))
+    (none)))
+
+;; For each triangle in the double-sided mesh:
+;;   A, B, C = vertices[triangle.indices]
+;;   normal = cross(B - A, C - A)
+;;   if dot(normal, light-dir) < 0:
+;;     triangle.faces = 1
+;;
+;; Both sides cast, so VU1 needs every triangle. The facing byte selects
+;; the winding. As above, VU0 handles groups of four and the EE handles
+;; the remainder.
+(defun shadow-find-facing-double-tris ((geo shadow-header) (work shadow-dcache))
+  "Mark the facing byte of each double-sided triangle."
+  (rlet ((header :reg a0 :type shadow-header) (tris :reg v1 :type shadow-tri) (vertices :reg a0)
+         (cache :reg a1 :type shadow-dcache) (left :reg a1) (facing :reg a2) (sign2 :reg a3)
+         (sign0 :reg a4) (sign1 :reg a5) (packed :reg a6) (pair0 :reg a7) (pair1 :reg t0)
+         (addr0 :reg t1) (addr1 :reg t2) (addr2 :reg t3) (addr3 :reg t4) (point0 :reg t5)
+         (point1 :reg ra)
+         (light :reg vf1) (a-0 :reg vf2) (b-0 :reg vf3) (c-0 :reg vf4) (ab0 :reg vf5)
+         (ac0 :reg vf6) (a-1 :reg vf7) (b-1 :reg vf8) (c-1 :reg vf9) (ac1 :reg vf11)
+         (a-2 :reg vf12) (b-2 :reg vf13) (c-2 :reg vf14) (a-3 :reg vf17) (b-3 :reg vf18)
+         (c-3 :reg vf19) (dot0 :reg vf22) (dot1 :reg vf23) (dot2 :reg vf24) (dot3 :reg vf25))
+    (m cache work)                               (m header geo)
+    (m tris *math-camera*)                       (or.l tris tris r0)
+    (l.h facing (&-> header num-double-tris))    (l.w tris (&-> header ofs-double-tris))
+    (add vertices tris header)                   (m tris vertices)
+    (s.w vertices (&-> cache double-tri-table))  (set! light (-> cache light-dir quad))
+    (set! a-0 (-> cache center quad))            (set! ac1 (-> cache plane quad))
+    (l.w vertices (&-> cache vtx-table))         (mer.vw lo vertices vertices vertices)
+    (mer.vw lo vertices vertices vertices)       (add left facing -4)
+    (add.w facing r0 1)                          (b.lt left 0 tail)
+    (add left left 4)                            (nop)
+    (l.q sign0 tris)                             (nop)
+    (nop)                                        (mer.vb hi sign2 r0 sign0)
+    (m r0 f31)                                   (mer.vb lo sign0 r0 sign0)
+    (m r0 f31)                                   (sl.vh sign2 sign2 4)
+    (m r0 f31)                                   (sl.vh sign1 sign0 4)
+    (m r0 f31)                                   (mer.vh hi sign0 r0 sign1)
+    (m r0 f31)                                   (mer.vh lo sign1 r0 sign1)
+    (m r0 f31)                                   (mer.vh hi pair1 r0 sign2)
+    (m r0 f31)                                   (mer.vh lo packed r0 sign2)
+    (m r0 f31)                                   (add.vw pair0 sign1 vertices)
+    (m r0 f31)                                   (mer.vl hi sign1 r0 pair0)
+    (l.q sign2 pair0)                            (add.vw addr0 sign0 vertices)
+    (l.q sign0 sign1)                            (mer.vl hi addr1 r0 addr0)
+    (l.q sign1 addr0)                            (sr.l pair0 pair0 32)
+    (sr.l addr0 addr0 32)                        (add.vw point0 packed vertices)
+    (l.q packed addr1)                           (mer.vl hi addr1 r0 point0)
+    (l.q pair0 pair0)                            (add.vw addr3 pair1 vertices)
+    (l.q pair1 addr0)                            (mer.vl hi addr2 r0 addr3)
+    (l.q addr0 point0)                           (sr.l point0 point0 32)
+    (sr.l point1 addr3 32)                       (nop)
+    (l.q point0 point0)                          (nop)
+    (l.q addr1 addr1)                            (nop)
+    (l.q addr3 addr3)                            (nop)
+    (l.q point1 point1)                          (nop)
+    (l.q addr2 addr2)                            (nop)
+    (m.ni a-0 sign2)                             (nop)
+    (m.ni b-0 pair0)                             (nop)
+    (m.ni c-0 sign0)                             (nop)
+    (m.ni a-1 sign1)                             (nop)
+    (m.ni b-1 pair1)                             (nop)
+    (m.ni c-1 packed)                            (nop)
+    (m.ni a-2 addr0)                             (nop)
+    (m.ni b-2 point0)                            (nop)
+    (m.ni c-2 addr1)                             (nop)
+    (m.ni a-3 addr3)                             (nop)
+    (m.ni b-3 point1)                            (nop)
+    (m.ni c-3 addr2)
+
+    ;; Start the facing tests and gather the next group in parallel.
+    (label group)
+    (nop)                                        (l.q sign0 tris (size-of qword))
+    (add left left -4)                           (call.vu shadow-vu0-block classify)
+    (mer.vb hi sign2 r0 sign0)                   (m r0 f31)
+    (mer.vb lo sign0 r0 sign0)                   (m r0 f31)
+    (sl.vh sign2 sign2 4)                        (m r0 f31)
+    (sl.vh sign1 sign0 4)                        (m r0 f31)
+    (mer.vh hi sign0 r0 sign1)                   (m r0 f31)
+    (mer.vh lo sign1 r0 sign1)                   (m r0 f31)
+    (mer.vh hi pair1 r0 sign2)                   (m r0 f31)
+    (mer.vh lo packed r0 sign2)                  (m r0 f31)
+    (add.vw pair0 sign1 vertices)                (m r0 f31)
+    (mer.vl hi sign1 r0 pair0)                   (l.q sign2 pair0)
+    (add.vw addr0 sign0 vertices)                (l.q sign0 sign1)
+    (mer.vl hi addr1 r0 addr0)                   (l.q sign1 addr0)
+    (sr.l pair0 pair0 32)                        (sr.l addr0 addr0 32)
+    (add.vw point0 packed vertices)              (l.q packed addr1)
+    (mer.vl hi addr1 r0 point0)                  (l.q pair0 pair0)
+    (add.vw addr3 pair1 vertices)                (l.q pair1 addr0)
+    (mer.vl hi addr2 r0 addr3)                   (l.q addr0 point0)
+    (sr.l point0 point0 32)                      (sr.l point1 addr3 32)
+    (nop)                                        (l.q point0 point0)
+    (nop)                                        (l.q addr1 addr1)
+    (nop)                                        (l.q addr3 addr3)
+    (nop)                                        (l.q point1 point1)
+    (nop)                                        (l.q addr2 addr2)
+    (nop)                                        (m.ni a-0 sign2)
+    (nop)                                        (m.ni b-0 pair0)
+    (nop)                                        (m.ni c-0 sign0)
+    (nop)                                        (m.ni a-1 sign1)
+    (nop)                                        (m.ni b-1 pair1)
+    (nop)                                        (m.ni c-1 packed)
+    (nop)                                        (m.ni a-2 addr0)
+    (nop)                                        (m.ni b-2 point0)
+    (nop)                                        (m.ni c-2 addr1)
+    (nop)                                        (m.ni a-3 addr3)
+    (nop)                                        (m.ni b-3 point1)
+    (nop)                                        (m.ni c-3 addr2)
+    (nop)                                        (m.ni sign0 dot0)
+    (nop)                                        (m.ni sign1 dot1)
+    (nop)                                        (m.ni sign2 dot2)
+    (b.ge sign0 0 second)                        (m.ni sign0 dot3)
+    (set! (-> tris faces) facing)                (nop)
+
+    (label second)
+    (b.ge sign1 0 third)                         (add tris tris (size-of shadow-tri))
+    (set! (-> tris faces) facing)                (nop)
+
+    (label third)
+    (b.ge sign2 0 fourth)                        (add tris tris (size-of shadow-tri))
+    (set! (-> tris faces) facing)                (nop)
+
+    (label fourth)
+    (b.ge sign0 0 advance)                       (add tris tris (size-of shadow-tri))
+    (set! (-> tris faces) facing)                (nop)
+
+    (label advance)
+    (b.gt left 0 group)                          (add tris tris (size-of shadow-tri))
+
+    ;; Test any remaining triangles without another VU0 call.
+    (label tail)
+    (b.le left 0 done)                           (nop)
+
+    (label last)
+    (set! sign2 (-> tris ind-0))                 (set! sign0 (-> tris ind-1))
+    (set! facing (-> tris ind-2))                (sl.l sign2 sign2 4)
+    (sl.l sign0 sign0 4)                         (sl.l facing facing 4)
+    (add sign2 sign2 vertices)                   (add sign0 sign0 vertices)
+    (add facing facing vertices)                 (l.q a-0 sign2)
+    (l.q b-0 sign0)                              (l.q c-0 facing)
+    (sub ab0 b-0 a-0)                            (sub ac0 c-0 a-0)
+    (opmul acc ab0 ac0)                          (opmsub ab0 acc ac0 ab0)
+    (mul ab0 :xyz ab0 light)                     (add ab0 :y ab0 ab0 :x)
+    (add ab0 :y ab0 ab0 :z)                      (m facing ab0)
+    (nop)                                        (b.ge facing 0 next)
+    (add.w facing r0 1)                          (set! (-> tris faces) facing)
+
+    (label next)
+    (add left left -1)                           (b.nz left last)
+    (add tris tris (size-of shadow-tri))
+
+    (label done)
+    (none)))
+
+;; An open edge contributes one wall regardless of which side faces the
+;; light. At a fold, both adjacent triangles contribute a wall.
+;;   for edge in double-edges:
+;;     a = tris[edge.tri-0].faces
+;;     if edge.tri-1 == #xff:
+;;       append (byte offset of edge, !a)
+;;     else:
+;;       b = tris[edge.tri-1].faces
+;;       if a != b:
+;;         append (byte offset of edge, !a)
+;;         append (byte offset of edge, b)
+;;
+;; Since a != b, the two walls at a fold have the same winding.
+(defun shadow-find-double-edges ((geo shadow-header) (work shadow-dcache))
+  "Collect silhouette edges of the double-sided mesh."
+  (rlet ((header :reg a0 :type shadow-header) (dst :reg v1 :type (inline-array shadow-wall))
+         (edges :reg a0) (cache :reg a1 :type shadow-dcache) (start :reg a2) (left :reg a3)
+         (tris :reg a4) (edge :reg a5 :type shadow-edge) (boundary :reg a6) (face0 :reg a7)
+         (face1 :reg t0) (other :reg t1))
+    (m cache work)                               (m header geo)
+    (l.w start (&-> cache dcache-top))           (l.h left (&-> header num-double-edges))
+    (m dst start)                                (l.w edge (&-> header ofs-double-edges))
+    (b.z left done)                              (l.w tris (&-> cache double-tri-table))
+    (add edges edge header)                      (s.w start (&-> cache double-edge-list))
+    (s.w edges (&-> cache double-edge-table))    (m edge edges)
+    (add.w boundary r0 #xff)
+
+    (label edge-loop)
+    (add left left -1)                           (set! face0 (-> edge tri-1))
+    (nop)                                        (set! face1 (-> edge tri-0))
+    (b (= face0 boundary) boundary-edge)         (m other r0)
+    (sl.l face1 face1 2)                         (sl.l face0 face0 2)
+    (add face1 face1 tris)                       (add face0 face0 tris)
+    (nop)                                        (l.bu face1 face1 (offset-of shadow-tri faces))
+    (nop)                                        (l.bu face0 face0 (offset-of shadow-tri faces))
+    (b (= face1 face0) next)                     (nop)
+    (slt.ul face1 face1 1)                       (nop)
+    (slt.ul face0 r0 face0)                      (nop)
+    (nop)                                        (set! (-> dst 0 keep-order) face1)
+    (sub face1 edge edges)                       (set! (-> dst 1 keep-order) face0)
+    (nop)                                        (set! (-> dst 0 edge-offset) face1)
+    (nop)                                        (set! (-> dst 1 edge-offset) face1)
+    (b next)                                     (add dst dst (* 2 (size-of shadow-wall)))
+
+    (label boundary-edge)
+    (sl.l face0 face1 2)                         (nop)
+    (add face0 face0 tris)                       (nop)
+    (nop)                                        (l.bu face0 face0 (offset-of shadow-tri faces))
+    (nop)                                        (nop)
+    (nop)                                        (slt.ul face0 face0 1)
+    (sub face1 edge edges)                       (set! (-> dst 0 keep-order) face0)
+    (set! (-> dst 0 edge-offset) face1)          (add dst dst (size-of shadow-wall))
+
+    (label next)
+    (b.nz left edge-loop)                        (add edge edge (size-of shadow-edge))
+
+    (label done)
+    (sub edges dst start)                        (sr.l edges edges 2)
+    (set! (-> cache num-double-edges) edges)     (s.w dst (&-> cache dcache-top))
+    (none)))
+
+;; An UNPACK command stores NUM in bits 16..23 of its VIF word.
+(defconstant VIF1_NUM_BYTE (+ (offset-of dma-packet vif1) 2))
+
+;; Upload the two arrays at fixed VU1 addresses. Each vertex occupies
+;; one quadword. Only the first UNPACK waits for the previous VU1 draw.
+;;   for (src, addr) in [(vertices, VERTS), (duals, DUAL_VERTS)]:
+;;     emit CNT(num-verts), UNPACK V4-32(addr, num-verts)
+;;     copy four vertices at a time, then copy the remainder individually
+(defun shadow-add-verts ((geo shadow-header) (work shadow-dcache) (out pointer))
+  "Append the skinned and projected vertices to the VIF1 chain."
+  (rlet ((header :reg a0 :type shadow-header) (state :reg v1 :type shadow-data) (bytes :reg v1)
+         (count :reg a0) (cache :reg a1 :type shadow-dcache) (dual-base :reg a1) (dst :reg a2)
+         (src :reg a3 :type uint128) (left :reg a4) (cursor :reg a5) (data :reg a6) (block :reg a7)
+         (q0 :reg t0) (q1 :reg t1) (q2 :reg t2))
+    (m dst out)
+    (m cache work)
+    (m header geo)
+    (m state *shadow-data*)
+    (or.l state state r0)
+    (l.h count (&-> header num-verts))
+    (add.w left r0 SHADOW_VU1_VERTS)
+    (set! src (-> state dma-unpack-template quad))
+    (nop)
+    (s.q src dst)
+    (s.h count dst (offset-of dma-packet dma))
+    (s.b count dst VIF1_NUM_BYTE)
+    (s.h left dst (offset-of dma-packet vif1))
+    (add dst dst (size-of dma-packet))
+    (l.w data (&-> cache vtx-table))
+    (sl.w bytes count 4)
+    (m cursor dst)
+    (m left count)
+    (add block left -4)
+    (or.l cursor cursor r0)
+    (b.lt block 0 points-tail)
+    (or.l data data r0)
+
+    (label copy-points)
+    (nop)
+    (l.q q2 data)
+    (nop)
+    (l.q block data 16)
+    (add left left -4)
+    (l.q q0 data 32)
+    (add cursor cursor 64)
+    (l.q q1 data 48)
+    (add data data 64)
+    (s.q q2 cursor -64)
+    (add q2 left -4)
+    (s.q block cursor -48)
+    (nop)
+    (s.q q0 cursor -32)
+    (b.ge q2 0 copy-points)
+    (s.q q1 cursor -16)
+
+    ;; The branch delay slot reads one quadword past the last vertex.
+    (label points-tail)
+    (b.z left points-done)
+    (l.q block data)
+    (add data data 16)
+    (add cursor cursor 16)
+    (add left left -1)
+    (s.q block cursor -16)
+    (b.z left points-done)
+    (l.q block data)
+    (add data data 16)
+    (add cursor cursor 16)
+    (add left left -1)
+    (s.q block cursor -16)
+    (b.z left points-done)
+    (l.q block data)
+    (add data data 16)
+    (add cursor cursor 16)
+    (add left left -1)
+    (s.q block cursor -16)
+    (b.z left points-done)
+    (l.q block data)
+    (add data data 16)
+    (add cursor cursor 16)
+    (add left left -1)
+    (s.q block cursor -16)
+
+    (label points-done)
+    (m left r0)
+    (add dst dst bytes)
+
+    ;; The projected array follows the skinned vertices. Clear FLUSHA.
+    (add.w left r0 SHADOW_VU1_DUAL_VERTS)
+    (s.q src dst)
+    (s.h count dst (offset-of dma-packet dma))
+    (s.b count dst VIF1_NUM_BYTE)
+    (s.w r0 dst (offset-of dma-packet vif0))
+    (s.h left dst (offset-of dma-packet vif1))
+    (l.w src (&-> cache ptr-dual-verts))
+    (add dual-base dst (size-of dma-packet))
+    (m dst dual-base)
+    (nop)
+    (add left count -4)
+    (or.l dst dst r0)
+    (b.lt left 0 duals-tail)
+    (or.l src src r0)
+
+    (label copy-duals)
+    (nop)
+    (l.q block src)
+    (nop)
+    (l.q left src 16)
+    (add count count -4)
+    (l.q cursor src 32)
+    (add dst dst 64)
+    (l.q data src 48)
+    (add src src 64)
+    (s.q block dst -64)
+    (add block count -4)
+    (s.q left dst -48)
+    (nop)
+    (s.q cursor dst -32)
+    (b.ge block 0 copy-duals)
+    (s.q data dst -16)
+
+    (label duals-tail)
+    (b.z count done)
+    (l.q left src)
+    (add src src 16)
+    (add dst dst 16)
+    (add count count -1)
+    (s.q left dst -16)
+    (b.z count done)
+    (l.q left src)
+    (add src src 16)
+    (add dst dst 16)
+    (add count count -1)
+    (s.q left dst -16)
+    (b.z count done)
+    (l.q left src)
+    (add src src 16)
+    (add dst dst 16)
+    (add count count -1)
+    (s.q left dst -16)
+    (b.z count done)
+    (l.q left src)
+    (add src src 16)
+    (add dst dst 16)
+    (add count count -1)
+    (s.q left dst -16)
+
+    (label done)
+    (m count r0)
+    (the pointer (+ dual-base bytes))))
+
+;; Triangles and walls use the same packet format. Each record is four
+;; bytes. UNPACK V4-8 expands each byte into a separate lane on VU1.
+;;   words = align(1 + count, 4)
+;;   emit CNT(words / 4 + 1), UNPACK V4-8(addr, words)
+;;   emit count, records, zero padding
+;;   emit MSCALF(entry) in the last quadword
+;;
+;; The first add occupies the delay slot of the empty-list check.
+;; MATCH: The list builders read the unsigned counts with LW. The
+;; inspector reads the same fields with LWU.
+(defmacro shadow-list-header (addr dst count state words qwc tag)
+  `(begin
+     (add ,words ,count 1)
+     (add ,words ,words 3)
+     (sr.l ,qwc ,words 2)
+     (sl.l ,words ,qwc 2)
+     (add ,qwc ,qwc 1)
+     (l.l ,tag ,state (offset-of shadow-data dma-cnt))
+     (add ,qwc ,tag ,qwc)
+     (l.w ,state ,state (offset-of shadow-data vif-unpack-v4-8))
+     (s.l ,qwc ,dst)
+     (add.w ,qwc r0 (new 'static 'vif-unpack-imm :addr ,addr :usn 1))
+     (s.w r0 ,dst (offset-of dma-packet vif0))
+     (s.w ,state ,dst (offset-of dma-packet vif1))
+     (s.b ,words ,dst VIF1_NUM_BYTE)))
+
+(defmacro shadow-list-end (entry dst end cmd)
+  `(begin
+     (lui ,cmd (ash (vif-tag-type mscalf) 8))
+     (or.l ,cmd ,cmd (shadow-vu1-entry ,entry))
+     (s.q r0 ,end)
+     (s.w ,cmd ,end (offset-of dma-packet vif1))
+     (add ,dst ,end (size-of qword))))
+
+;; The single-sided list contains pointers to just the facing triangles.
+;;   for tri in single-tri-list:
+;;     emit *tri as [index0, index1, index2, faces]
+(defun shadow-add-facing-single-tris ((geo shadow-header) (work shadow-dcache) (out pointer))
+  "Send the facing triangles to VU1 to draw both caps."
+  (rlet ((left :reg v1) (list :reg a0) (cache :reg a1 :type shadow-dcache) (end :reg a1)
+         (dst :reg a2) (state :reg a3) (tri :reg a3) (qwc :reg a4) (tag :reg a5))
+    (m dst out)
+    (m cache work)
+    (m list geo)
+    (m left *shadow-data*)
+    (m state left)
+    (l.w left (&-> cache num-facing-single-tris))
+    (l.w list (&-> cache single-tri-list))
+    (b.z left done)
+    (shadow-list-header SHADOW_VU1_TRI_LIST dst left state end qwc tag)
+    (sl.l end end 2)
+    (s.h qwc dst (offset-of dma-packet vif1))
+    (add dst dst (size-of dma-packet))
+    (add end dst end)
+    (s.q r0 end -16)
+    (s.w left dst)
+    (add dst dst 4)
+
+    (label copy)
+    (l.w tri list)
+    (add list list 4)
+    (l.w tri tri)
+    (add left left -1)
+    (s.w tri dst)
+    (add dst dst 4)
+    (b.gt left 0 copy)
+    (nop)
+
+    (m left end)
+    (shadow-list-end single-caps dst left list)
+
+    (label done)
+    (the pointer dst)))
+
+;; The two wall lists differ only in which edge table they index.
+;;   for wall in list:
+;;     edge = table + wall.edge-offset
+;;     emit [edge.ind-0, edge.ind-1, wall.keep-order, 0]
+;; VU1 joins these endpoints to their duals in the requested winding.
+(defmacro define-shadow-edge-upload (name count-field list-field table-field)
+  `(defun ,name ((geo shadow-header) (work shadow-dcache) (out pointer))
+     "Send the silhouette edges to VU1 to draw the sides of the volume."
+     (rlet ((left :reg v1) (list :reg a0 :type shadow-wall)
+            (cache :reg a1 :type shadow-dcache) (table :reg a1) (dst :reg a2)
+            (state :reg a3) (words :reg a4) (qwc :reg a5) (tag :reg a6))
+       (m dst out)
+       (m cache work)
+       (m list geo)
+       (m left *shadow-data*)
+       (m state left)
+       (l.w left (&-> cache ,count-field))
+       (l.w list (&-> cache ,list-field))
+       (l.w table (&-> cache ,table-field))
+       (b.z left done)
+       (shadow-list-header SHADOW_VU1_EDGE_LIST dst left state words qwc tag)
+       (sl.l state words 2)
+       (s.h qwc dst (offset-of dma-packet vif1))
+       (add words dst (size-of dma-packet))
+       (add dst words state)
+       (s.q r0 dst -16)
+       (s.w left words)
+       (add state words 4)
+
+       (rlet ((cursor :reg a3) (order :reg a4) (edge :reg a5))
+         (label copy)
+         (set! edge (-> list edge-offset))
+         (set! order (-> list keep-order))
+         (add list list (size-of shadow-wall))
+         (add edge edge table)
+         (l.hu edge edge)
+         (s.h order cursor 2)
+         (s.h edge cursor)
+         (add left left -1)
+         (add cursor cursor 4)
+         (b.gt left 0 copy)
+         (nop))
+
+       (m left dst)
+       (shadow-list-end walls dst left list)
+
+       (label done)
+       (the pointer dst))))
+
+(define-shadow-edge-upload shadow-add-single-edges
+  num-single-edges single-edge-list single-edge-table)
+
+;; Every double-sided triangle contributes to both caps. The facing byte
+;; selects the winding, so the table can be copied in mesh order.
+;;   for tri in double-tri-table:
+;;     emit [tri.ind-0, tri.ind-1, tri.ind-2, tri.faces]
+(defun shadow-add-double-tris ((geo shadow-header) (work shadow-dcache) (out pointer))
+  "Send all double-sided triangles to VU1."
+  (rlet ((header :reg a0 :type shadow-header) (left :reg v1) (list :reg a0)
+         (cache :reg a1 :type shadow-dcache) (end :reg a1) (dst :reg a2) (state :reg a3)
+         (tri :reg a3) (qwc :reg a4) (tag :reg a5))
+    (m dst out)
+    (m cache work)
+    (m header geo)
+    (m left *shadow-data*)
+    (m state left)
+    (l.h left (&-> header num-double-tris))
+    (l.w list (&-> cache double-tri-table))
+    (b.z left done)
+    (shadow-list-header SHADOW_VU1_TRI_LIST dst left state end qwc tag)
+    (sl.l end end 2)
+    (s.h qwc dst (offset-of dma-packet vif1))
+    (add dst dst (size-of dma-packet))
+    (add end dst end)
+    (s.q r0 end -16)
+    (s.w left dst)
+    (add dst dst 4)
+
+    (label copy)
+    (l.w tri list)
+    (add list list (size-of shadow-tri))
+    (add left left -1)
+    (s.w tri dst)
+    (add dst dst (size-of shadow-tri))
+    (b.gt left 0 copy)
+    (nop)
+
+    (m left end)
+    (shadow-list-end double-caps dst left list)
+
+    (label done)
+    (the pointer dst)))
+
+(define-shadow-edge-upload shadow-add-double-edges
+  num-double-edges double-edge-list double-edge-table)
+
+(defconstant SHADOW_INPUT (offset-of terrain-context work foreground shadow-work inbuf 0))
+(defconstant SHADOW_SETTINGS (+ SHADOW_INPUT (size-of dma-packet)))
+(defconstant SHADOW_GEO (+ SHADOW_SETTINGS (size-of shadow-settings) (size-of dma-packet)))
+
+(defmacro shadow-copy-plane (dst src height)
+  `(begin
+     (set! (-> ,dst x) (-> ,src x))
+     (set! (-> ,dst y) (-> ,src y))
+     (set! (-> ,dst z) (-> ,src z))
+     (set! (-> ,dst w) (- (-> ,src d) ,height))))
+
+;; A run links the DMA chains built by draw-bones-shadow. Each transfer
+;; overwrites the previous mesh, so copy all its output before starting
+;; the next transfer.
+;;   for each mesh in the run:
+;;     gather settings, vertices, topology and joint matrices in scratchpad
+;;     skin vertices and project them onto the bottom plane
+;;     clip each original/projected pair against the near and top planes
+;;     classify triangles and collect the silhouette edges
+;;     send both vertex arrays, the cap triangles and the walls to VU1
+(defun shadow-execute ((first dma-packet) (dest pointer))
+  "Append the shadow volumes for one run to the VIF1 stream."
+  (let ((out dest)
+        (chain first)
+        (count 0) ;; MATCH: Initialized but never read.
+        (waits (the (pointer int32) (&+ (the pointer SPR_BASE)
+                                        (offset-of terrain-context work foreground shadow-work data waits)))))
+    (while (nonzero? chain)
+      ;; TTE copies each DMA tag into scratchpad ahead of its payload.
+      (let ((bank SPR_TO_BANK)
+            (dest SHADOW_INPUT))
+        (dma-sync-fast bank)
+        (flush-cache 0)
+        (dma-sync-with-count bank waits)
+        (set! (-> bank sadr) dest)
+        (set! (-> bank tadr) (the uint chain))
+        (set! (-> bank qwc) 0)
+        (dma-start bank (new 'static 'dma-chcr :mod 1 :tte 1 :str 1))
+        (dma-sync-with-count bank waits))
+      (lui at (ash SPR_BASE -16))
+      (let ((geo (the shadow-header SHADOW_GEO)))
+        (&+! geo at)
+        (let ((work (the shadow-dcache *gsf-buffer*))
+              (settings (the shadow-settings (+ at SHADOW_SETTINGS))))
+          (nop) ;; MATCH: Gap after the scratchpad address calculation.
+          ;; MATCH: The branch around the shadow is present but never taken.
+          (when #t
+            (if (logtest? (-> settings flags) (shadow-flags world-space-planes))
+                (begin
+                  (set! (-> work plane quad) (-> settings bot-plane quad))
+                  (set! (-> work top-plane quad) (-> settings top-plane quad)))
+                (begin
+                  (shadow-copy-plane (-> work plane) (-> settings bot-plane) (-> settings orig y))
+                  (shadow-copy-plane (-> work top-plane) (-> settings top-plane) (-> settings orig y))))
+            ;; The locus is the common point on all the projection lines.
+            ;; A distant locus makes the projection nearly parallel.
+            (set! (-> work center x)
+                  (+ (-> settings orig x) (* (-> settings shadow-dir x) (-> settings dist-to-locus))))
+            (set! (-> work center y)
+                  (+ (-> settings orig y) (* (-> settings shadow-dir y) (-> settings dist-to-locus))))
+            (set! (-> work center z)
+                  (+ (-> settings orig z) (* (-> settings shadow-dir z) (-> settings dist-to-locus))))
+            (set! (-> work center w) 1.0)
+            (set! (-> work light-dir quad) (-> settings shadow-dir quad))
+            (set! (-> work near-plane x) 0.0)
+            (set! (-> work near-plane y) 0.0)
+            (set! (-> work near-plane z) 1.0)
+            (set! (-> work near-plane w) (* -2.0 (-> *math-camera* d)))
+            (set! (-> work dcache-top) (the pointer (-> work data)))
+
+            (shadow-xform-verts geo work)
+            (shadow-init-vars geo work)
+            (shadow-calc-dual-verts geo work)
+            (shadow-scissor-edges geo work)
+            (when (logtest? (-> settings flags) (shadow-flags scissor-top))
+              (shadow-scissor-top geo work))
+
+            (shadow-find-facing-single-tris geo work)
+            (shadow-find-single-edges geo work)
+            (shadow-find-facing-double-tris geo work)
+            (shadow-find-double-edges geo work)
+
+            (set! out (shadow-add-verts geo work out))
+            (set! out (shadow-add-facing-single-tris geo work out))
+            (set! out (shadow-add-single-edges geo work out))
+            (set! out (shadow-add-double-tris geo work out))
+            (set! out (shadow-add-double-edges geo work out)))
+          (l.w chain at (+ SHADOW_INPUT (offset-of generic-merc-tag next-ptr))))))
+    out))
+
+(defun shadow-vu0-upload ()
+  "Send the triangle classification program to VU0."
+  (let ((buf *vu0-dma-list*))
+    (dma-buffer-reset buf)
+    (dma-buffer-add-vu-function buf shadow-vu0-block 0)
+    (dma-buffer-add-uint64 buf
+      (new 'static 'dma-tag :id (dma-tag-id end))
+      0)
+    (sync.l)
+    (dma-buffer-send-chain VIF0_DMA_BANK buf)
+    (none)))
+
+(defun shadow-execute-all ((dma-buf dma-buffer) (queue shadow-queue))
+  "Draw the queued runs between the alpha clear and the final darkening pass."
+  (add-ee-profile-frame 'draw :r #x40 :b #x40)
+  (when (logtest? (vu1-user shadow) *vu1-enable-user*)
+    (when (> (-> queue cur-run) (the uint 0))
+      (let ((has-shadow? #f))
+        (dotimes (i (the int (-> queue cur-run)))
+          (if (nonzero? (-> queue run i first))
+              (set! has-shadow? #t)))
+        (when has-shadow?
+          (shadow-vu0-upload)
+          (with-dma-buffer-add-bucket ((global-buf (-> (calc-frame *display*) global-buf))
+                                       (vu1-bucket shadow))
+            (shadow-vu1-init-buffer global-buf)
+            (flush-cache 0)
+            (let ((workspace (the shadow-dcache *gsf-buffer*)))
+              (set! (-> workspace stats num-single-tris) 0)
+              (set! (-> workspace stats num-double-tris) 0)
+              (set! (-> workspace stats num-single-edges) 0)
+              (set! (-> workspace stats num-double-edges) 0))
+            (shadow-dma-init global-buf)
+            (dotimes (i (the int (-> queue cur-run)))
+              (let ((run (-> queue run i)))
+                (if (nonzero? (-> run first))
+                    (set! (-> global-buf base)
+                          (shadow-execute (-> run first) (-> global-buf base))))))
+            (shadow-dma-end global-buf))))
+      ;; MATCH: The statistics printout is disabled in this build.
+      (when #f
+        (let ((workspace (the shadow-dcache *gsf-buffer*)))
+          (format *stdcon* "#single tris : ~4d~%" (-> workspace stats num-single-tris))
+          (format *stdcon* "#double tris : ~4d~%" (-> workspace stats num-double-tris))
+          (format *stdcon* "#single edges: ~4d~%" (-> workspace stats num-single-edges))
+          (format *stdcon* "#double edges: ~4d~%" (-> workspace stats num-double-edges))))))
+  (add-ee-profile-frame 'draw :r #x40 :g #x42 :b #xe0)
+  (none))

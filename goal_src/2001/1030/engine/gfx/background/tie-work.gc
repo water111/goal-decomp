@@ -1,0 +1,128 @@
+;; The instance pass uploads matrices and colors. The prototype pass uploads
+;; each mesh once for the instances that reference it.
+
+(define *instance-tie-work*
+  (new 'static 'instance-tie-work
+    :wind-const (new 'static 'vector :x 0.5 :y 100.0 :z 0.0166 :w -1.0)
+    :constant (new 'static 'vector :x (meters 1) :y 128.0)
+    :far-morph (new 'static 'vector :x 1.0 :w 256.0)
+    :upload-color-0
+      (new 'static 'dma-packet
+        :dma (new 'static 'dma-tag :qwc TIE_MATRIX_QWC :id (dma-tag-id ref))
+        :vif1 (new 'static 'vif-tag :cmd (vif-tag-type unpack-v4-32)
+                   :imm (new 'static 'vif-unpack-imm :addr TIE_BANK_A :flg 1)
+                   :num TIE_MATRIX_QWC))
+    :upload-color-1
+      (new 'static 'dma-packet
+        :dma (new 'static 'dma-tag :id (dma-tag-id ref))
+        :vif0 (new 'static 'vif-tag :cmd (vif-tag-type stmod))
+        :vif1 (new 'static 'vif-tag :cmd (vif-tag-type unpack-v4-8)
+                   :imm (new 'static 'vif-unpack-imm :addr (+ TIE_BANK_A TIE_MATRIX_QWC) :flg 1 :usn 1)))
+    :upload-color-2
+      (new 'static 'dma-packet
+        :dma (new 'static 'dma-tag :id (dma-tag-id next))
+        :vif0 (new 'static 'vif-tag :cmd (vif-tag-type stmod)))
+    :upload-color-ret
+      (new 'static 'dma-packet
+        :dma (new 'static 'dma-tag :id (dma-tag-id ret))
+        :vif0 (new 'static 'vif-tag :cmd (vif-tag-type stmod)))
+    :generic-color-0
+      (new 'static 'dma-packet
+        :dma (new 'static 'dma-tag :qwc TIE_MATRIX_QWC :id (dma-tag-id ref))
+        :vif0 (new 'static 'vif-tag :imm 3))
+    :generic-color-1
+      (new 'static 'dma-packet
+        :dma (new 'static 'dma-tag :id (dma-tag-id ref)))
+    :generic-color-end
+      (new 'static 'dma-packet
+        :dma (new 'static 'dma-tag :id (dma-tag-id end)))
+    :refl-fade-fac -0.000625
+    :refl-fade-end (meters 100)))
+
+(set! (-> *instance-tie-work* upload-color-2 vif1)
+      (new 'static 'vif-tag :cmd (vif-tag-type mscal) :imm (tie-vu-entry draw)))
+(set! (-> *instance-tie-work* upload-color-ret vif1)
+      (new 'static 'vif-tag :cmd (vif-tag-type mscal) :imm (tie-vu-entry draw)))
+
+(define *prototype-tie-work*
+  (new 'static 'prototype-tie-work
+    :upload-palette-0
+      (new 'static 'dma-packet
+        :dma (new 'static 'dma-tag :id (dma-tag-id cnt))
+        :vif0 (new 'static 'vif-tag :cmd (vif-tag-type flusha)))
+    :upload-palette-1
+      (new 'static 'dma-packet
+        :dma (new 'static 'dma-tag :qwc #x20 :id (dma-tag-id cnt))
+        :vif0 (new 'static 'vif-tag :imm 1 :cmd (vif-tag-type stmod))
+        :vif1 (new 'static 'vif-tag :cmd (vif-tag-type unpack-v4-8)
+                   :imm (new 'static 'vif-unpack-imm :addr TIE_PALETTE :usn 1)
+                   :num TIE_PALETTE_SIZE))
+    :upload-model-0
+      (new 'static 'dma-packet
+        :dma (new 'static 'dma-tag :id (dma-tag-id ref))
+        :vif0 (new 'static 'vif-tag :cmd (vif-tag-type stmod))
+        :vif1 (new 'static 'vif-tag :cmd (vif-tag-type unpack-v4-32)))
+    :upload-model-1
+      (new 'static 'dma-packet
+        :dma (new 'static 'dma-tag :id (dma-tag-id ref))
+        :vif1 (new 'static 'vif-tag :imm (new 'static 'vif-unpack-imm :usn 1)
+                   :cmd (vif-tag-type unpack-v4-8)))
+    :upload-model-2
+      (new 'static 'dma-packet
+        :dma (new 'static 'dma-tag :id (dma-tag-id ref))
+        :vif1 (new 'static 'vif-tag :imm TIE_POINTS :cmd (vif-tag-type unpack-v4-16)))
+    :upload-model-3
+      (new 'static 'dma-packet
+        :dma (new 'static 'dma-tag :id (dma-tag-id call)))
+    :upload-model-near-0
+      (new 'static 'dma-packet
+        :dma (new 'static 'dma-tag :id (dma-tag-id ref))
+        :vif0 (new 'static 'vif-tag :cmd (vif-tag-type stmod))
+        :vif1 (new 'static 'vif-tag :cmd (vif-tag-type unpack-v4-32)))
+    :upload-model-near-1
+      (new 'static 'dma-packet
+        :dma (new 'static 'dma-tag :id (dma-tag-id ref))
+        :vif1 (new 'static 'vif-tag :imm (new 'static 'vif-unpack-imm :usn 1)
+                   :cmd (vif-tag-type unpack-v4-8)))
+    :upload-model-near-2
+      (new 'static 'dma-packet
+        :dma (new 'static 'dma-tag :id (dma-tag-id ref))
+        :vif1 (new 'static 'vif-tag :imm TIE_NEAR_DELTAS :cmd (vif-tag-type unpack-v4-8)))
+    :upload-model-near-3
+      (new 'static 'dma-packet
+        :dma (new 'static 'dma-tag :id (dma-tag-id ref))
+        :vif1 (new 'static 'vif-tag :imm TIE_POINTS :cmd (vif-tag-type unpack-v4-16)))
+    :upload-model-near-4
+      (new 'static 'dma-packet
+        :dma (new 'static 'dma-tag :id (dma-tag-id call)))
+    :generic-envmap-shader
+      (new 'static 'dma-packet
+        :dma (new 'static 'dma-tag :qwc 5 :id (dma-tag-id ref))
+        :vif0 (new 'static 'vif-tag :imm 1))
+    :generic-palette
+      (new 'static 'dma-packet
+        :dma (new 'static 'dma-tag :qwc #x20 :id (dma-tag-id cnt))
+        :vif0 (new 'static 'vif-tag :imm 1))
+    :generic-model-0
+      (new 'static 'dma-packet
+        :dma (new 'static 'dma-tag :id (dma-tag-id ref))
+        :vif0 (new 'static 'vif-tag :imm 2))
+    :generic-model-1
+      (new 'static 'dma-packet
+        :dma (new 'static 'dma-tag :id (dma-tag-id ref)))
+    :generic-model-2
+      (new 'static 'dma-packet
+        :dma (new 'static 'dma-tag :id (dma-tag-id ref)))
+    :generic-model-next
+      (new 'static 'dma-packet
+        :dma (new 'static 'dma-tag :id (dma-tag-id next)))
+    :clamp #x8000ff00ff00ff))
+
+(set! (-> *prototype-tie-work* upload-model-1 vif0)
+      (new 'static 'vif-tag :cmd (vif-tag-type mscal) :imm (tie-vu-entry end)))
+(set! (-> *prototype-tie-work* upload-model-3 vif0)
+      (new 'static 'vif-tag :cmd (vif-tag-type mscal) :imm (tie-vu-entry init)))
+(set! (-> *prototype-tie-work* upload-model-near-1 vif0)
+      (new 'static 'vif-tag :cmd (vif-tag-type mscal) :imm (tie-vu-entry end)))
+(set! (-> *prototype-tie-work* upload-model-near-4 vif0)
+      (new 'static 'vif-tag :cmd (vif-tag-type mscal) :imm (tie-vu-entry init)))

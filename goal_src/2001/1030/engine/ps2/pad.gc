@@ -226,5 +226,5 @@
 (defmacro cpad-clear! (index &rest buttons)
   "Clear these buttons for the rest of this frame."
   `(begin
-     (set! (cpad-hold ,index) (logand (cpad-hold ,index) (lognot (pad-buttons ,@buttons))))
-     (set! (cpad-pressed ,index) (logand (cpad-pressed ,index) (lognot (pad-buttons ,@buttons))))))
+     (logclear! (cpad-hold ,index) (pad-buttons ,@buttons))
+     (logclear! (cpad-pressed ,index) (pad-buttons ,@buttons))))

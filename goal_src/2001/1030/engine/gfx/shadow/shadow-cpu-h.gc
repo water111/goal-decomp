@@ -40,8 +40,8 @@
     (defmethod set-bottom-plane ((this _type_) (y float)) none)
     (defmethod initialize! ((this _type_) (bottom float) (top float) (distance float)) none)
     (defmethod update-direction-from-time-of-day ((this _type_)) none)
-    (defmethod collide-to-find-planes ((this _type_) (pos vector) (radius float)
-                                       (bottom float) (top float)) none)))
+    (defmethod collide-to-find-planes ((this _type_) (origin vector) (bottom float)
+                                       (top float) (length float)) none)))
 
 (defmethod enable! ((this shadow-control))
   (declare (inline))
@@ -68,7 +68,7 @@
 (deftype shadow-data (structure)
   ((texoffset           vector :inline #t)
    (texscale            vector :inline #t)
-   (clrs                vector 2 :inline #t)
+   (clrs                vector4w 2 :inline #t)
    (dma-unpack-template dma-packet :inline #t)
    (dma-cnt             dma-tag)
    (vif-nop             vif-tag)
@@ -197,5 +197,5 @@
 (define *shadow-object* #f)
 (define *shadow-debug* #f)
 
-(defun-extern shadow-dma-init ((dma-buf dma-buffer)) none)
-(defun-extern shadow-dma-end ((dma-buf dma-buffer)) none)
+(defun-extern shadow-dma-init ((dma-buf dma-buffer)) dma-buffer)
+(defun-extern shadow-dma-end ((dma-buf dma-buffer)) dma-buffer)

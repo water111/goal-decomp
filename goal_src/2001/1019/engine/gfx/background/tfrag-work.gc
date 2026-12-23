@@ -1,0 +1,24 @@
+;; The four REF tags point into the contiguous ranges described in tfrag-h.
+(defmacro tfrag-ref ()
+  '(new 'static 'dma-packet
+     :dma (new 'static 'dma-tag :id (dma-tag-id ref))
+     :vif0 VIF_STCYCL_4_4))
+
+(define *tfrag-work*
+  (new 'static 'tfrag-work
+    :base-tmpl (tfrag-ref)
+    :level-0-tmpl (tfrag-ref)
+    :common-tmpl (tfrag-ref)
+    :level-1-tmpl (tfrag-ref)
+    :color-tmpl (new 'static 'dma-packet
+                  :dma (new 'static 'dma-tag :id (dma-tag-id cnt))
+                  :vif0 (new 'static 'vif-tag :cmd (vif-tag-type stcycl)
+                          :imm (new 'static 'vif-stcycl-imm :cl 2 :wl 1))
+                  :vif1 (new 'static 'vif-tag :imm #xc000 :cmd (vif-tag-type unpack-v4-8)))
+    :max-dist (new 'static 'vector :z BACKGROUND_FAR)))
+
+;; The EE adds four color offsets to the palette base in parallel.
+(set! (-> *tfrag-work* color-ptr x) (the int (tfrag-colors)))
+(set! (-> *tfrag-work* color-ptr y) (the int (tfrag-colors)))
+(set! (-> *tfrag-work* color-ptr z) (the int (tfrag-colors)))
+(set! (-> *tfrag-work* color-ptr w) (the int (tfrag-colors)))

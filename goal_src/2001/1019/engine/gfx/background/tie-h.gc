@@ -148,6 +148,11 @@
    (frag-count      uint8 4))
   (:documentation "Double-buffered palettes and output packets for TIE prototypes."))
 
+(define-extern *instance-tie-work* instance-tie-work)
+(defun-extern tie-near-make-perspective-matrix ((mat matrix)) matrix)
+(defun-extern draw-drawable-tree-instance-tie
+  ((tree drawable-tree-instance-tie) (lev level)) none)
+
 (define *instance-tie-work-copy* (the-as instance-tie-work #f))
 
 (none)

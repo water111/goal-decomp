@@ -109,3 +109,10 @@
 (define *time-of-day-context* (new 'static 'time-of-day-context))
 
 (defun-extern update-time-of-day ((context time-of-day-context)) none)
+
+(define-extern *time-of-day-proc* (pointer time-of-day-proc))
+
+(defun-extern time-of-day-interp-colors
+  ((dst (pointer rgba)) (pal time-of-day-palette) (mood mood-context)) none)
+(defun-extern time-of-day-interp-colors-scratch
+  ((dst (pointer rgba)) (pal time-of-day-palette) (mood mood-context)) none)

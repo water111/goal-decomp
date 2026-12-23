@@ -88,3 +88,10 @@
     (defmethod new ((allocation symbol) (type-to-make type) (group0-length int) (group1-length int)
                     (is-3d? symbol) (sprite-memory pointer)
                     (adgif-memory (inline-array adgif-shader))) _type_)))
+
+(define-extern *sp-particle-system-2d* sparticle-system)
+(define-extern *sp-particle-system-3d* sparticle-system)
+(defun-extern sp-get-particle ((sys sparticle-system) (group int) (binding sparticle-launch-state))
+  sparticle-cpuinfo)
+
+(defun-extern kill-all-particles-with-key ((key sparticle-launch-control)) none)

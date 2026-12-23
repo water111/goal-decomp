@@ -17,8 +17,11 @@
   (:inspector #f)
   (:documentation "Nodes at one depth in the tree."))
 
+;; One input visibility word per DMA bank.
+(defconstant DRAW_NODES_PER_BANK 32)
+
 (deftype draw-node-dma (structure)
-  ((banka draw-node 32 :inline #t)
-   (bankb draw-node 32 :inline #t))
+  ((banka draw-node DRAW_NODES_PER_BANK :inline #t)
+   (bankb draw-node DRAW_NODES_PER_BANK :inline #t))
   (:documentation
    "scratch storage for draw-node. DMA copies to one bank while the other is processed."))

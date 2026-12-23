@@ -1,0 +1,281 @@
+(defun edge-debug-lines ((edge-lists (array vector-array)))
+  "Draw the selected edge lists as pairs of white, translucent, depth-independent debug lines.
+   *display-strip-lines* selects lists by bit position."
+  (when (!= edge-lists 0)
+    (dotimes (i (-> edge-lists length))
+      (when (logtest? *display-strip-lines* (ash 1 i))
+        (let ((edges (-> edge-lists i)))
+          (dotimes (edge-index (/ (-> edges length) 2))
+            (add-debug-line #t
+                            (vu1-bucket debug-no-zbuf)
+                            (-> edges data (* edge-index 2))
+                            (-> edges data (+ (* edge-index 2) 1))
+                            (static-rgba #xff #xff #xff #x80))))))))
+
+(defmacro finish-tfrag-perf-read-first! (stat wait-to-spr wait-from-spr)
+  `(begin
+    (read! ,stat)
+    (update-wait-stats ,stat (the uint 0) ,wait-to-spr ,wait-from-spr)))
+
+(defmacro finish-tfrag-perf-wait-first! (stat wait-to-spr wait-from-spr)
+  `(begin
+    (update-wait-stats ,stat (the uint 0) ,wait-to-spr ,wait-from-spr)
+    (read! ,stat)))
+
+(defmacro define-tfrag-tree-draw (name tree-type fragment-array-type renderer-mask
+                                       far-bucket-0 far-bucket-1 near-bucket-0 near-bucket-1
+                                       test alpha-blend far-perf-finish docstring account?)
+  `(defun ,name ((tree ,tree-type))
+     ,docstring
+     (when (logtest? *vu1-enable-user* (vu1-user ,renderer-mask))
+       (let ((last-array-index (+ (-> tree length) -1)))
+         (when (!= last-array-index 0)
+           ;; Cull from the root down. Skip the children of hidden nodes.
+           (dotimes (depth-index last-array-index)
+             (let* ((parent-array (-> tree arrays depth-index))
+                    (child-array (-> tree arrays (+ depth-index 1)))
+                    (parent-vis-byte-index (/ (-> (the drawable-inline-array-node parent-array) data 0 id) 8))
+                    (child-vis-byte-index (/ (-> (the drawable-inline-array-node child-array) data 0 id) 8))
+                    (parent-visibility (&-> *terrain-spr* work background vis-list parent-vis-byte-index))
+                    (child-visibility (&-> *terrain-spr* work background vis-list child-vis-byte-index)))
+               (draw-node-cull child-visibility
+                               parent-visibility
+                               (-> (the drawable-inline-array-node parent-array) data)
+                               (-> (the drawable-inline-array-node parent-array) length)))))
+         (let* ((fragment-array (the ,fragment-array-type (-> tree arrays last-array-index)))
+                (fragments (-> fragment-array data))
+                (fragment-count (-> fragment-array length)))
+           (let ((visibility-bits (&-> *terrain-spr* work background vis-list (/ (-> fragments 0 id) 8))))
+             (declare (stack-reg))
+             (,(if account? 'with-dma-mem-usage 'begin) ,@(if account? '(tfragment) '())
+                   (with-dma-buffer-add-bucket ((far-dma-buf (-> (calc-frame *display*) global-buf))
+                                                (if (zero? (-> *terrain-spr* bsp lev-index))
+                                                    (vu1-bucket ,far-bucket-0)
+                                                    (vu1-bucket ,far-bucket-1)))
+                     (set! (-> *tfrag-work* wait-to-spr) (the uint 0))
+                     (set! (-> *tfrag-work* wait-from-spr) (the uint 0))
+                     (tfrag-init-buffer far-dma-buf ,test ,alpha-blend)
+                     (reset! (-> *perf-stats* data (perf-stat-bucket tfrag)))
+                     (draw-inline-array-tfrag visibility-bits (the (pointer tfragment) fragments) fragment-count far-dma-buf)
+                     (,far-perf-finish (-> *perf-stats* data (perf-stat-bucket tfrag)) (-> *tfrag-work* wait-to-spr) (-> *tfrag-work* wait-from-spr))
+                     (tfrag-end-buffer far-dma-buf))
+                   ;; near (clipping) drawing
+                   (with-dma-buffer-add-bucket ((near-dma-buf (-> (calc-frame *display*) global-buf))
+                                                (if (zero? (-> *terrain-spr* bsp lev-index))
+                                                    (vu1-bucket ,near-bucket-0)
+                                                    (vu1-bucket ,near-bucket-1)))
+                     (set! (-> *tfrag-work* near-wait-to-spr) (the uint 0))
+                     (set! (-> *tfrag-work* near-wait-from-spr) (the uint 0))
+                     (tfrag-near-init-buffer near-dma-buf ,test ,alpha-blend)
+                     (reset! (-> *perf-stats* data (perf-stat-bucket tfrag-near)))
+                     (draw-inline-array-tfrag-near visibility-bits (the (pointer tfragment) fragments) fragment-count near-dma-buf)
+                     (finish-tfrag-perf-read-first! (-> *perf-stats* data (perf-stat-bucket tfrag-near))
+                                                    (-> *tfrag-work* near-wait-to-spr)
+                                                    (-> *tfrag-work* near-wait-from-spr))
+                     (tfrag-near-end-buffer near-dma-buf)))))))
+     tree))
+
+(define-tfrag-tree-draw draw-drawable-tree-tfrag
+                        drawable-tree-tfrag
+                        drawable-inline-array-tfrag
+                        tfrag
+                        tfrag-0
+                        tfrag-1
+                        tfrag-near-0
+                        tfrag-near-1
+                        *gs-atest-cutout*
+                        0
+                        finish-tfrag-perf-read-first!
+                        "Cull the tree and submit the near and far opaque passes."
+                        #t)
+
+(define-tfrag-tree-draw draw-drawable-tree-trans-tfrag
+                        drawable-tree-trans-tfrag
+                        drawable-inline-array-trans-tfrag
+                        trans-tfrag
+                        tfrag-trans-0
+                        tfrag-trans-1
+                        tfrag-trans-near-0
+                        tfrag-trans-near-1
+                        (new 'static 'gs-test :ate 1
+                             :atst (gs-atest gequal)
+                             :aref #x7e
+                             :afail 1
+                             :zte 1
+                             :ztst (gs-ztest gequal))
+                        1
+                        finish-tfrag-perf-wait-first!
+                        "Cull the tree and submit the near and far translucent passes."
+                        #f)
+
+(define-tfrag-tree-draw draw-drawable-tree-dirt-tfrag
+                        drawable-tree-dirt-tfrag
+                        drawable-inline-array-trans-tfrag
+                        trans-tfrag
+                        tfrag-dirt-0
+                        tfrag-dirt-1
+                        tfrag-dirt-near-0
+                        tfrag-dirt-near-1
+                        (new 'static 'gs-test :ate 1 :atst (gs-atest never) :afail 1 :zte 1 :ztst (gs-ztest gequal))
+                        1
+                        finish-tfrag-perf-wait-first!
+                        "Cull the tree and submit the near and far dirt passes."
+                        #f)
+
+(define-tfrag-tree-draw draw-drawable-tree-ice-tfrag
+                        drawable-tree-ice-tfrag
+                        drawable-inline-array-trans-tfrag
+                        trans-tfrag
+                        tfrag-ice-0
+                        tfrag-ice-1
+                        tfrag-ice-near-0
+                        tfrag-ice-near-1
+                        (new 'static 'gs-test :ate 1 :atst (gs-atest always) :afail 1 :zte 1 :ztst (gs-ztest gequal))
+                        1
+                        finish-tfrag-perf-wait-first!
+                        "Cull the tree and submit the near and far ice passes."
+                        #f)
+
+(defmacro define-tfrag-tree-draw-method (tree-type count-field trees-field levels-field docstring)
+  `(defmethod draw ((this ,tree-type) (submitted-tree ,tree-type) (frame display-frame))
+     ,docstring
+     (let* ((queue-index (-> *background-work* ,count-field))
+            (level-index (-> *terrain-spr* bsp lev-index))
+            (lev (-> *level* level level-index)))
+       (set! (-> *background-work* ,trees-field queue-index) this)
+       (set! (-> *background-work* ,levels-field queue-index) lev))
+     (+! (-> *background-work* ,count-field) 1)
+     this))
+
+(define-tfrag-tree-draw-method drawable-tree-tfrag
+                               tfrag-tree-count
+                               tfrag-trees
+                               tfrag-levels
+                               "Queue this tfrag tree and its level for drawing.")
+
+(define-tfrag-tree-draw-method drawable-tree-trans-tfrag
+                               trans-tfrag-tree-count
+                               trans-tfrag-trees
+                               trans-tfrag-levels
+                               "Queue this translucent tfrag tree and its level for drawing.")
+
+(define-tfrag-tree-draw-method drawable-tree-dirt-tfrag
+                               dirt-tfrag-tree-count
+                               dirt-tfrag-trees
+                               dirt-tfrag-levels
+                               "Queue this dirt tfrag tree and its level for drawing.")
+
+(define-tfrag-tree-draw-method drawable-tree-ice-tfrag
+                               ice-tfrag-tree-count
+                               ice-tfrag-trees
+                               ice-tfrag-levels
+                               "Queue this ice tfrag tree and its level for drawing.")
+
+(define-tfrag-tree-draw-method drawable-tree-lowres-tfrag
+                               lowres-tfrag-tree-count
+                               lowres-tfrag-trees
+                               lowres-tfrag-levels
+                               "Queue this low-resolution tfrag tree and its level for drawing.")
+
+(define-tfrag-tree-draw-method drawable-tree-lowres-trans-tfrag
+                               lowres-trans-tfrag-tree-count
+                               lowres-trans-tfrag-trees
+                               lowres-trans-tfrag-levels
+                               "Queue this low-resolution translucent tfrag tree and its level for drawing.")
+
+(defmethod collect-stats ((this tfragment))
+  "Count the visible mesh for this fragment."
+  (stats-tfrag-asm this))
+
+(defmacro define-tfrag-tree-collect-stats (tree-type renderer-mask far-stat near-stat docstring)
+  `(defmethod collect-stats ((this ,tree-type))
+     ,docstring
+     (when (logtest? *vu1-enable-user* (vu1-user ,renderer-mask))
+       (set! (-> *tfrag-work* vu1-enable-tfrag) (the int (logand *vu1-enable-user* (vu1-user ,renderer-mask))))
+       (set! (-> *tfrag-work* vu1-enable-tfrag-near) (the int (logand *vu1-enable-user* (vu1-user ,renderer-mask))))
+       (set! (-> *tfrag-work* tr-stat-tfrag) (-> *terrain-stats* ,far-stat))
+       (set! (-> *tfrag-work* tr-stat-tfrag-near) (-> *terrain-stats* ,near-stat))
+       (set! (-> *tfrag-work* frag-dists quad) (-> *tfrag-work* frag-dists quad))
+       (dotimes (i (-> this length))
+         (collect-stats (-> this arrays i))))
+     this))
+
+(define-tfrag-tree-collect-stats drawable-tree-tfrag
+                                 tfrag
+                                 tfrag
+                                 tfrag-near
+                                 "Configure opaque tfrag statistics and traverse every array in this tree.")
+
+(define-tfrag-tree-collect-stats drawable-tree-lowres-tfrag
+                                 tfrag
+                                 tfrag
+                                 tfrag-near
+                                 "Configure opaque tfrag statistics and traverse every low-resolution array in this tree.")
+
+(define-tfrag-tree-collect-stats drawable-tree-trans-tfrag
+                                 trans-tfrag
+                                 trans-tfrag
+                                 trans-tfrag-near
+                                 "Configure translucent tfrag statistics and traverse every array in this tree.")
+
+(define-tfrag-tree-collect-stats drawable-tree-lowres-trans-tfrag
+                                 trans-tfrag
+                                 trans-tfrag
+                                 trans-tfrag-near
+                                 "Configure translucent tfrag statistics and traverse every low-resolution array in this tree.")
+
+(define-tfrag-tree-collect-stats drawable-tree-dirt-tfrag
+                                 trans-tfrag
+                                 trans-tfrag
+                                 trans-tfrag-near
+                                 "Configure translucent tfrag statistics and traverse every dirt array in this tree.")
+
+(define-tfrag-tree-collect-stats drawable-tree-ice-tfrag
+                                 trans-tfrag
+                                 trans-tfrag
+                                 trans-tfrag-near
+                                 "Configure translucent tfrag statistics and traverse every ice array in this tree.")
+
+(defmacro define-tfrag-inline-array-collect-stats (array-type renderer-mask docstring)
+  `(defmethod collect-stats ((this ,array-type))
+     ,docstring
+     (when (logtest? *vu1-enable-user* (vu1-user ,renderer-mask))
+       (dotimes (i (-> this length))
+         (let ((fragment (-> this data i)))
+           (if (vis-cull (-> fragment id))
+               (collect-stats fragment)))))
+     this))
+
+(define-tfrag-inline-array-collect-stats drawable-inline-array-tfrag
+                                         tfrag
+                                         "Accumulate statistics for the visible fragments in this inline array.")
+
+(define-tfrag-inline-array-collect-stats drawable-inline-array-trans-tfrag
+                                         trans-tfrag
+                                         "Accumulate statistics for the visible translucent fragments in this inline array.")
+
+(defmacro define-tfrag-tree-debug-draw (tree-type renderer-mask)
+  `(defmethod debug-draw ((this ,tree-type) (submitted-tree drawable) (frame display-frame))
+     "Draw debug geometry for every array in this tree while tfrag rendering is enabled."
+     (when (logtest? *vu1-enable-user* (vu1-user ,renderer-mask))
+       (dotimes (i (-> this length))
+         (let ((child (-> this arrays i)))
+           (debug-draw child child frame))))
+     this))
+
+(define-tfrag-tree-debug-draw drawable-tree-tfrag tfrag)
+
+(define-tfrag-tree-debug-draw drawable-tree-trans-tfrag tfrag)
+
+(defmethod debug-draw ((this drawable-inline-array-tfrag) (submitted-array drawable) (frame display-frame))
+  "Draw debug geometry for every visible fragment in this inline array."
+  (dotimes (i (-> this length))
+    (let ((fragment (-> this data i)))
+      (if (vis-cull (-> fragment id))
+          (debug-draw fragment fragment frame))))
+  this)
+
+(defmethod debug-draw ((this tfragment) (submitted-fragment drawable) (frame display-frame))
+  "Draw this fragment's saved edge-debug geometry."
+  (-> frame global-buf)
+  (edge-debug-lines (-> this debug-data debug-lines)))

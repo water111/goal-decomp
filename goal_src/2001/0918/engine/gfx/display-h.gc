@@ -190,3 +190,6 @@
 
 (defmacro set-time! (place)
   `(set! ,place (current-time)))
+
+(defmacro time-elapsed? (start duration)
+  `(>= (- (current-time) ,start) ,duration))

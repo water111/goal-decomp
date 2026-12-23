@@ -1,0 +1,70 @@
+(defmethod pos-at! ((this trajectory) (t float) (out vector))
+  "Compute the position t ticks after launch."
+  (vector-copy! out (-> this initial-position))
+  (+! (-> out x) (* t (-> this initial-velocity x)))
+  (+! (-> out y) (* t (-> this initial-velocity y)))
+  (+! (-> out z) (* t (-> this initial-velocity z)))
+  (+! (-> out y) (* (* t 0.5) t (-> this gravity)))
+  out)
+
+(defmethod vel-at! ((this trajectory) (t float) (out vector))
+  "Compute the velocity t ticks after launch."
+  (vector-copy! out (-> this initial-velocity))
+  (+! (-> out y) (* t (-> this gravity)))
+  out)
+
+(defmethod aim-time! ((this trajectory) (from vector) (to vector)
+                      (duration float) (gravity float))
+  "Solve for the launch velocity given the flight time."
+  (vector-copy! (-> this initial-position) from)
+  (set! (-> this gravity) gravity)
+  (set! (-> this time) duration)
+  (let ((xz-speed (/ (vector-vector-xz-distance to from) duration)))
+    (vector-! (-> this initial-velocity) to from)
+    (vector-xz-normalize! (-> this initial-velocity) xz-speed))
+  (let ((dy (- (-> to y) (-> from y))))
+    (set! (-> this initial-velocity y)
+          (- (/ dy duration) (* (* duration 0.5) (-> this gravity)))))
+  (none))
+
+(defmethod aim-xz-speed! ((this trajectory) (from vector) (to vector)
+                          (xz-speed float) (gravity float))
+  "Set the flight time from the horizontal speed."
+  (let ((duration (/ (vector-vector-xz-distance to from) xz-speed)))
+    (aim-time! this from to duration gravity))
+  (none))
+
+(defmethod aim-y-vel! ((this trajectory) (from vector) (to vector) (vy float) (gravity float))
+  "Use the later crossing of the target height. Fall back to three seconds if unreachable."
+  (let ((disc (- (square vy) (* 2.0 gravity (- (-> from y) (-> to y)))))
+        (duration (fseconds 3.0)))
+    (when (>= disc 0.0)
+      (let ((root (sqrtf disc)))
+        (set! duration (max (/ (- (- vy) root) gravity)
+                           (/ (+ (- vy) root) gravity)))))
+    (aim-time! this from to duration gravity))
+  (none))
+
+(defmethod aim-height! ((this trajectory) (from vector) (to vector)
+                        (height float) (gravity float))
+  "Measure the apex above the higher endpoint."
+  (let* ((apex (+ height (max (-> from y) (-> to y))))
+         (vy2 (* 2.0 gravity (- (-> from y) apex)))
+         (vy (meters 1)))
+    (if (< 0.0 vy2) (set! vy (sqrtf vy2)))
+    (aim-y-vel! this from to vy gravity))
+  (none))
+
+(defmethod debug-draw! ((this trajectory))
+  "Draw the arc in ten red segments."
+  (let ((prev (new 'stack-no-clear 'vector))
+        (pos (new 'stack-no-clear 'vector))
+        (steps 10))
+    (vector-copy! pos (-> this initial-position))
+    (dotimes (i steps)
+      (vector-copy! prev pos)
+      (let ((t (* (-> this time) (/ (+ 1.0 (the float i)) (the float steps)))))
+        (pos-at! this t pos))
+      (add-debug-line #t (vu1-bucket debug-no-zbuf) prev pos
+                      (new 'static 'rgba :r #xff :a #x80))))
+  (none))

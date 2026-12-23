@@ -102,11 +102,12 @@
 
 (defmacro with-cnt-vif-block (binding &rest body)
   "Fill in both quadword counts after drawing. Drop the tag if we drew nothing."
-  (let ((buf (car binding)))
+  (let ((buf (car binding))
+        (cmd (if (null? (cdr binding)) 'nop (cadr binding))))
     (with-gensyms (tag result qwc)
       `(let ((,tag (-> ,buf base)))
          (dma-buffer-add-cnt-vif2 ,buf 0
-           (new 'static 'vif-tag :cmd (vif-tag-type nop))
+           (new 'static 'vif-tag :cmd (vif-tag-type ,cmd))
            (new 'static 'vif-tag :cmd (vif-tag-type direct)))
          (let ((,result (begin ,@body)))
            (let ((,qwc (/ (- (the int (-> ,buf base)) (the int ,tag) (size-of dma-packet)) 16)))

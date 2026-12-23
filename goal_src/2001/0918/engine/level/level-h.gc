@@ -18,7 +18,7 @@
    (length             uint32)
    (allocated-length   uint32)
    (dictionary-length  uint32)
-   (dictionary         uint32 :print-as hex)
+   (dictionary         pointer)
    (string-block       uint32 :print-as hex)
    (ramdisk            uint32)
    (vis-bits           pointer)

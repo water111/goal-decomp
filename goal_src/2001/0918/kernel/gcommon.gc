@@ -584,6 +584,9 @@
 (defmacro logior! (place value)
   `(set! ,place (logior ,place ,value)))
 
+(defmacro logxor! (place value)
+  `(set! ,place (logxor ,place ,value)))
+
 (defmacro logclear! (place mask)
   `(set! ,place (logand (lognot ,mask) ,place)))
 

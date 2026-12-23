@@ -132,23 +132,32 @@
    (vertex-tmpl dma-packet :inline #t)
    (mscal-tmpl  dma-packet :inline #t)
    (init-tmpl   dma-packet :inline #t)
-   (init-data   uint32 8))
+   (init-data   uint32 8)
+   (init-quads  uint128 2 :overlay-at (-> init-data 0) :print-as nothing))
   (:documentation
    "DMA and VIF commands for drawing one shrub fragment with the generic renderer."))
+
+;; VU1 addresses are in quadwords. Each bank starts with a count followed
+;; by ten instances, each with four matrix rows and one color.
+(defconstant SHRUB_INSTANCE_QWC (/ (size-of shrubbery-matrix) 16))
+(defconstant SHRUB_BANK_A #x142)
+(defconstant SHRUB_BANK_B (+ SHRUB_BANK_A 1 (* 10 SHRUB_INSTANCE_QWC)))
+
+(defconstant SHRUB_NEAR_PACKET_COUNT 6)
 
 (deftype instance-shrub-work (structure)
   ((dummy                     qword 3 :inline #t)
    (chaina                    qword 8 :inline #t)
    (chainb                    qword 8 :inline #t)
    (colors                    rgba 1024)
-   (matrix-tmpl               qword 20 :inline #t)
-   (count-tmpl                vector4w 20 :inline #t)
+   (matrix-tmpl               dma-packet 20 :inline #t)
+   (count-tmpl                dma-packet 20 :inline #t)
    (mscalf-tmpl               dma-packet :inline #t)
    (mscalf-ret-tmpl           dma-packet :inline #t)
    (adgif-tmpl                dma-gif-packet :inline #t)
    (billboard-tmpl            dma-gif-packet :inline #t)
    (billboard-const           vector :inline #t)
-   (shrub-near-packets        shrub-near-packet 6 :inline #t)
+   (shrub-near-packets        shrub-near-packet SHRUB_NEAR_PACKET_COUNT :inline #t)
    (dma-ref                   dma-packet :inline #t)
    (dma-end                   dma-packet :inline #t)
    (wind-const                vector :inline #t)
@@ -211,3 +220,7 @@
    (outb      uint128 128))
   (:documentation
    "Two input and two output buffers for double-buffered DMA through scratchpad."))
+
+(define-extern *instance-shrub-work* instance-shrub-work)
+(defun-extern draw-drawable-tree-instance-shrub
+  ((tree drawable-tree-instance-shrub) (lev level)) none)

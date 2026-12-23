@@ -187,3 +187,6 @@
    (target-cache-fill stopwatch :inline #t)
    (target-ray-poly   stopwatch :inline #t))
   (:documentation "Collision query totals."))
+
+(defun-extern vis-cull ((id int)) symbol)
+(defun-extern find-instance-by-index ((tree-type type) (index int) (bsp-filter bsp-header)) basic)

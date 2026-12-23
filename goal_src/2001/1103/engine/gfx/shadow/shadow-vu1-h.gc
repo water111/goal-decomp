@@ -1,1 +1,15 @@
-(defun-extern shadow-vu1-init-buffer ((buf dma-buffer)) none)
+;; VU1 quadword addresses shared with the EE packet builders.
+(defconstant SHADOW_VU1_MATRIX 0)
+(defconstant SHADOW_VU1_VERTS 4)
+(defconstant SHADOW_VU1_DUAL_VERTS (+ SHADOW_VU1_VERTS 170))
+(defconstant SHADOW_VU1_TRI_LIST (+ SHADOW_VU1_DUAL_VERTS 170))
+(defconstant SHADOW_VU1_EDGE_LIST (+ SHADOW_VU1_TRI_LIST 256))
+
+;; Each entry in the VU1 jump table is a branch and its delay slot.
+(defenum shadow-vu1-entry
+  ((init 0)
+   (single-caps 2)
+   (walls 4)
+   (double-caps 6)))
+
+(defun-extern shadow-vu1-init-buffer ((buf dma-buffer)) dma-buffer)
