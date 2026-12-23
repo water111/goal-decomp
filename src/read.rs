@@ -514,10 +514,8 @@ fn token_to_string(
     revision: RevisionId,
     heap: &mut Heap,
 ) -> Object {
-    // TODO: string escapes.
-    let str_id = heap
-        .strings
-        .alloc(source[span.0 as usize + 1..span.1 as usize - 1].to_owned());
+    let contents = &source[span.0 as usize + 1..span.1 as usize - 1];
+    let str_id = heap.strings.alloc(contents.replace("\\\"", "\""));
     let span_ref = SpanRef {
         span,
         file,

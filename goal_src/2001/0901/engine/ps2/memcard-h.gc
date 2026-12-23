@@ -15,8 +15,7 @@
    no-save
    no-space
    bad-version
-   no-process
-   no-auto-save)
+   no-process)
   :type uint32)
 
 (deftype mc-handle (int32)
@@ -35,6 +34,11 @@
    "Information sent from the C kernel about all the files on a memory card. Note that the
     C kernel takes care of cleaning up all this, so in GOAL we should assume that all this
     data is valid."))
+
+(defun-extern mc-format ((card mc-handle)) mc-status-code)
+(defun-extern mc-create-file ((card mc-handle) (buffer pointer)) mc-status-code)
+(defun-extern mc-save ((card mc-handle) (which int) (data pointer)) mc-status-code)
+(defun-extern mc-load ((card mc-handle) (which int) (data pointer)) mc-status-code)
 
 (defun-extern mc-run () none)
 (defun-extern mc-check-result () mc-status-code)

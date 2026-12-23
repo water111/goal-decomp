@@ -2,6 +2,7 @@
 ;; MATCH: float ordering :(
 (defconstant PI (* 2.0 PI_OVER_2))
 (defconstant TWO_PI (* 2.0 PI))
+(defconstant RADIANS_PER_DEGREE (/ TWO_PI 360.0))
 (defconstant DEG_TO_RAD (/ TWO_PI ANGLE_UNITS_PER_TURN))
 (defconstant RAD_TO_DEG (/ ANGLE_UNITS_PER_TURN TWO_PI))
 

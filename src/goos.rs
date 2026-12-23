@@ -216,6 +216,9 @@ impl Goos {
             sym!("keyword->symbol") => Self::eval_keyword_to_symbol,
             sym!("symbol->string") => Self::eval_symbol_to_string,
             sym!("string->symbol") => Self::eval_string_to_symbol,
+            sym!("string->list") => Self::eval_string_to_list,
+            sym!("list->string") => Self::eval_list_to_string,
+            sym!("char-upcase") => Self::eval_char_upcase,
             sym!("string-length") => Self::eval_string_length,
             sym!("string-ref") => Self::eval_string_ref,
             sym!("string-append") => Self::eval_string_append,
@@ -801,6 +804,53 @@ impl Goos {
         let [text] = it(rest).collect_exact_eval(self, env)?;
         let id = self.st.intern(self.heap.strings.get(text.str_e()?));
         Ok(Object::make_symbol(id, car.span_e()?))
+    }
+
+    // GOOS represents characters as integer bytes, as in string-ref.
+    fn char_byte(obj: Object) -> Result<u8, Error> {
+        match obj.value {
+            Value::SInteger(n) => u8::try_from(n),
+            Value::UInteger(n) => u8::try_from(n),
+            _ => return Err(obj.err("expected a character")),
+        }
+        .map_err(|_| obj.err("character out of range"))
+    }
+
+    fn eval_char_upcase(&mut self, car: Object, rest: Object, env: EnvId) -> Result<Object, Error> {
+        let [ch] = it(rest).collect_exact_eval(self, env)?;
+        let upper = Self::char_byte(ch)?.to_ascii_uppercase();
+        Ok(Object::make_uinteger(u64::from(upper), car.span_e()?))
+    }
+
+    fn eval_string_to_list(
+        &mut self,
+        car: Object,
+        rest: Object,
+        env: EnvId,
+    ) -> Result<Object, Error> {
+        let [text] = it(rest).collect_exact_eval(self, env)?;
+        let span = car.span_e()?;
+        let mut result = ListBuilder::new();
+        for byte in self.heap.strings.get(text.str_e()?).clone().bytes() {
+            result.push(&mut self.heap, Object::make_uinteger(u64::from(byte), span));
+        }
+        Ok(result.head)
+    }
+
+    fn eval_list_to_string(
+        &mut self,
+        car: Object,
+        rest: Object,
+        env: EnvId,
+    ) -> Result<Object, Error> {
+        let [list] = it(rest).collect_exact_eval(self, env)?;
+        let mut chars = it(list);
+        let mut bytes = Vec::new();
+        while let Some(ch) = chars.next(&self.heap) {
+            bytes.push(Self::char_byte(ch?)?);
+        }
+        let text = String::from_utf8(bytes).map_err(|_| list.err("invalid UTF-8 string"))?;
+        Ok(self.heap.alloc_string(text, car.span_e()?))
     }
 
     fn eval_string_length(

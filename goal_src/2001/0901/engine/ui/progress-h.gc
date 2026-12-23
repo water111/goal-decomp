@@ -151,3 +151,6 @@
 (define *progress-process* (the (pointer progress) #f))
 
 (define *progress-last-task-index* 0)
+
+(define-extern *level-task-data* (array level-tasks-info))
+(defun-extern calculate-completion () float)

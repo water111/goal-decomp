@@ -1,0 +1,61 @@
+(defun sky-set-sun-radii ((parms sky-parms) (index sky-sun-index) (sun-radius float) (halo-radius float) (aurora-radius float))
+  "Set the radii of the sun, halo and aurora."
+  (let ((sun-index (logand index (sky-sun-index green-sun))))
+    (set! (-> parms upload-data sun sun-index r-sun) sun-radius)
+    (set! (-> parms upload-data sun sun-index r-halo) halo-radius)
+    (set! (-> parms upload-data sun sun-index r-aurora) aurora-radius)
+    #f))
+
+(defun sky-set-sun-colors ((parms sky-parms)
+                           (index sky-sun-index)
+                           (sun-center-color rgba)
+                           (sun-edge-color rgba)
+                           (halo-edge-color rgba)
+                           (aurora-edge-color rgba))
+  "Set a continuous gradient from the center of the sun to the outer edge of the aurora."
+  (let ((sun-index (logand index (sky-sun-index green-sun))))
+    (set! (-> parms upload-data sun sun-index c-sun-start) sun-center-color)
+    (set! (-> parms upload-data sun sun-index c-sun-end) sun-edge-color)
+    (set! (-> parms upload-data sun sun-index c-halo-start) sun-edge-color)
+    (set! (-> parms upload-data sun sun-index c-halo-end) halo-edge-color)
+    (set! (-> parms upload-data sun sun-index c-aurora-start) halo-edge-color)
+    (set! (-> parms upload-data sun sun-index c-aurora-end) aurora-edge-color)
+    #f))
+
+(defun sky-set-sun-colors-sun ((parms sky-parms) (index sky-sun-index) (center-color rgba) (edge-color rgba))
+  "Set the sun's center and edge colors."
+  (let ((sun-index (logand index (sky-sun-index green-sun))))
+    (set! (-> parms upload-data sun sun-index c-sun-start) center-color)
+    (set! (-> parms upload-data sun sun-index c-sun-end) edge-color)
+    #f))
+
+(defun sky-set-sun-colors-halo ((parms sky-parms) (index sky-sun-index) (center-color rgba) (edge-color rgba))
+  "Set the halo's center and edge colors."
+  (let ((sun-index (logand index (sky-sun-index green-sun))))
+    (set! (-> parms upload-data sun sun-index c-halo-start) center-color)
+    (set! (-> parms upload-data sun sun-index c-halo-end) edge-color)
+    #f))
+
+(defun sky-set-sun-colors-aurora ((parms sky-parms) (index sky-sun-index) (center-color rgba) (edge-color rgba))
+  "Set the aurora's center and edge colors."
+  (let ((sun-index (logand index (sky-sun-index green-sun))))
+    (set! (-> parms upload-data sun sun-index c-aurora-start) center-color)
+    (set! (-> parms upload-data sun sun-index c-aurora-end) edge-color)
+    #f))
+
+(defun sky-set-orbit ((parms sky-parms)
+                      (orbit-index sky-orbit-index)
+                      (high-noon float)
+                      (tilt-degrees float)
+                      (rise-degrees float)
+                      (distance float)
+                      (min-halo float)
+                      (max-halo float))
+  "Set a sun or moon orbit. Specify high noon in hours and tilt and rise in degrees."
+  (set! (-> parms orbit orbit-index high-noon) high-noon)
+  (set! (-> parms orbit orbit-index tilt) (* RADIANS_PER_DEGREE tilt-degrees))
+  (set! (-> parms orbit orbit-index rise) (* RADIANS_PER_DEGREE rise-degrees))
+  (set! (-> parms orbit orbit-index dist) distance)
+  (set! (-> parms orbit orbit-index min-halo) min-halo)
+  (set! (-> parms orbit orbit-index max-halo) max-halo)
+  #f)

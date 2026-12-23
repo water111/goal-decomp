@@ -1,0 +1,125 @@
+;; A task has an ordered list of stages. current-stage is the index of the
+;; first available stage, or -1 if none of the conditions are met.
+
+(defenum task-status
+  (invalid
+   unknown
+   need-hint
+   need-introduction
+   need-reminder-a
+   need-reminder
+   need-reward-speech
+   need-resolution)
+  :type uint64)
+
+(defenum task-flags
+  (closed
+   has-entity
+   closed-by-default)
+  :type uint8
+  :bit-list #t)
+
+(defenum buzzer-reminder
+  (picked-up)
+  :type int32)
+
+(deftype-extern task-control basic)
+
+(deftype task-cstage (structure)
+  ((game-task game-task)
+   (status    task-status)
+   (flags     task-flags)
+   (condition (function task-control symbol)))
+  (:methods
+    (defmethod get-task ((this _type_)) game-task)
+    (defmethod get-status ((this _type_)) task-status)
+    (defmethod task-available? ((this _type_) (control task-control)) symbol)
+    (defmethod closed? ((this _type_)) symbol)
+    (defmethod closed-by-default? ((this _type_)) symbol)
+    (defmethod close-task! ((this _type_)) int)
+    (defmethod open-task! ((this _type_)) int)))
+
+(deftype task-control (basic)
+  ((current-stage int16)
+   (stage         (array task-cstage)))
+  (:documentation "Stages of a task in the order their conditions are checked.")
+  (:methods
+    (defmethod current-task ((this _type_)) game-task)
+    (defmethod current-status ((this _type_)) task-status)
+    (defmethod close-current! ((this _type_)) game-task)
+    (defmethod close-status! ((this _type_) (status task-status)) game-task)
+    (defmethod first-any ((this _type_) (include-closed symbol)) game-task)
+    (defmethod reset! ((this _type_) (restore symbol) (close symbol)) int)
+    (defmethod closed? ((this _type_) (task game-task) (status task-status)) symbol)
+    (defmethod get-reminder ((this _type_) &key (which int 0)) int)
+    (defmethod save-reminder ((this _type_) (value int) &key (which int 0)) int)
+    (defmethod exists? ((this _type_) (task game-task) (status task-status)) symbol)))
+
+(deftype ambient-control (structure)
+  ((last-ambient-time time-frame)
+   (last-ambient      string)
+   (last-ambient-id   sound-id))
+  (:documentation "Last line of ambient dialogue and the time it played.")
+  (:methods
+    (defmethod reset-ambient-cooldown! ((this _type_)) none)
+    (defmethod ambient-chatter-ready? ((this _type_) (pos vector) (delay time-frame) (radius float) (actor process-drawable)) vector)
+    (defmethod play-ambient ((this _type_) (name string) (loop symbol) (pos vector)) symbol)))
+
+(deftype process-taskable (process-drawable)
+  ((root                 collide-shape :replace #t)
+   (tasks                task-control)
+   (query                gui-query :inline #t)
+   (old-target-pos       transformq :inline #t)
+   (cell-for-task        game-task)
+   (cell-x               handle)
+   (cam-joint-index      int32)
+   (skippable            symbol)
+   (blend-on-exit        art-joint-anim)
+   (camera               handle)
+   (will-talk            symbol)
+   (talk-message         text-id)
+   (last-talk            time-frame)
+   (bounce-away          symbol)
+   (ambient              ambient-control :inline #t)
+   (center-joint-index   int32)
+   (draw-bounds-y-offset float)
+   (neck                 joint-mod)
+   (fuel-cell-anim       spool-anim)
+   (sound-flava          uint8)
+   (have-flava           symbol)
+   (been-kicked          symbol))
+  (:documentation "A character that can offer tasks and talk to the player.")
+  (:state-methods
+   release
+   give-cell
+   lose
+   enter-playing
+   play-accept
+   play-reject
+   query
+   play-anim
+   hidden
+   be-clone
+   idle)
+  (:methods
+    (defmethod get-art-elem ((this _type_)) art-element)
+    (defmethod play-anim! ((this _type_) (anim symbol)) basic)
+    (defmethod prefetch-play-anim! ((this _type_)) none)
+    (defmethod get-accept-anim ((this _type_) (anim symbol)) spool-anim)
+    (defmethod push-accept-anim ((this _type_)) none)
+    (defmethod get-reject-anim ((this _type_) (anim symbol)) spool-anim)
+    (defmethod push-reject-anim ((this _type_)) none)
+    (defmethod goto-post-anim-state! ((this _type_)) none)
+    (defmethod should-display? ((this _type_)) symbol)
+    (defmethod init-as-taskable! ((this _type_) (params object) (group skeleton-group) (flags int) (count int) (pos vector) (id int)) none)
+    (defmethod initialize-collision ((this _type_) (id int) (pos vector)) none)
+    (defmethod goto-initial-state! ((this _type_)) none)
+    (defmethod try-play-ambient-chatter ((this _type_)) symbol)
+    (defmethod play-reminder ((this _type_)) symbol)
+    (defmethod update-music-and-flava! ((this _type_)) none)
+    (defmethod target-far-away? ((this _type_)) symbol)
+    (defmethod setup-shadow-settings! ((this _type_)) none)))
+
+(defun-extern get-task-control ((task game-task)) task-control)
+(defun-extern get-task-status ((task game-task)) task-status)
+(defun-extern close-specific-task! ((task game-task) (status task-status)) game-task)

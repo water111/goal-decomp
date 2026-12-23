@@ -140,3 +140,7 @@
 (define *cloud-drawn* #f)
 
 (defun-extern update-sky-tng-data ((time float)) none)
+
+(deftype-extern time-of-day-context basic)
+(defun-extern make-sky-textures ((context time-of-day-context) (index int)) none)
+(define-extern sky-base-polygons (inline-array sky-vertex))

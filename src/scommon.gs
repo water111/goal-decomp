@@ -7,6 +7,21 @@
 (define caddr (lambda (x) (car (cddr x))))
 (define second cadr)
 
+(define list-tail
+  (lambda (xs k)
+    (if (= k 0) xs (list-tail (cdr xs) (- k 1)))))
+
+(define list-ref
+  (lambda (xs k)
+    (car (list-tail xs k))))
+
+(define assq
+  (lambda (key alist)
+    (cond
+      ((null? alist) #f)
+      ((eq? key (car (car alist))) (car alist))
+      (else (assq key (cdr alist))))))
+
 (define map
   (lambda (f xs)
     (cond
@@ -65,3 +80,11 @@
     (if (and (type? 'pair body) (type? 'string (car body)) (type? 'pair (cdr body)))
         (list (cdr body) `(:documentation ,(car body)))
         (list body '()))))
+
+(define string-map
+  (lambda (f str)
+    (list->string (map f (string->list str)))))
+
+(define append-map
+  (lambda (f xs)
+    (if (null? xs) '() (append (f (car xs)) (append-map f (cdr xs))))))

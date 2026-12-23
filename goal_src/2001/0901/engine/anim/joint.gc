@@ -151,7 +151,7 @@
 
 (defmethod lookup-art ((this art) (art-name string) (expected-type type))
   "Look up an entry by name and optional type."
-  (the joint #f))
+  (the art #f))
 
 (defmethod lookup-idx-of-art ((this art) (art-name string) (expected-type type))
   "Look up the index of an entry by name and optional type."
@@ -244,7 +244,7 @@
 
 (defmethod lookup-art ((this art-group) (art-name string) (expected-type type))
   "Find an art by name and optional type. Return #f on failure."
-  (the joint
+  (the art
     (cond
       (expected-type
        ;; A typed lookup also accepts the name without the group prefix.
@@ -254,11 +254,11 @@
                       (= (-> this data i type) expected-type)
                       (or (name= art-name (-> this data i name))
                           (string-charp= art-name (& (-> this data i name data prefix-length)))))
-             (return (the joint (-> this data i)))))))
+             (return (-> this data i))))))
       (else
         (dotimes (i (-> this length))
           (when (and (-> this data i) (name= art-name (-> this data i name)))
-            (return (the joint (-> this data i)))))))))
+            (return (-> this data i))))))))
 
 (defmethod lookup-idx-of-art ((this art-group) (art-name string) (expected-type type))
   "Find the index of an art by name and optional type. Return #f on failure."
@@ -314,7 +314,7 @@
                 (if (or (not level) (= (-> level name) 'default))
                   (login this))
                 (if level
-                  (set-loaded-art (-> level art-group) this)))
+                  (set-art (-> level art-group) this)))
               this)))))
 
 (defmethod asize-of ((this art-mesh-geo))

@@ -307,23 +307,29 @@
    (u64     uint64 :offset 0 :print-as nothing))
   (:inspector #t))
 
+(defconstant INVALID_HANDLE (the handle #f))
+
 (defmacro handle->process (value)
   "Convert a handle to a process. If the process no longer exists, returns #f."
-  (with-gensyms (the-handle diff)
-    `(rlet ((,the-handle :type handle)
-            (,diff))
-       (m ,the-handle ,value)
-       (sub.w ,diff ,the-handle s7)
-       (and (nonzero? ,diff)
-            (rlet ((pptr :type (pointer process)))
-              (sl.w pptr ,the-handle r0)
-              (let* ((proc (-> pptr))
-                     (resolved (if (= (-> ,the-handle pid) (-> proc pid)) proc))
-                     ;; MATCH: reproduce the unused copy from a2 to v1.
-                     ;; TODO: revisit once we have more rlet use examples.
-                     ;; there is really an unused move here, so this isn't crazy.
-                     (unused resolved))
-                resolved))))))
+  (with-gensyms (the-handle diff pptr)
+    `(let ((,the-handle ,value))
+       (rlet ((,diff)
+              (,pptr :type (pointer process)))
+         (sub.w ,diff ,the-handle s7)
+         (and (nonzero? ,diff)
+              (begin
+                (sl.w ,pptr ,the-handle r0)
+                (let* ((proc (-> ,pptr))
+                       (resolved (if (= (-> ,the-handle pid) (-> proc pid)) proc))
+                       ;; MATCH: The original copies the result to an unused register.
+                       (unused resolved))
+                  resolved)))))))
+
+(defmacro handle->name (value)
+  "Return the process name, or #f if the handle has expired."
+  (with-gensyms (proc)
+    `(let ((,proc (handle->process ,value)))
+       (when ,proc (-> (the process ,proc) name)))))
 
 (defmacro as-process (ppointer)
   "convert a (pointer process) to a process."
@@ -406,6 +412,9 @@
 
 ;; Process links and memory usage
 
+(defmacro process-current? (proc)
+  `(eq? (-> *kernel-context* current-process) ,proc))
+
 (defmacro process-mask? (mask flag)
   `(logtest? ,mask (process-mask ,flag)))
 
@@ -487,3 +496,24 @@
   `(begin
     (j (m ra return-from-thread))
     (nop)))
+
+(defmacro with-activated-process (proc type &key (from '*default-dead-pool*) &key (to '*default-pool*)
+                                       &rest body)
+  "Run body on successful activation and return the process pointer."
+  `(let ((,proc (the ,type (get-process ,from ,type #x4000))))
+     (when ,proc
+       ((method ,type activate) ,proc ,to ',type *scratch-memory-top*)
+       ,@body
+       (the (pointer ,type) (-> ,proc ppointer)))))
+
+(defmacro activate-set-to-run (spec func &rest args)
+  "Schedule func on a new process's main thread."
+  (with-gensyms (proc)
+    `(with-activated-process ,proc ,@spec
+       ((the function set-to-run) (-> ,proc main-thread) ,func ,@args))))
+
+(defmacro activate-run-function (spec func &rest args)
+  "Run func immediately in a new process."
+  (with-gensyms (proc)
+    `(with-activated-process ,proc ,@spec
+       ((the function run-function-in-process) ,proc ,func ,@args))))

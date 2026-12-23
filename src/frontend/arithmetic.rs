@@ -259,6 +259,9 @@ impl FileCompiler<'_> {
                 MathOp::Add if i32::try_from(n).is_ok() => {
                     let rhs = right(self)?;
                     let ty = rhs.ty;
+                    if n == 0 && !address {
+                        return Ok(Val::reg(ty, self.to_vreg(&rhs, kind, arg)?));
+                    }
                     // &+ extends the address. Integer + starts a new sum.
                     let sum = if address {
                         rhs.displaced(n)

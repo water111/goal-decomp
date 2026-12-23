@@ -83,7 +83,7 @@
      ;; return #t to whoever is initializing the process.
      (throw 'initialize #t)
      #t)
-    ((!= (-> *kernel-context* current-process) pp)
+    ((not (process-current? pp))
      ;; Request to go from another process.
      ;; Keep that process status the same, but set it up to run enter-state
      ;; next time.

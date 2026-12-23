@@ -315,6 +315,8 @@
   :type int32)
 
 (define-extern global kheap)
+(define-extern *stack-top* pointer)
+(defun-extern link ((data pointer) (name (pointer uint8)) (size int) (heap kheap) (flags int)) object)
 (defun-extern loado ((name string) (heap kheap)) object)
 (defun-extern link-begin ((data pointer) (name (pointer uint8)) (size int)
                           (heap kheap) (flags link-flag)) int)
@@ -463,18 +465,29 @@
       (branch (not ,test) ,reloop))))
 
 (defmacro dotimes (binding &rest body)
-  "Evaluate body with a counter going from 0 to end-1.
+  "Evaluate body with a counter going from 0 to end-1. Exit early with return-from dotimes.
    For example:
    (dotimes (i 3)
      ;; runs three times with i = 0, 1, 2
      )"
-  `(let ((,(car binding) 0))
-     (while (< ,(car binding) ,(car (cdr binding)))
-       ,@body
-       (+! ,(car binding) 1))
-     ,@(if (null? (cdr (cdr binding)))
-           (list #f)
-           (cdr (cdr binding)))))
+  `(block dotimes
+     (let ((,(car binding) 0))
+       (while (< ,(car binding) ,(cadr binding))
+         ,@body
+         (+! ,(car binding) 1))
+       ,@(if (null? (cddr binding))
+             (list #f)
+             (cddr binding)))))
+
+(defmacro dolist (binding &rest body)
+  "Evaluate body for each element of the list, then return the optional result."
+  (with-gensyms (tail)
+    `(let ((,tail ,(cadr binding)))
+       (while (not (null? ,tail))
+         (let ((,(car binding) (car ,tail)))
+           ,@body
+           (set! ,tail (the pair (cdr ,tail)))))
+       ,@(cddr binding))))
 
 (defmacro countdown (binding &rest body)
   "Count down from the initial value minus one through zero."
@@ -578,6 +591,9 @@
 (defmacro +! (place inc)
   `(set! ,place (+ ,place ,inc)))
 
+(defmacro -! (place dec)
+  `(set! ,place (- ,place ,dec)))
+
 (defmacro *! (place scale)
   `(set! ,place (* ,place ,scale)))
 
@@ -589,6 +605,9 @@
 
 (defmacro logclear! (place mask)
   `(set! ,place (logand (lognot ,mask) ,place)))
+
+(defmacro logbit? (value index)
+  `(logtest? ,value (ash 1 ,index)))
 
 (defmacro logtest? (value mask)
   "Check if any bits in mask are set in value."

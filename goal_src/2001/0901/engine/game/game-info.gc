@@ -1,0 +1,538 @@
+(defmethod debug-draw! ((this border-plane))
+  "Draw this plane's name, origin, and normal, using green for a load action and red otherwise."
+  (declare (segment debug))
+  (let* ((action (-> this action))
+         (color (if (= action 'load) (static-rgba 0 #xff 0 #x80) (static-rgba #xff 0 0 #x80))))
+    (add-debug-text-sphere #t (vu1-bucket debug-no-zbuf) (-> this trans) (meters 0.2)
+                           (symbol->string (-> this name)) color)
+    (add-debug-vector #t (vu1-bucket debug-no-zbuf) (-> this trans) (-> this normal) (meters 2) color))
+  (none))
+
+(defmethod point-past-plane? ((this border-plane) (point vector))
+  "Return whether point lies on the plane or on the side toward its normal."
+  (>= (vector-dot (vector-! (new 'stack-no-clear 'vector) point (-> this trans)) (-> this normal)) 0.0))
+
+(defmethod task-complete? ((this game-info) (task game-task))
+  "Check the saved completion bit for this task."
+  (logtest? (-> this task-perm-list data task status) (entity-perm-status task-complete)))
+
+;; Shared fallback when the player has no checkpoint.
+(define *default-continue*
+  (static-continue-point #f ()
+    (target 0.0 0.0 0.0 0.0 0.0 0.0 1.0)
+    (camera 0.0 0.0 0.0
+            0.0 0.0 0.0
+            0.0 0.0 0.0
+            0.0 0.0 0.0)
+    (load '#f '#f '#f '#f '#f)
+    :name "default"))
+
+(defmacro camera-continue ()
+  "Place the fallback checkpoint in front of the camera and keep both current level requests."
+  `(let ((point *default-continue*))
+     (position-in-front-of-camera! (-> point trans) (meters 10) (meters 1))
+     (quaternion-identity! (-> point quat))
+     (set! (-> point vis-nick) (-> *load-state* vis-nick))
+     (set! (-> point lev0) (-> *load-state* want 0 name))
+     (set! (-> point disp0) (-> *load-state* want 0 display?))
+     (set! (-> point lev1) (-> *load-state* want 1 name))
+     (set! (-> point disp1) (-> *load-state* want 1 display?))
+     point))
+
+(defmethod get-continue! ((this game-info))
+  "Use the current checkpoint in play mode, otherwise restart in front of the camera."
+  (if (and (= (-> this mode) 'play) (-> this current-continue))
+      (-> this current-continue)
+      (camera-continue)))
+
+(defmethod find-continue ((this game-info) (name string))
+  "Find a checkpoint by name across all level load lists."
+  (dolist (level *level-load-list* (the continue-point #f))
+    (dolist (point (-> (the level-load-info (-> (the symbol level) value)) continues))
+      (when (string= name (-> (the continue-point point) name))
+        (return (the continue-point point))))))
+
+(defmethod set-continue! ((this game-info) (continue basic))
+  "Select a checkpoint by name or object. An unknown name leaves the checkpoint unchanged.
+   Pass #f to restart in front of the camera."
+  (let ((old-continue (-> this current-continue)))
+    (if (null? continue) (set! continue #f))
+    (typecase continue
+      ((string)
+       (let ((named-continue (find-continue this (the string continue))))
+         (if named-continue (set! (-> this current-continue) named-continue))))
+      ((continue-point) (set! (-> this current-continue) (the continue-point continue)))
+      (else (set! (-> this current-continue) (camera-continue))))
+    (when (!= old-continue (-> this current-continue))
+      (set! (-> this continue-deaths) 0)
+      (set-time! (-> this continue-time))))
+  (-> this current-continue))
+
+(defmethod task-perm ((this game-info) (task game-task))
+  "Return the saved state for this task."
+  (-> this task-perm-list data task))
+
+(defmacro level-task-index (info)
+  `(-> *level-task-data-remap* (1- (-> ,info index))))
+
+(defmethod initialize! ((this game-info) (cause symbol) (save-to-load game-save))
+  "Start a game or respawn at a checkpoint. Record deaths by level and since the last power cell."
+  (case cause
+    (dead
+     (+! (-> this total-deaths) 1)
+     (+! (-> this continue-deaths) 1)
+     (+! (-> this fuel-cell-deaths) 1)
+     (when *target*
+       (let ((level-info (-> *target* current-level info)))
+         (set! (-> this deaths-per-level (level-task-index level-info))
+               (seekl (the int (-> this deaths-per-level (level-task-index level-info)))
+                      255 1))))
+     (case (-> this mode)
+       (play
+        (if (< 0.0 (-> this life)) (set! cause 'life) (set! cause 'try)))
+       (else
+         (return this)))))
+  (kill-current-level-hint '() '() 'die)
+  (case cause
+    (game
+     (reset-all-hint-controls)
+     (set-continue! this
+                    (cond
+                      (*debug-segment* "village1-hut")
+                      (else "game-start")))
+     (set! (-> this money) 0.0)
+     (set! (-> this fuel) 0.0)
+     (set! (-> this money-total) 0.0)
+     (set! (-> this buzzer-total) 0.0)
+     (set! (-> this perm-list length) 0)
+     (set! (-> this text-ids-seen length) 0)
+     (set! (-> this total-deaths) 0)
+     (set! (-> this continue-deaths) 0)
+     (set! (-> this fuel-cell-deaths) 0)
+     (set-time! (-> this game-start-time))
+     (set-time! (-> this fuel-cell-pickup-time))
+     (set-time! (-> this continue-time))
+     (set-time! (-> this death-time))
+     (set-time! (-> this hit-time))
+     (dotimes (i (game-task max))
+       ;; BUG: Only the first timestamp is cleared, once per task.
+       (set! (-> this fuel-cell-time 0) 0))
+     (dotimes (i 32)
+       (set! (-> this money-per-level i) (the uint 0))
+       (set! (-> this deaths-per-level i) (the uint 0))
+       (set! (-> this enter-level-time i) 0))))
+  (case cause
+    ((game try)
+     ;; Restore the starting lives on a new game or after the last life is lost.
+     (case (-> this mode)
+       (play (set! *display-profile* #f) (set! *display-entity-errors* #f)))
+     (set! (-> this life-max) GAME_LIFE_MAX_DEFAULT)
+     (set! (-> this life) GAME_LIFE_START_DEFAULT)))
+  (let ((mode (-> this mode)))
+    (cond
+      ((= mode 'debug)
+       ;; Debug mode keeps the existing processes alive.
+       (reset-actors cause)
+       (if save-to-load (load-game! this save-to-load)))
+      ((= mode 'play)
+       (set! (-> *level* border?) #f)
+       (set! (-> *setting-control* default border-mode) #f)
+       (set-blackout-frames (the time-frame 5))
+       ;; Restart from a separate process so the caller can be killed by stop.
+       (activate-set-to-run (process :from *4k-dead-pool*)
+         (lambda ((mode symbol) (cause symbol) (continue continue-point) (save game-save))
+           (stop mode)
+           (reset-actors cause)
+           (when save
+             (load-game! *game-info* save)
+             (set! continue (get-continue! *game-info*)))
+           (suspend)
+           (start mode continue))
+         (-> this mode) cause (get-continue! this) save-to-load))))
+  this)
+
+(defmethod adjust ((this game-info) (item symbol) (amount float) &key (source handle INVALID_HANDLE))
+  "Adjust lives or collectibles and return the new count.
+   Scout fly counts are per task."
+  (case item
+    (life
+     (cond
+       ((>= amount 0.0) (seek! (-> this life) (-> this life-max) amount))
+       (else (seek! (-> this life) 0.0 (- amount))))
+     (-> this life))
+
+    (money
+     ;; Show the trade hint when the balance reaches the price of a power cell.
+     (when (and (> amount 0.0) (= (+ (-> this money) amount) GAME_MONEY_TASK_INC))
+       (level-hint-spawn (text-id v1-trade-orbs-hint) :sound "sksp0014"))
+     ;; Spending orbs only affects the balance. Credit pickups to the level
+     ;; that owns the orb, even when the player is across a level boundary.
+     (when (> amount 0.0)
+       (let ((proc (the process-drawable (handle->process source))))
+         (when (and proc (-> proc entity))
+           (+! (-> this money-per-level (level-task-index (-> (entity-level (-> proc entity)) info)))
+               (the int amount))
+           (+! (-> this money-total) amount))))
+     (+! (-> this money) amount))
+
+    (fuel-cell
+     ;; For a power cell, amount is the ID of the task that awarded it.
+     (let ((task (the game-task amount)))
+       (unless (or (task-complete? this task) (<= task (game-task complete)))
+         (set! (-> this fuel-cell-deaths) 0)
+         (set-time! (-> this fuel-cell-pickup-time))
+         (set-time! (-> this fuel-cell-time task))
+         (+! (-> this fuel) 1.0)
+         (entity-status-set! (-> this task-perm-list data task status) task-complete)
+         ;; Close the task's reminder stage.
+         (let ((control (get-task-control task)))
+           (close-specific-task! task (task-status need-resolution)))))
+     (-> this fuel))
+
+    (buzzer
+     ;; The low halfword identifies the task and the high halfword selects
+     ;; the fly. Each task stores its collected flies in the reminder bits.
+     (let ((task (the game-task (logand (the int amount) #xffff)))
+           (index (ash (the int amount) -16))
+           (count 0.0))
+       (when (> task (game-task none))
+         (let* ((control (get-task-control task))
+                (bits (get-reminder control :which (buzzer-reminder picked-up))))
+           (when (and (>= index 0) (< index (the int FACT_BUZZER_MAX_DEFAULT)))
+             (unless (logbit? bits index)
+               (+! (-> this buzzer-total) 1.0))
+             (save-reminder control (set! bits (logior bits (ash 1 index)))
+                            :which (buzzer-reminder picked-up)))
+           (countdown (i (the int FACT_BUZZER_MAX_DEFAULT))
+             (when (logbit? bits i)
+               (+! count 1.0)))))
+       count))))
+
+(defmethod got-buzzer? ((this game-info) (task game-task) (index int))
+  "Has the player collected this scout fly?"
+  (logbit? (get-reminder (get-task-control task) :which (buzzer-reminder picked-up)) index))
+
+(defmethod buzzer-count ((this game-info) (task game-task))
+  "Count the scout flies collected for this task."
+  (let ((bits (get-reminder (get-task-control task) :which (buzzer-reminder picked-up)))
+        (count 0))
+    (countdown (i (the int FACT_BUZZER_MAX_DEFAULT))
+      (when (logbit? bits i) (+! count 1)))
+    count))
+
+(defconstant MAX_ENTITY_PERMS 4096)
+(defconstant MAX_SEEN_TEXT 128)
+
+(defmethod seen-text? ((this game-info) (id text-id))
+  "Has the player already seen this message?"
+  (dotimes (i (-> this text-ids-seen length) #f)
+    (when (= (-> this text-ids-seen i) id)
+      (return #t))))
+
+(defmethod mark-text-seen! ((this game-info) (id text-id))
+  "Append a nonzero text ID if there is room."
+  (when (and (< (-> this text-ids-seen length) MAX_SEEN_TEXT) (< (the uint 0) id))
+    (set! (-> this text-ids-seen (-> this text-ids-seen length)) id)
+    (+! (-> this text-ids-seen length) 1))
+  (none))
+
+(defmethod clear-text-seen! ((this game-info) (id text-id))
+  "Remove the first occurrence of id."
+  (dotimes (i (-> this text-ids-seen length))
+    (when (= (-> this text-ids-seen i) id)
+      (+! (-> this text-ids-seen length) -1)
+      ;; BUG: The last iteration copies one element past the old end.
+      (do* ((j i (1+ j))
+            (end (-> this text-ids-seen length)))
+           ((> j end))
+        (set! (-> this text-ids-seen j) (-> this text-ids-seen (1+ j))))
+      (return #f)))
+  (none))
+
+(defmethod reset! ((this fact-info-target) &key (field symbol #f))
+  "Reset health, eco or a pickup counter. Omit field to reset all four."
+  (when (or (not field) (= field 'eco))
+    (set! (-> this eco-timeout) 0)
+    (set! (-> this eco-level) 0.0)
+    (set-time! (-> this eco-pickup-time)))
+  (when (or (not field) (= field 'health))
+    (set! (-> this health-max) FACT_HEALTH_MAX_DEFAULT)
+    (set! (-> this health) (-> this health-max))
+    (set! (-> this health-pickup-time) (seconds -100)))
+  (when (or (not field) (= field 'buzzer))
+    (set! (-> this buzzer-max) FACT_BUZZER_MAX_DEFAULT)
+    (set! (-> this buzzer) 0.0))
+  (when (or (not field) (= field 'eco-pill))
+    (set! (-> this eco-pill-max) FACT_ECO_PILL_MAX_DEFAULT)
+    (set! (-> this eco-pill) 0.0)))
+
+(deftype-extern vent process-drawable)
+
+(defmethod pickup-collectable! ((this fact-info-target) (kind pickup-type)
+                               (amount float) (source-handle handle))
+  "Apply a pickup to the player and return the new count or eco level.
+   For timed eco, an amount of zero queries the level without extending the timer."
+  (case kind
+    (((pickup-type eco-green))
+     ;; A racer driving through a green vent gets a timed power-up.
+     (branch (and (logtest? (-> (the collide-shape (-> this process root)) root-prim prim-core action)
+                            (collide-action racer))
+                  (type-type? (-> (the process (handle->process source-handle)) type) vent))
+             collect-eco)
+     (cond
+       ((>= amount 0.0)
+        (when (< 0.0 amount)
+          ;; Suppress repeated sounds from the same source for half a second.
+          (if (or (!= (handle->process source-handle) (handle->process (-> this eco-source)))
+                  (time-passed? (seconds 0.5) :start (-> this eco-source-time)))
+            (sound-play "get-green-eco"))
+          (when (handle->process source-handle)
+            (set! (-> this eco-source) source-handle)
+            (set-time! (-> this eco-source-time))))
+        (set-time! (-> this health-pickup-time))
+        (seek! (-> this health) (-> this health-max) amount))
+       (else
+         ;; After taking damage, convert any stored green eco before charging a life.
+         (seek! (-> this health) 0.0 (- amount))
+         (pickup-collectable! this (pickup-type eco-pill) 0.0 source-handle)
+         (if (= (-> this health) 0.0)
+           (adjust (-> (the target (-> this process)) game) 'life
+                   (- GAME_LIFE_SINGLE_INC) :source source-handle))))
+     (-> this health))
+    (((pickup-type eco-pill))
+     ;; Keep a full meter of small green eco in reserve while at maximum health.
+     (when (>= amount 0.0)
+       (seek! (-> this eco-pill) (-> this eco-pill-max) amount)
+       (when (and (>= (-> this eco-pill) FACT_ECO_PILL_MAX_DEFAULT)
+                  (< (-> this health) (-> this health-max)))
+         (-! (-> this eco-pill) FACT_ECO_PILL_MAX_DEFAULT)
+         (pickup-collectable! this (pickup-type eco-green)
+                              FACT_HEALTH_SMALL_INC
+                              (process->handle (-> this process)))))
+     (-> this eco-pill))
+    (((pickup-type money))
+     (adjust (-> (the target (-> this process)) game) 'money amount :source source-handle))
+    (((pickup-type fuel-cell))
+     (adjust (-> (the target (-> this process)) game) 'fuel-cell amount :source source-handle))
+    (((pickup-type buzzer))
+     (set! (-> this buzzer)
+           (adjust (-> (the target (-> this process)) game) 'buzzer amount :source source-handle))
+     (-> this buzzer))
+    (((pickup-type eco-red) (pickup-type eco-blue) (pickup-type eco-yellow))
+     (label collect-eco)
+     (when (= amount 0.0)
+       (return (if (= (-> this eco-type) kind) (-> this eco-level) 0.0)))
+     (when (!= (-> this eco-type) kind)
+       (set! (-> this eco-level) 0.0)
+       (set! (-> this eco-timeout) 0))
+     (set! (-> this eco-type) kind)
+     (let ((old-eco-level (-> this eco-level)))
+       (set! (-> this eco-level) 1.0)
+       ;; Gaining eco changes which objects the player can collide with.
+       (when (and (= old-eco-level 0.0) (< 0.0 (-> this eco-level)))
+         (set-time! (-> this eco-pickup-time))
+         (send-event (-> this process) 'reset-collide))
+       ;; The timeout is relative to the first pickup. Each refill adds time,
+       ;; up to a full charge measured from the current frame.
+       (set! (-> this eco-timeout)
+             (the time-frame
+               (min (the int (+ (-> this eco-timeout)
+                                (* (the int FACT_ECO_SINGLE_TIMEOUT) (the int amount))))
+                    (the int (+ FACT_ECO_FULL_TIMEOUT
+                                (- (current-time) (-> this eco-pickup-time)))))))
+       (when (>= (the int (- (-> this eco-timeout)
+                             (the uint (- (current-time) (-> this eco-pickup-time)))))
+                 (the int FACT_ECO_FULL_TIMEOUT))
+         (set! (-> this eco-level) 2.0)
+         (set-time! (-> this eco-pickup-time)))
+       ;; Debounce sound and vibration for repeated pickups from the same source.
+       (when (not (and (= (handle->process source-handle) (handle->process (-> this eco-source)))
+                       (not (time-passed? (seconds 0.5) :start (-> this eco-source-time)))))
+         (cpad-set-buzz! (-> *cpad-list* cpads 0) 1 127 (seconds 0.2))
+         (cpad-set-buzz! (-> *cpad-list* cpads 0) 0 17 (seconds 0.2))
+         (case kind
+           (((pickup-type eco-blue)) (sound-play "get-blue-eco"))
+           (((pickup-type eco-green)) (sound-play "get-green-eco"))
+           (((pickup-type eco-yellow)) (sound-play "get-yellow-eco"))
+           (((pickup-type eco-red)) (sound-play "get-red-eco"))))
+       (set! (-> this eco-source) source-handle)
+       (set-time! (-> this eco-source-time))
+       ;; Start the magnet once per blue eco charge. The tracker follows the
+       ;; player and sends 'eco-blue to objects that touch its sphere. Each
+       ;; object decides how to respond, e.g. an orb flies toward the player.
+       (when (= kind (pickup-type eco-blue))
+         (when (= old-eco-level 0.0)
+           (let ((owner (-> this process)))
+             (let ((tracker (activate-run-function (touch-tracker :to owner)
+                              touch-tracker-init
+                              (-> owner root trans)
+                              FACT_SUCK_BOUNCE_DIST
+                              (seconds 1))))
+               (send-event (as-process tracker) 'target owner)
+               (send-event (as-process tracker) 'event 'eco-blue)
+               ;; Keep tracking until the player loses blue eco.
+               (send-event (as-process tracker) 'exit
+                           (lambda () (send-event *target* 'query 'powerup (pickup-type eco-blue)))))
+             ;; The burst on the player only lasts 0.6 seconds.
+             (activate-set-to-run (process :from *4k-dead-pool* :to owner)
+               (lambda ((effect-owner process-drawable))
+                 (suspend-for (seconds 0.6)
+                   (send-event effect-owner 'effect 'eco-blue)))
+               owner)))))
+     (-> this eco-level))
+    (else ((method fact-info pickup-collectable!) this kind amount source-handle))))
+
+(defmethod find-entity-perm ((this game-info) (aid actor-id))
+  "Find an actor's saved record by ID, or return #f."
+  (let ((perms (-> this perm-list)))
+    (countdown (i (-> perms length) (the entity-perm #f))
+      (when (= aid (-> perms data i aid))
+        (return (-> perms data i))))))
+
+(defmethod copy-perms-from-level! ((this game-info) (lev level))
+  "Save the state of actors with a task. Replace existing records by actor ID."
+  (let ((perms (-> this perm-list))
+        (entities (-> lev bsp level entity)))
+    (dotimes (i (-> entities length))
+      (let ((perm (-> (the entity-actor (-> entities data i entity)) links perm)))
+        (when (nonzero? (-> perm task))
+          (let ((saved (find-entity-perm this (-> perm aid))))
+            (cond
+              (saved
+               (set! (-> saved quad) (-> perm quad)))
+              ((< (-> perms length) (-> perms allocated-length))
+               (set! (-> perms data (-> perms length) quad) (-> perm quad))
+               (+! (-> perms length) 1))))))))
+  (none))
+
+(defmethod copy-perms-to-level! ((this game-info) (lev level))
+  "Restore saved actor state and apply the same reset rules as a new try."
+  (let ((entities (-> lev bsp level entity)))
+    (dotimes (i (-> entities length))
+      (let* ((perm (-> (the entity-actor (-> entities data i entity)) links perm))
+             (saved (find-entity-perm this (-> perm aid))))
+        (when saved
+          (set! (-> perm quad) (-> saved quad))
+          (update-perm! perm 'try ENTITY_TRY_RESET_MASK)))))
+  (none))
+
+(defmethod print ((this continue-point))
+  (declare (segment debug))
+  (format #t "#<~A ~S @ #x~X>" (-> this type) (-> this name) this)
+  this)
+
+(defmethod debug-draw! ((this continue-point))
+  "Draw this checkpoint's position, name, and forward direction."
+  (declare (segment debug))
+  (add-debug-x #t (vu1-bucket debug-no-zbuf) (-> this trans) (new 'static 'rgba :r #xff :a #x80))
+  (add-debug-text-3d #t
+                     (vu1-bucket debug-no-zbuf)
+                     (-> this name)
+                     (-> this trans)
+                     :font-color-id (font-color white)
+                     :offset (new 'static 'vector2h :y 8))
+  (let ((forward (vector-z-quaternion! (new 'stack 'vector) (-> this quat))))
+    (add-debug-vector #t
+                      (vu1-bucket debug-no-zbuf)
+                      (-> this trans)
+                      forward
+                      (meters 2)
+                      (new 'static 'rgba :r #xff :g #x80 :a #x80)))
+  (none))
+
+(defun-debug trsq->continue-point ((transform trsq))
+  "Print a static-continue-point with this player transform and the current camera and levels."
+  (let ((target-level (level-get-target-inside *level*)))
+    (format #t "~%(static-continue-point ~A ()~%" (symbol->string (-> target-level name))))
+  (format #t
+          "                       (target ~m ~m ~m "
+          (-> transform trans x)
+          (-> transform trans y)
+          (-> transform trans z))
+  (format #t "~f ~f ~f ~f)~%"
+          (-> transform quat x) (-> transform quat y) (-> transform quat z) (-> transform quat w))
+  (let ((camera *math-camera*))
+    (format #t
+            "                       (camera ~m ~m ~m ~f ~f ~f "
+            (-> camera trans x)
+            (-> camera trans y)
+            (-> camera trans z)
+            (-> camera inv-camera-rot vector 0 x)
+            (-> camera inv-camera-rot vector 0 y)
+            (-> camera inv-camera-rot vector 0 z))
+    (format #t
+            "~f ~f ~f ~f ~f ~f)~%"
+            (-> camera inv-camera-rot vector 1 x)
+            (-> camera inv-camera-rot vector 1 y)
+            (-> camera inv-camera-rot vector 1 z)
+            (-> camera inv-camera-rot vector 2 x)
+            (-> camera inv-camera-rot vector 2 y)
+            (-> camera inv-camera-rot vector 2 z)))
+  (format #t
+          "                       (load '~A '~A '~A '~A '~A)~%"
+          (-> *load-state* vis-nick)
+          (-> *load-state* want 0 name)
+          (-> *load-state* want 0 display?)
+          (-> *load-state* want 1 name)
+          (-> *load-state* want 1 display?))
+  (format #t "                       )~%")
+  (none))
+
+(defun-debug game-task->string ((task game-task))
+  "Return the debug name of a game task."
+  (enum->string game-task task))
+
+(defmethod debug-print ((this game-info) (category symbol))
+  "Inspect game state and optionally print completed game tasks or saved entity permanents.
+   Pass #f for both categories."
+  (declare (segment debug))
+  (inspect this)
+  (when (or (not category) (= category 'game-task))
+    (format #t "~Tgame-task:~%")
+    (dotimes (i (game-task max))
+      (when (task-complete? this (the game-task i))
+        (format #t "~T~T~S~%" (game-task->string (the game-task i))))))
+  (when (or (not category) (= category 'entity-perm))
+    (format #t "~Tentity-perm:~%")
+    (let ((perms (-> this perm-list)))
+      (dotimes (i (-> perms length))
+        (format #t "~T~T~`entity-perm`P~%" (-> perms data i)))))
+  this)
+
+;; allocate storage for game info
+(let ((game *game-info*))
+  ;; Actor records are appended as levels unload.
+  (when (zero? (-> game perm-list))
+    (set! (-> game perm-list) (new 'global 'entity-perm-array MAX_ENTITY_PERMS))
+    (set! (-> game perm-list length) 0))
+  ;; Task records are indexed directly by game-task.
+  (when (zero? (-> game task-perm-list))
+    (let ((task-perms (new 'global 'entity-perm-array (game-task max))))
+      (set! (-> game task-perm-list) task-perms)
+      (dotimes (i (-> task-perms length))
+        (set! (-> task-perms data i task) (the game-task i)))
+      (entity-status-set! (-> task-perms data (game-task complete) status) task-complete)))
+  (when (zero? (-> game text-ids-seen))
+    (set! (-> game text-ids-seen) (new 'global 'array 'int32 MAX_SEEN_TEXT))
+    (set! (-> game text-ids-seen length) 0)
+    (none))
+  (if (zero? (-> game display-text-handle)) (set! (-> game display-text-handle) INVALID_HANDLE))
+  (if (not (-> game current-continue)) (set-continue! game *default-continue*))
+  (set! (-> game want-auto-save) #f)
+  (set! (-> game auto-save-proc) INVALID_HANDLE)
+  (set! (-> game auto-save-status) (mc-status-code ok))
+  (set! (-> game auto-save-card) 0)
+  (set! (-> game auto-save-which) -1))
+
+(defmethod you-suck-level ((this game-info))
+  "Count groups of five deaths since the last power cell, up to two."
+  (let ((deaths (-> this fuel-cell-deaths))
+        (count 0))
+    (cond
+      ((>= deaths 10) (set! count 2))
+      ((>= deaths 5) (set! count 1)))
+    count))
+
+(defmethod you-suck-scale ((this game-info))
+  "Scale the you-suck level to the range 0 to 1."
+  (* 0.5 (the float (you-suck-level this))))

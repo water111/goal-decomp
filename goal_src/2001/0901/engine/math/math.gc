@@ -226,4 +226,15 @@
       (sr.uw low low 1)
       (set! (-> generator seed) low))))
 
+(defmacro seek! (place target step)
+  `(set! ,place (seek ,place ,target ,step)))
+
 (none)
+
+(defmacro rand-float ()
+  "Use 23 random bits as the mantissa of a float in [1, 2), then subtract one."
+  (with-gensyms (value mantissa bits)
+    `(let* ((,value (the int (rand-uint31-gen *random-generator*)))
+            (,mantissa (ash ,value -8))
+            (,bits (logior #x3f800000 ,mantissa)))
+       (+ -1.0 (the-as float ,bits)))))

@@ -575,9 +575,14 @@ impl<'a> FileCompiler<'a> {
                 let lambda = self.compile_lambda(args)?;
                 self.lower(lambda, form)
             }
-            sym!("new") => self.compile_new(args, form, at, statement_position),
+            sym!("new") => self.compile_new(args, form, statement_position),
             sym!("the") | sym!("the-as") => self.compile_cast(op, args, form),
             sym!("method") => self.compile_method(args, form),
+            sym!("method-id") => {
+                let [owner, name] = args.collect_exact(&self.goos.heap)?;
+                let (id, _, _) = self.method_signature(owner.symi_e()?, name.symi_e()?, form)?;
+                Ok(self.simple_val("int", ValKind::Constant(Constant::Int(id as i64))))
+            }
             sym!("type-of") => {
                 let [arg] = args.collect_exact(&self.goos.heap)?;
                 let value = self.compile_form(arg, false)?;
@@ -726,11 +731,37 @@ impl<'a> FileCompiler<'a> {
         Ok(Val::new(ty, ValKind::Local(reg)))
     }
 
+    fn stack_object_size(
+        &mut self,
+        name: SymId,
+        args: &[BoundArg],
+        form: Object,
+    ) -> Result<u32, Error> {
+        let size = self.defs.lookup_type(&self.goos.st, name, form.span_e()?)?.flag_size();
+        if name != sym!("array") {
+            return Ok(size);
+        }
+
+        // The boxed array constructor writes the elements right after the header.
+        let [element, count] = args else {
+            return Err(form.err("expected array element type and count"));
+        };
+        let element = match self.quoted_symbol(element.form) {
+            Some(name) => name,
+            None => element.form.symi_e()?,
+        };
+        let ty = self.specs.simple(element);
+        let stride = self.field_layout(ty, false, form)?.stride;
+        self.constant_u32(count.form)?
+            .checked_mul(stride)
+            .and_then(|bytes| size.checked_add(bytes))
+            .ok_or_else(|| form.err("array size overflow"))
+    }
+
     fn compile_new(
         &mut self,
         mut args: ListIterator,
         form: Object,
-        at: SpanRef,
         statement_position: bool,
     ) -> Result<Val, Error> {
         let (heap, spec, name) = self.new_args(&mut args)?;
@@ -762,7 +793,7 @@ impl<'a> FileCompiler<'a> {
         let args = self.bind_keywords(&new, args, 2, form)?;
         let func = self.copy_to_gpr(&new, form)?;
         let heap_val = if on_stack {
-            let size = self.defs.lookup_type(&self.goos.st, name, at)?.flag_size();
+            let size = self.stack_object_size(name, &args, form)?;
             let symbol = self.ty("symbol");
             self.stack_address(symbol, size, form)?
         } else {

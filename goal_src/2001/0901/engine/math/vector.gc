@@ -565,7 +565,7 @@
 
 (defun vector4-lerp! ((out vector) (a vector) (b vector) (alpha float))
   "Interpolate all four components from a to b."
-  (declare (inline))
+  (declare (allow-inline))
   (l.q vf1 a)
   (l.q vf2 b)
   (m vf4 alpha)
@@ -580,7 +580,7 @@
   (clamp-lerp (set! (-> out quad) (-> a quad))
               (set! (-> out quad) (-> b quad))
               alpha
-              (vector4-lerp! out a b alpha))
+              ((inline vector4-lerp!) out a b alpha))
   out)
 
 (defun vector-degi ((out vector4w) (angles vector))
