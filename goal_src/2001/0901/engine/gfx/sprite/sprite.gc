@@ -1053,8 +1053,12 @@
   "Allocate space for oriented sprites. Only the first group is used."
   (new-sprite-array sprite-vec-data-3d group-0-size group-1-size))
 
-(define *sprite-array-2d* (new 'global 'sprite-array-2d 1920 128))
-(define *sprite-array-3d* (new 'global 'sprite-array-3d 256 0))
+(defconstant SPRITE_WORLD_COUNT 1920)
+(defconstant SPRITE_SCREEN_COUNT 128)
+(defconstant SPRITE_3D_COUNT 256)
+
+(define *sprite-array-2d* (new 'global 'sprite-array-2d SPRITE_WORLD_COUNT SPRITE_SCREEN_COUNT))
+(define *sprite-array-3d* (new 'global 'sprite-array-3d SPRITE_3D_COUNT 0))
 
 (defun sprite-set-3d-quaternion! ((sprite-data sprite-vec-data-3d) (quat quaternion))
   "Store xyz with the sign chosen so the missing w is nonnegative.

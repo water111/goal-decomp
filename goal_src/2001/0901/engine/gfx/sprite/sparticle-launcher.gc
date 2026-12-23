@@ -23,9 +23,9 @@
                 (enum->string sp-field-id (-> init-spec field))
                 (-> init-spec initial-valuef)
                 (-> init-spec initial-valuef)
-                (-> init-spec initial-valuef)))
-      (+! i 1)))
-  (the sparticle-launcher 0))
+                (-> init-spec initial-valuef))
+        (+! i 1))))
+  (the sparticle-launcher (none)))
 
 (define *part-id-table* (new 'global 'array sparticle-launcher 4096))
 
@@ -250,68 +250,54 @@
 
 
 (defun sp-queue-launch ((sys sparticle-system) (launcher sparticle-launcher) (pos vector))
-  "Append a particle launch request while the launcher is busy, returning the new queue size. Print
-   an error and return zero when the fixed queue is full."
+  "Defer a launch until particle processing finishes. Drop it if the queue is full."
   (let ((queue *sp-launch-queue*))
-
-    ;; make sure we have room in the queue
     (when (= (-> queue in-use) SPARTICLE_QUEUE_SIZE)
       (format 0 "ERROR: sp-launch-particles called during processing, and queue is full~%")
       (return (none)))
-    ;; make a new entry in the queue
     (let ((entry (-> queue queue (-> queue in-use))))
       (set! (-> entry sp-system) sys)
       (set! (-> entry sp-launcher) launcher)
       (vector-copy! (-> entry pos) pos))
     (set! (-> queue in-use) (1+ (-> queue in-use)))))
 
-(defun sp-adjust-launch ((launchinfo sparticle-launchinfo) (cpuinfo sparticle-cpuinfo) (init-specs (inline-array sp-field-init-spec)))
-  "Read a launcher's launch-field specs and apply its launch rotation, cone direction, and optional
-   Y rotation to the particle's position, velocity, acceleration, and stored cone orientation."
+(defun sp-adjust-launch ((launchinfo sparticle-launchinfo) (cpuinfo sparticle-cpuinfo)
+                         (init-specs (inline-array sp-field-init-spec)))
+  "Rotate the initial velocity and offset the particle along the launch cone."
   (let ((local-info (new 'stack-no-clear 'sparticle-launchinfo)))
     (let ((rot-mat (new 'stack-no-clear 'matrix))
           (cone-axis (new 'stack-no-clear 'vector)))
-      ;; use the field-init-spec to create a totally new launchinfo.
-      (sp-init-fields! (&-> local-info launchrot x)
-                       init-specs
-                       (sp-field-id launch-fields-start)
-                       (sp-field-id launch-fields-end)
-                       #t)
-      ;; rotate vel to include the launchrot and conerot
+      (set! init-specs (sp-init-fields! (&-> local-info launchrot x) init-specs
+                                         (sp-field-id launch-fields-start)
+                                         (sp-field-id launch-fields-end) #t))
       (matrix-rotate-xyz! rot-mat (-> local-info launchrot))
       (vector3s-matrix*! (-> cpuinfo vel) (-> cpuinfo vel) rot-mat)
       (matrix-rotate-xyz! rot-mat (-> local-info conerot))
       (vector3s-matrix*! (-> cpuinfo vel) (-> cpuinfo vel) rot-mat)
-      ;; cone axis (pre-rotation to local, y is default, but there's a flag for z)
+      ;; Measure the cone radius along local Y or Z before rotating the offset.
       (if (logtest? (sp-cpuinfo-flag launch-along-z) (-> cpuinfo flags))
         (vector-set! cone-axis 0.0 0.0 (-> local-info coneradius) 1.0)
         (vector-set! cone-axis 0.0 (-> local-info coneradius) 0.0 1.0))
-      ;; rotate cone
       (vector-matrix*! cone-axis cone-axis rot-mat)
-      ;; Add the rotated cone-radius offset to the launch position.
       (+! (-> launchinfo launchrot x) (-> cone-axis x))
       (+! (-> launchinfo launchrot y) (-> cone-axis y))
-      (+! (-> launchinfo launchrot z) (-> cone-axis z)))
-    ;; if desired, apply addition y rotation.
-    (when (!= 0.0 (-> local-info rotate-y))
-      (let ((yrot-mat (new 'stack-no-clear 'matrix)))
-        (matrix-rotate-y! yrot-mat (-> local-info rotate-y))
-        (vector3s-rotate*! (the vector3s (-> launchinfo launchrot)) (the vector3s (-> launchinfo launchrot)) yrot-mat)
-        (vector3s-rotate*! (-> cpuinfo vel) (-> cpuinfo vel) yrot-mat)
-        ;; optionally rotate acc.
-        (if (not (logtest? (sp-cpuinfo-flag use-global-acc) (-> cpuinfo flags)))
-          (vector3s-rotate*! (-> cpuinfo accel) (-> cpuinfo accel) yrot-mat)))
-      ;; Keep the stored cone orientation aligned with the additional Y rotation when requested.
-      (if (logtest? (sp-cpuinfo-flag set-conerot) (-> cpuinfo flags))
-        (set! (-> launchinfo conerot y) (+ (deg 90) (-> local-info rotate-y))))))
+      (+! (-> launchinfo launchrot z) (-> cone-axis z))
+      (when (!= 0.0 (-> local-info rotate-y))
+        (let ((yrot-mat (new 'stack-no-clear 'matrix)))
+          (matrix-rotate-y! yrot-mat (-> local-info rotate-y))
+          (vector3s-rotate*! (the vector3s (-> launchinfo launchrot))
+                            (the vector3s (-> launchinfo launchrot)) yrot-mat)
+          (vector3s-rotate*! (-> cpuinfo vel) (-> cpuinfo vel) yrot-mat)
+          (if (not (logtest? (sp-cpuinfo-flag use-global-acc) (-> cpuinfo flags)))
+            (vector3s-rotate*! (-> cpuinfo accel) (-> cpuinfo accel) yrot-mat)))
+        (if (logtest? (sp-cpuinfo-flag set-conerot) (-> cpuinfo flags))
+          (set! (-> launchinfo conerot y) (+ (deg 90) (-> local-info rotate-y)))))))
   (none))
 
 (defun sp-euler-convert ((launchinfo sparticle-launchinfo) (cpuinfo sparticle-cpuinfo))
-  "Convert the launch cone Euler angles to the xyz-only quaternion expected by 3D sprites, choosing
-   a positive implicit w, and store the rotation step as a full quaternion."
+  "Convert the launch orientation and rotation per frame to quaternions."
   (let ((euler (new 'stack-no-clear 'vector))
         (quat (new 'stack-no-clear 'quaternion)))
-    ;; convert conerot to a quaternion
     (vector-set! euler (-> launchinfo conerot x) (-> launchinfo conerot y) (-> launchinfo conerot z) 1.0)
     (quaternion-zxy! quat euler)
     (sprite-set-3d-quaternion! (the sprite-vec-data-3d launchinfo) quat)
@@ -319,8 +305,7 @@
   (none))
 
 (defun sp-rotate-system ((launchinfo sparticle-launchinfo) (cpuinfo sparticle-cpuinfo) (rot sprite-vec-data-3d))
-  "Rotate a particle's launch offset, velocity, and local acceleration by the owning system's
-   xyz-only quaternion."
+  "Rotate the launch offset, velocity and local acceleration into the parent frame."
   (let ((rot-mat (new 'stack-no-clear 'matrix)))
     (let ((quat (new 'stack-no-clear 'quaternion)))
       (sprite-get-3d-quaternion! quat rot)
@@ -357,7 +342,7 @@
          (tint :reg vf5) (fade :reg vf6))
     (l.q origin-v pos)
     (m max-color (the-as uint 255.0))
-    (let ((birthinfo (new 'static 'sparticle-birthinfo))
+    (let ((birthinfo (new 'static 'sparticle-birthinfo :num-to-birth 1.0))
           (sprite-spec (&+ (-> launcher init-specs) 0))
           (launch-spec (&+ (-> launcher init-specs) 0))
           (origin (new 'stack-no-clear 'vector)))
@@ -374,94 +359,78 @@
         (else
           (+! (-> launcher birthaccum) (* rate (-> birthinfo num-to-birth)))
           (when (< (-> launcher birthaccum) 1.0) (return (none)))))
-      (loop
-        (let ((sprite-tmp (new 'stack-no-clear 'sprite-vec-data-3d))
+      ;; MATCH: (loop ...) omits the condition at the end of the loop.
+      (while #t
+        (let ((cpuinfo (the sparticle-cpuinfo #f))
+              (sprite-tmp (new 'stack-no-clear 'sprite-vec-data-2d))
               (group-index 0))
           (when (and launch-control (-> launch-control group)
                      (logtest? (-> launch-control group flags) (sp-group-flag screen-space)))
             (set! group-index 1))
-          ;; BUG: The group flags are also read when launch-control is #f.
-          (let ((cpuinfo (if (logtest? (-> launch-control group flags) (sp-group-flag randomize-order))
-                             (sp-get-particle sys group-index launch-state)
-                             (sp-get-particle sys group-index (the sparticle-launch-state #f))))
-                (sprite-2d (the sprite-vec-data-2d sprite-tmp))
-                (launchinfo (the sparticle-launchinfo sprite-tmp)))
-            (unless cpuinfo
-              (return (none)))
+          ;; BUG: The group flags are read even when launch-control is #f.
+          (if (logtest? (-> launch-control group flags) (sp-group-flag randomize-order))
+              (set! cpuinfo (sp-get-particle sys group-index launch-state))
+              (set! cpuinfo (sp-get-particle sys group-index (the sparticle-launch-state #f))))
+          (unless cpuinfo
+            (return (none)))
 
-            (let ((cpu-spec (sp-init-fields! (&-> sprite-tmp x-y-z-sx x) sprite-spec
-                                             (sp-field-id sprite-fields-start)
-                                             (sp-field-id sprite-fields-end) #t)))
-              (set! launch-spec (sp-init-fields! (&-> cpuinfo omega) cpu-spec
-                                                 (sp-field-id cpu-fields-start)
-                                                 (sp-field-id cpu-fields-end) #t)))
+          (let* ((first-spec sprite-spec)
+                 (cpu-spec (sp-init-fields! (&-> sprite-tmp x) first-spec
+                                            (sp-field-id sprite-fields-start)
+                                            (sp-field-id sprite-fields-end) #t)))
+            (set! launch-spec (sp-init-fields! (&-> cpuinfo omega) cpu-spec
+                                               (sp-field-id cpu-fields-start)
+                                               (sp-field-id cpu-fields-end) #t))
             (unless (-> sys is-3d)
               (cond
                 ((logtest? (-> launch-control group flags) (sp-group-flag screen-space))
                  (if launch-control
-                     (set! (-> sprite-2d matrix) (the sprite-matrix-mode (-> launch-control matrix)))
-                     (set! (-> sprite-2d matrix) (sprite-matrix-mode camera))))
+                     (set! (-> sprite-tmp matrix) (the sprite-matrix-mode (-> launch-control matrix)))
+                     (set! (-> sprite-tmp matrix) (sprite-matrix-mode camera))))
                 (else
-                  (set! (-> sprite-2d matrix)
+                  (set! (-> sprite-tmp matrix)
                         (if (logtest? (-> cpuinfo flags) (sp-cpuinfo-flag no-fog))
                             (sprite-matrix-mode screen)
                             (sprite-matrix-mode camera)))))
-              (set! (-> sprite-2d rot) (low-deg (high-deg (-> sprite-2d rot)))))
+              (set! (-> sprite-tmp rot) (low-deg (high-deg (-> sprite-tmp rot)))))
 
             ;; Distortion sprites use the color channels for radii.
             (unless (logtest? (-> cpuinfo flags) (sp-cpuinfo-flag aux-list))
               (l.q color (-> sprite-tmp color))
               (min.vf color :xyz color max-color :x)
-              (s.q color (-> sprite-tmp color)))
-            ;; set up orbit (see sparticle-launcher-h.gc)
-            (when (and launch-control (logtest? (-> cpuinfo flags) (sp-cpuinfo-flag orbit)))
-              (let* ((axis-angle (-> launchinfo launchrot x))
-                     (axis-x (cos axis-angle))
-                     (axis-z (- (sin axis-angle))))
-                (set! (-> cpuinfo radius) (-> launchinfo launchrot z))
-                (quaternion-axis-angle! (-> cpuinfo rotvel3d)
-                                        axis-x
-                                        0.0
-                                        axis-z
-                                        (-> launchinfo launchrot y)))
-              ;; Orbit updates use the parent particle's renderer record as their center.
-              (set! (-> cpuinfo user-sprite) (-> launch-state sprite sprite)))
+              (set! (-> sprite-tmp color quad) color))
+            ;; For orbits, X and Y specify the axis angle and rotation step. Z stores the radius.
+            (when (and (logtest? (-> cpuinfo flags) (sp-cpuinfo-flag orbit)) launch-control)
+              (let ((axis-x (cos (-> sprite-tmp x)))
+                    (axis-z (- (sin (-> sprite-tmp x)))))
+                (set! (-> cpuinfo radius) (-> sprite-tmp z))
+                (quaternion-axis-angle! (-> cpuinfo rotvel3d) axis-x 0.0 axis-z (-> sprite-tmp y))
+                (set! (-> cpuinfo user-sprite) (-> launch-state sprite sprite))))
 
+            ;; Bind the first idle child launcher with the requested ID.
             (set! (-> cpuinfo binding) #f)
+            (when (and launch-state (nonzero? (-> launch-state group-item binding)))
+              (let ((binding-id (-> launch-state group-item binding)))
+                (dotimes (i (-> launch-control length))
+                  (when (and (= (-> launch-control data i group-item launcher) binding-id)
+                             (zero? (logand (-> launch-control data i flags) (sp-launch-state-flags enabled))))
+                    (logior! (-> launch-control data i flags) (sp-launch-state-flags enabled))
+                    (set! (-> launch-control data i origin) (-> cpuinfo sprite x-y-z-sx))
+                    (if (-> sys is-3d)
+                        (set! (-> launch-control data i sprite3d) (the sprite-vec-data-3d (-> cpuinfo sprite)))
+                        (set! (-> launch-control data i sprite3d) #f))
+                    (set! (-> launch-control data i sprite) cpuinfo)
+                    (set! (-> cpuinfo binding) (-> launch-control data i))
+                    (set! i (-> launch-control length))))))
 
-            ;; handle bound sprites
-            (when (and launch-state (!= 0 (-> launch-state group-item binding)))
-              (let ((binding-id (-> launch-state group-item binding))
-                    (state-index 0)
-                    (binding-installed? #f))
-                ;; iterate through launcher looking for a dead launcher matching binding
-                (while (and (< state-index (-> launch-control length)) (not binding-installed?))
-                  (let ((candidate (-> launch-control data state-index)))
-                    (when (and (= (-> candidate group-item launcher) binding-id)
-                               (not (logtest? (-> candidate flags) (sp-launch-state-flags enabled))))
-                      ;; found it, enable!
-                      (logior! (-> candidate flags) (sp-launch-state-flags enabled))
-                      ;; link
-                      (set! (-> candidate origin) (-> cpuinfo sprite x-y-z-sx))
-                      (set! (-> candidate sprite3d)
-                            (if (-> sys is-3d)
-                                (the sprite-vec-data-3d (-> cpuinfo sprite))
-                                (the sprite-vec-data-3d #f)))
-                      (set! (-> candidate sprite) cpuinfo)
-                      (set! (-> cpuinfo binding) candidate)
-                      (set! binding-installed? #t)))
-                  (+! state-index 1))))
-
-            ;; check if there are any leftover fields that adjust the launch
-            (when (< (the int16 (-> launch-spec 0 field)) (the int (sp-field-id launch-fields-end)))
-              (sp-adjust-launch launchinfo cpuinfo launch-spec))
-            ;; 3D euler -> quaternion update
+            ;; The launch fields reuse the sprite's position and rotation vectors.
+            (let ((spec launch-spec))
+              (when (>= (sp-field-id spt-rotate-y) (-> spec 0 field))
+                (sp-adjust-launch (the sparticle-launchinfo sprite-tmp) cpuinfo spec)))
             (when (-> sys is-3d)
-              (sp-euler-convert launchinfo cpuinfo))
-            (when (and launch-state
-                       (!= (-> launch-state sprite3d) #f)
-                       (!= 0 (-> launch-state sprite3d)))
-              (sp-rotate-system launchinfo cpuinfo (-> launch-state sprite3d)))
+              (sp-euler-convert (the sparticle-launchinfo sprite-tmp) cpuinfo))
+            (when (and launch-state (-> launch-state sprite3d) (nonzero? (-> launch-state sprite3d)))
+              (sp-rotate-system (the sparticle-launchinfo sprite-tmp) cpuinfo (-> launch-state sprite3d)))
 
             (l.q color (-> sprite-tmp x-y-z-sx))
             (add color :xyz color origin-v)
@@ -469,71 +438,69 @@
 
             (particle-adgif (-> cpuinfo adgif) (-> birthinfo sprite) (-> cpuinfo flags))
 
-            ;; run user-provided birth callback
-            (when (-> birthinfo birth-func)
-              ((-> birthinfo birth-func) sys cpuinfo sprite-tmp launcher launch-state))
+            (let ((birth-func (-> birthinfo birth-func)))
+              (when birth-func
+                (birth-func sys cpuinfo (the sprite-vec-data-3d sprite-tmp) launcher launch-state)))
 
-            ;; play sound. Use a single birth accumulator in the launcher def itself.
-            (when (!= (-> birthinfo sound) 0)
-              (+! (-> launcher soundaccum) (-> (-> birthinfo sound) num))
-              (let ((sound-remainder (- (-> launcher soundaccum) 1.0)))
-                ;; The assembly tests the sign bit of the subtraction result directly.
-                (when (>= (the-as int sound-remainder) 0)
-                  (set! (-> launcher soundaccum) sound-remainder)
-                  (sound-play-by-spec (-> birthinfo sound) (new-sound-id) origin))))
+            ;; Sound frequency is per particle, shared across launches.
+            (when (nonzero? (-> birthinfo sound))
+              (+! (-> launcher soundaccum) (-> birthinfo sound num))
+              (when (>= (-> launcher soundaccum) 1.0)
+                (+! (-> launcher soundaccum) -1.0)
+                (sound-play-by-spec (-> birthinfo sound) (new-sound-id) origin)))
 
-            ;; Handle distortion sprites - these are processed like normal on CPU,
-            ;; but passed to a different list for rendering
+            ;; Send distortion sprites to the auxiliary list.
             (when (logtest? (-> cpuinfo flags) (sp-cpuinfo-flag aux-list))
               (set! (-> cpuinfo func) add-to-sprite-aux-list)
               ;; Distortion sprites stay alive at zero alpha.
               (set! (-> sprite-tmp a) 0.0)
               (set! (-> cpuinfo fade a) 0.0)
               (logclear! (-> cpuinfo flags) (sp-cpuinfo-flag die-when-faded))
-              (let ((turns (-> sprite-2d flag)))
-                (when (< turns 3) (set! (-> sprite-2d flag) 3))
-                (when (> turns 11) (set! (-> sprite-2d flag) 11))))
+              (let ((turns (-> sprite-tmp warp-turns)))
+                (when (< turns DISTORT_MIN_TURNS)
+                  (set! (-> sprite-tmp warp-turns) DISTORT_MIN_TURNS))
+                (when (> turns DISTORT_MAX_TURNS)
+                  (set! (-> sprite-tmp warp-turns) DISTORT_MAX_TURNS))))
 
-            ;; check if particle is in each level and set appropriate flags.
-            ;; this is used to kill particles when a level unloads.
+            ;; Tag particles for removal when the launcher's level unloads.
             (cond
               ((and (>= (the int launcher) (the int (-> *level* level0 heap base)))
-                    (< (the int launcher) (the int (-> *level* level0 heap top-base))))
+                    (< (the int launcher) (the int (-> *level* level0 heap top))))
                (logior! (-> cpuinfo flags) (sp-cpuinfo-flag level0)))
               ((and (>= (the int launcher) (the int (-> *level* level1 heap base)))
-                    (< (the int launcher) (the int (-> *level* level1 heap top-base))))
+                    (< (the int launcher) (the int (-> *level* level1 heap top))))
                (logior! (-> cpuinfo flags) (sp-cpuinfo-flag level1))))
 
-            ;; apply time-of-day coloring
             (when (and (logtest? (-> cpuinfo flags) (sp-cpuinfo-flag use-time-of-day-color))
-                       (not (logtest? (-> cpuinfo flags) (sp-cpuinfo-flag aux-list))))
-              (l.q color (-> *time-of-day-context* current-prt-color))
+                       (zero? (logand (-> cpuinfo flags) (sp-cpuinfo-flag aux-list))))
+              (let ((tod-color (-> *time-of-day-context* current-prt-color)))
+                (l.q color tod-color))
               (l.q tint (-> sprite-tmp color))
               (l.q fade (-> cpuinfo fade))
               (mul tint :xyz tint color)
               (mul fade :xyz fade color)
               (s.q tint (-> sprite-tmp color))
-              (s.q fade (-> cpuinfo fade)))
+              (set! (-> cpuinfo fade quad) fade))
 
             (set! (-> cpuinfo key) (if launch-control launch-control (the sparticle-launch-control 0)))
             ;; Start invisible. The first update restores the requested alpha.
             (let ((out (-> cpuinfo sprite)))
               (l.q position (-> sprite-tmp x-y-z-sx))
-              (l.q rotation (-> sprite-tmp qx-qy-qz-sy))
+              (l.q rotation (-> sprite-tmp flag-rot-sy))
               (l.q rgba (-> sprite-tmp color))
               (s.q position (-> out x-y-z-sx))
               (s.q rotation (-> out flag-rot-sy))
               (sub rgba :w vf0 vf0 :w)
-              (s.q rgba (-> out color)))
+              (set! (-> out color quad) rgba))
             (logior! (-> cpuinfo flags) (sp-cpuinfo-flag just-launched))
-            (set! (-> cpuinfo cache-alpha) (-> sprite-tmp a)))
-          (cond
-            (launch-state
-              (+! (-> launch-state accum) -1.0)
-              (when (< (-> launch-state accum) 1.0) (return (none))))
-            (else
-              (+! (-> launcher birthaccum) -1.0)
-              (when (< (-> launcher birthaccum) 1.0) (return (none)))))))
+            (set! (-> cpuinfo cache-alpha) (-> sprite-tmp a))))
+        (cond
+          (launch-state
+            (+! (-> launch-state accum) -1.0)
+            (when (< (-> launch-state accum) 1.0) (return (none))))
+          (else
+            (+! (-> launcher birthaccum) -1.0)
+            (when (< (-> launcher birthaccum) 1.0) (return (none))))))
       (none))))
 
 (defmacro launch-particles (particle origin &key (system '*sp-particle-system-2d*)
@@ -554,9 +521,14 @@
 
 (defconstant SP_UNSET_COLOR 99999.0)
 
+(defmacro sp-tint-field! (place saved tint)
+  `(if (= SP_UNSET_COLOR ,place)
+       (set! ,place ,saved)
+       (*! ,place ,tint)))
+
 (defun sp-relaunch-setup-fields ((user object) (launcher sparticle-launcher)
                                  (cpuinfo sparticle-cpuinfo) (sprite sprite-vec-data-3d))
-  "Reapply the launcher fields to a live particle, preserving the level flags."
+  "Reapply the launcher fields to a live particle."
   (let ((first-spec (&+ (-> launcher init-specs) 0))
         (level-flags (logand (-> cpuinfo flags) (sp-cpuinfo-flag level0 level1))))
     (set! (-> cpuinfo next-launcher) (the basic 0))
@@ -564,95 +536,79 @@
       ;; Tint only the components written by the launcher. Restore the others
       ;; from the particle so that a relaunch doesn't tint them a second time.
       ((and (logtest? (-> cpuinfo flags) (sp-cpuinfo-flag use-time-of-day-color))
-            (not (logtest? (sp-cpuinfo-flag aux-list) (-> cpuinfo flags))))
-       (let ((saved-r (-> sprite r-g-b-a x))
-             (saved-g (-> sprite r-g-b-a y))
-             (saved-b (-> sprite r-g-b-a z))
-             (saved-fade-r (-> cpuinfo fade x))
-             (saved-fade-g (-> cpuinfo fade y))
-             (saved-fade-b (-> cpuinfo fade z)))
-         (set! (-> sprite r-g-b-a x) SP_UNSET_COLOR)
-         (set! (-> sprite r-g-b-a y) SP_UNSET_COLOR)
-         (set! (-> sprite r-g-b-a z) SP_UNSET_COLOR)
-         (set! (-> cpuinfo fade x) SP_UNSET_COLOR)
-         (set! (-> cpuinfo fade y) SP_UNSET_COLOR)
-         (set! (-> cpuinfo fade z) SP_UNSET_COLOR)
-         (let ((next-spec (sp-init-fields! (&-> sprite x-y-z-sx x)
+            (zero? (logand (-> cpuinfo flags) (sp-cpuinfo-flag aux-list))))
+       (let ((saved-r (-> sprite r))
+             (saved-g (-> sprite g))
+             (saved-b (-> sprite b))
+             (saved-fade-r (-> cpuinfo fade r))
+             (saved-fade-g (-> cpuinfo fade g))
+             (saved-fade-b (-> cpuinfo fade b)))
+         (set! (-> sprite r) SP_UNSET_COLOR)
+         (set! (-> sprite g) SP_UNSET_COLOR)
+         (set! (-> sprite b) SP_UNSET_COLOR)
+         (set! (-> cpuinfo fade r) SP_UNSET_COLOR)
+         (set! (-> cpuinfo fade g) SP_UNSET_COLOR)
+         (set! (-> cpuinfo fade b) SP_UNSET_COLOR)
+         (let ((next-spec (sp-init-fields! (&-> sprite x)
                                            first-spec
                                            (sp-field-id sprite-fields-start)
                                            (sp-field-id sprite-fields-end)
                                            #f)))
-           (sp-init-fields! (&-> cpuinfo omega) next-spec (sp-field-id cpu-fields-start) (sp-field-id cpu-fields-end) #f))
+           (sp-init-fields! (&-> cpuinfo omega) next-spec
+                            (sp-field-id cpu-fields-start) (sp-field-id cpu-fields-end) #f))
          ;; Preserve the level bits across reinitialization.
          (logior! (-> cpuinfo flags) level-flags)
          ;; MATCH: The level lookup result is discarded.
          (if (logtest? (-> cpuinfo flags) (sp-cpuinfo-flag level1)) (-> *level* level1) (-> *level* level0))
 
-         ;; apply time-of-day tinting
-         (let ((tod-color (-> *time-of-day-context* current-prt-color)))
-           (if (= SP_UNSET_COLOR (-> sprite r-g-b-a x))
-               (set! (-> sprite r-g-b-a x) saved-r)
-               (set! (-> sprite r-g-b-a x) (* (-> sprite r-g-b-a x) (-> tod-color x))))
-           (if (= SP_UNSET_COLOR (-> sprite r-g-b-a y))
-               (set! (-> sprite r-g-b-a y) saved-g)
-               (set! (-> sprite r-g-b-a y) (* (-> sprite r-g-b-a y) (-> tod-color y))))
-           (if (= SP_UNSET_COLOR (-> sprite r-g-b-a z))
-               (set! (-> sprite r-g-b-a z) saved-b)
-               (set! (-> sprite r-g-b-a z) (* (-> sprite r-g-b-a z) (-> tod-color z))))
-           (if (= SP_UNSET_COLOR (-> cpuinfo fade x))
-               (set! (-> cpuinfo fade x) saved-fade-r)
-               (set! (-> cpuinfo fade x) (* (-> cpuinfo fade x) (-> tod-color x))))
-           (if (= SP_UNSET_COLOR (-> cpuinfo fade y))
-               (set! (-> cpuinfo fade y) saved-fade-g)
-               (set! (-> cpuinfo fade y) (* (-> cpuinfo fade y) (-> tod-color y))))
-           (if (= SP_UNSET_COLOR (-> cpuinfo fade z))
-               (set! (-> cpuinfo fade z) saved-fade-b)
-               (set! (-> cpuinfo fade z) (* (-> cpuinfo fade z) (-> tod-color z)))))))
+         (let ((tint (-> *time-of-day-context* current-prt-color)))
+           (sp-tint-field! (-> sprite r) saved-r (-> tint x))
+           (sp-tint-field! (-> sprite g) saved-g (-> tint y))
+           (sp-tint-field! (-> sprite b) saved-b (-> tint z))
+           (sp-tint-field! (-> cpuinfo fade r) saved-fade-r (-> tint x))
+           (sp-tint-field! (-> cpuinfo fade g) saved-fade-g (-> tint y))
+           (sp-tint-field! (-> cpuinfo fade b) saved-fade-b (-> tint z)))))
       (else
-        ;; no time-of-day trick needed, just re-init fields.
-        (let ((next-spec (sp-init-fields! (&-> sprite x-y-z-sx x)
+        (let ((next-spec (sp-init-fields! (&-> sprite x)
                                           first-spec
                                           (sp-field-id sprite-fields-start)
                                           (sp-field-id sprite-fields-end)
                                           #f)))
-          (sp-init-fields! (&-> cpuinfo omega) next-spec (sp-field-id cpu-fields-start) (sp-field-id cpu-fields-end) #f)))))
+          (sp-init-fields! (&-> cpuinfo omega) next-spec
+                           (sp-field-id cpu-fields-start) (sp-field-id cpu-fields-end) #f)))))
   (none))
 
 (defun sp-relaunch-particle-2d ((user object) (launcher sparticle-launcher)
                                 (cpuinfo sparticle-cpuinfo) (sprite sprite-vec-data-3d))
-  "Reinitialize a 2D particle, then route auxiliary-list particles back onto the
-   sprite aux list (their func is reset by the field re-init, so it must be re-installed)."
+  "Reapply the launch fields and restore the distortion callback if needed."
   (sp-relaunch-setup-fields user launcher cpuinfo sprite)
   (when (logtest? (-> cpuinfo flags) (sp-cpuinfo-flag aux-list))
     (set! (-> cpuinfo func) add-to-sprite-aux-list)
-    ;; aux-list (distortion) particles are forced fully transparent, so clear die-when-faded
-    ;; (alpha == 0 would otherwise auto-kill them instantly).
-    (set! (-> sprite r-g-b-a w) 0.0)
-    (set! (-> cpuinfo fade w) 0.0)
+    ;; Distortion sprites stay alive at zero alpha.
+    (set! (-> sprite a) 0.0)
+    (set! (-> cpuinfo fade a) 0.0)
     (logclear! (-> cpuinfo flags) (sp-cpuinfo-flag die-when-faded)))
   (none))
 
 (defun sp-relaunch-particle-3d ((user object) (launcher sparticle-launcher)
                                 (cpuinfo sparticle-cpuinfo) (sprite sprite-vec-data-3d))
-  "Reinitialize a 3D particle, then rebuild its orientation. The old quaternion is
-   saved (w recovered as sqrt(1-x^2-y^2-z^2) since sprites don't store w), the re-init'd euler
-   rotation is converted with quaternion-zxy!, optionally composed with the old quat
-   (left/right-multiply-quat flags), and stored back with w forced non-negative. Also rescales
-   rot-syvel by the ticks-per-frame (5 at 60hz / 6 at 50hz) and rebuilds rotvel3d."
-  ;; do all the 3d-specific stuff here, the general relaunch only does 2d fields.
-  (let ((parent-quat (new 'stack-no-clear 'quaternion)))
-    (sprite-get-3d-quaternion! parent-quat sprite)
-    (set! (-> sprite qx-qy-qz-sy x) 0.0)
-    (set! (-> sprite qx-qy-qz-sy y) 0.0)
-    (set! (-> sprite qx-qy-qz-sy z) 0.0)
+  "Apply the new rotation alone or compose it with the previous rotation."
+  (let ((old-quat (new 'stack-no-clear 'quaternion)))
+    (sprite-get-3d-quaternion! old-quat sprite)
+    (set! (-> sprite qx) 0.0)
+    (set! (-> sprite qy) 0.0)
+    (set! (-> sprite qz) 0.0)
     (sp-relaunch-setup-fields user launcher cpuinfo sprite)
     (let ((euler (new 'stack-no-clear 'vector))
           (quat (new 'stack-no-clear 'quaternion)))
-      (vector-set! euler (-> sprite qx-qy-qz-sy x) (-> sprite qx-qy-qz-sy y) (-> sprite qx-qy-qz-sy z) 1.0)
+      (vector-set! euler (-> sprite qx) (-> sprite qy) (-> sprite qz) 1.0)
       (quaternion-zxy! quat euler)
       (cond
-        ((logtest? (sp-cpuinfo-flag left-multiply-quat) (-> cpuinfo flags)) (quaternion*! quat parent-quat quat))
-        (else (if (logtest? (sp-cpuinfo-flag right-multiply-quat) (-> cpuinfo flags)) (quaternion*! quat quat parent-quat))))
+        ((logtest? (sp-cpuinfo-flag left-multiply-quat) (-> cpuinfo flags))
+         (quaternion*! quat old-quat quat))
+        (else
+          (if (logtest? (sp-cpuinfo-flag right-multiply-quat) (-> cpuinfo flags))
+              (quaternion*! quat quat old-quat))))
       (sprite-set-3d-quaternion! sprite quat))
     (quaternion-zxy! (-> cpuinfo rotvel3d) (-> cpuinfo rot-syvel)))
   (none))
@@ -679,18 +635,14 @@
              (set! (-> state randomize) 0)
              (cond
                ((logtest? (-> item flags) (sp-group-item-flag child))
-                ;; start dead, another particle will bind this one and set enabled
-                ;; and also set origin/sprite3d/sprite to the parent.
+                ;; A parent particle binds and enables this launcher at birth.
                 (logclear! (-> state flags) (sp-launch-state-flags enabled))
                 (set! (-> state origin) #f)
                 (set! (-> state sprite3d) #f)
                 (set! (-> state sprite) #f))
                (else
-                 ;; not child, enable the launcher
                  (logior! (-> state flags) (sp-launch-state-flags enabled))
-                 ;; set the position now.
                  (set! (-> state origin) (-> this center))
-                 ;; set #f in the link to parent fields, this isn't a child.
                  (set! (-> state sprite3d) #f)
                  (set! (-> state sprite) #f)))
              (+! state-idx 1))
@@ -715,44 +667,38 @@
     launch-control))
 
 (defmethod reset! ((this sparticle-launch-control))
-  "Mark every item inactive, reset this control's timing, kill its particles, and release its
-   optional sprite transform."
-  ;; clear the flag.
+  "Reset launch timing, kill all particles and release the sprite transform."
   (countdown (i (-> this length))
     (let ((state (-> this data i)))
       (logclear! (-> state flags) (sp-launch-state-flags launched))))
   (set! (-> this local-clock) 0)
   (set! (-> this fade) 1.0)
-  ;; kill the particles (let them go back to the sparticle system.)
   (kill-all-particles-with-key this)
-  ;; release matrices
   (if (> (-> this matrix) 0)
       (sprite-release-user-hvdf (-> this matrix)))
   (none))
 
 (defmethod kill-particles ((this sparticle-launch-control))
-  "Kill particles belonging to this control without resetting item flags or releasing its optional
-   sprite transform."
+  "Kill this group's particles without interrupting the launch schedule."
   (kill-all-particles-with-key this)
   (none))
 
 (defmethod visible? ((this sparticle-launch-control) (offset vector))
-  "Return true when the group's bounds at offset intersect the view, or when bounds or an attached
-   matrix prevent useful sphere culling."
+  "Test the group sphere at offset. Skip culling for zero radius or a custom matrix."
   (let* ((group (-> this group))
          (bounds-radius (-> group bounds w)))
     (cond
-      ((= bounds-radius 0.0) ;; visibility sphere has 0 size, just say yes always
+      ((= 0.0 bounds-radius)
        #t)
-      ((!= 0 (-> this matrix)) ;; The bounds cannot be tested here without applying the attached matrix.
+      ((nonzero? (-> this matrix))
        #t)
       (else
-        ;; sphere with offset
         (let ((vis-sphere (vector+! (new 'stack-no-clear 'vector) offset (the vector (-> group bounds)))))
           (set! (-> vis-sphere w) bounds-radius)
-          ;; debug draw sphere
-          (if (and *display-actor-vis* (or (not *display-actor-anim*) (name= *display-actor-anim* (-> this proc name))))
-              (add-debug-sphere *display-actor-vis* (vu1-bucket debug) vis-sphere (-> vis-sphere w) (new 'static 'rgba :g #xff :a #x80)))
+          (if (and *display-actor-vis*
+                   (or (not *display-actor-anim*) (name= *display-actor-anim* (-> this proc name))))
+              (add-debug-sphere *display-actor-vis* (vu1-bucket debug) vis-sphere
+                                (-> vis-sphere w) (new 'static 'rgba :g #xff :a #x80)))
 
           (sphere-in-view-frustum? (the sphere vis-sphere)))))))
 
@@ -779,7 +725,7 @@
               (let ((launch? (the object #f)))
                 (cond
                   ((logtest? (-> item flags) (sp-group-item-flag one-shot))
-                   (set! launch? (not (logtest? (-> state flags) (sp-launch-state-flags launched)))))
+                   (set! launch? (zero? (logand (-> state flags) (sp-launch-state-flags launched)))))
                   (else
                     ;; A restartable item can move its window to the current frame
                     ;; after a whole period without a launch.
@@ -793,10 +739,10 @@
                                             (-> item period))
                                         (set! (-> this data i offset)
                                               (- (-> item period) (mod (the uint now) (-> item period))))))
-                               (not (logtest? hour-bit (-> item hour-mask)))))))
+                               (zero? (logand hour-bit (-> item hour-mask)))))))
                 (when launch?
                   (let ((rate 1.0))
-                    (when (!= (-> item falloff-to) 0.0)
+                    (when (!= 0.0 (-> item falloff-to))
                       (set! rate (- 1.0 (/ distance (-> item falloff-to)))))
                     (set! (-> state spawn-time) (the uint now))
                     (logior! (-> state flags) (sp-launch-state-flags launched))
@@ -815,8 +761,8 @@
          (trans (-> proc root trans)))
     (set! (-> out-pos x) (-> trans x))
     (set! (-> out-pos y) (-> trans y))
-    (set! (-> out-pos z) (-> trans z)))
-  (none))
+    (set! (-> out-pos z) (-> trans z))
+    (none)))
 
 (defun sparticle-track-root-prim ((user object) (cpuinfo sparticle-cpuinfo) (out-pos vector))
   "Write the tracked drawable's root collision primitive center to out-pos."
@@ -826,31 +772,31 @@
          (prim-core (-> shape root-prim prim-core)))
     (set! (-> out-pos x) (-> prim-core world-sphere x))
     (set! (-> out-pos y) (-> prim-core world-sphere y))
-    (set! (-> out-pos z) (-> prim-core world-sphere z)))
-  (none))
+    (set! (-> out-pos z) (-> prim-core world-sphere z))
+    (none)))
 
 (defun birth-func-copy-rot-color ((sys sparticle-system)
-                                (cpuinfo sparticle-cpuinfo)
-                                (sprite3d sprite-vec-data-3d)
-                                (launcher sparticle-launcher)
-                                (launch-state sparticle-launch-state))
+                                  (cpuinfo sparticle-cpuinfo)
+                                  (sprite3d sprite-vec-data-3d)
+                                  (launcher sparticle-launcher)
+                                  (launch-state sparticle-launch-state))
   "Rotate the particle about Y by its parent's angle and inherit its color."
   (let ((parent (-> launch-state sprite)))
     (let ((quat (sprite-get-3d-quaternion! (new 'stack-no-clear 'quaternion) sprite3d)))
       (quaternion-rotate-y! quat quat (-> parent sprite rot))
       (sprite-set-3d-quaternion! sprite3d quat))
-    (set! (-> sprite3d r-g-b-a x) (-> parent sprite r))
-    (set! (-> sprite3d r-g-b-a y) (-> parent sprite g))
-    (set! (-> sprite3d r-g-b-a z) (-> parent sprite b)))
+    (set! (-> sprite3d r) (-> parent sprite r))
+    (set! (-> sprite3d g) (-> parent sprite g))
+    (set! (-> sprite3d b) (-> parent sprite b)))
   (none))
 
 (define *global-toggle* 0)
 
 (defun birth-func-copy2-rot-color ((sys sparticle-system)
-                                 (cpuinfo sparticle-cpuinfo)
-                                 (sprite3d sprite-vec-data-3d)
-                                 (launcher sparticle-launcher)
-                                 (launch-state sparticle-launch-state))
+                                   (cpuinfo sparticle-cpuinfo)
+                                   (sprite3d sprite-vec-data-3d)
+                                   (launcher sparticle-launcher)
+                                   (launch-state sparticle-launch-state))
   "Inherit the parent color and alternate the Z angle to emit mirrored pairs."
   (let ((parent (-> launch-state sprite)))
     (let ((quat (sprite-get-3d-quaternion! (new 'stack-no-clear 'quaternion) sprite3d)))
@@ -862,9 +808,9 @@
                   (low-deg (high-deg (+ (deg 90) (-> parent sprite sx))))))
         (quaternion-zxy! quat euler)
         (sprite-set-3d-quaternion! sprite3d quat)))
-    (set! (-> sprite3d r-g-b-a x) (-> parent sprite r))
-    (set! (-> sprite3d r-g-b-a y) (-> parent sprite g))
-    (set! (-> sprite3d r-g-b-a z) (-> parent sprite b))
+    (set! (-> sprite3d r) (-> parent sprite r))
+    (set! (-> sprite3d g) (-> parent sprite g))
+    (set! (-> sprite3d b) (-> parent sprite b))
     (+! *global-toggle* 1))
   (none))
 
@@ -873,12 +819,11 @@
                                    (sprite3d sprite-vec-data-3d)
                                    (launcher sparticle-launcher)
                                    (launch-state sparticle-launch-state))
-  "Birth callback: seed the new particle's z-rotation from omega and its initial scale from
-   the launch-state's next-time."
-  (set! (-> sprite3d qx-qy-qz-sy z) (+ (deg -90) (-> cpuinfo omega)))
+  "Set Z rotation from omega and scale from the parent particle's countdown."
+  (set! (-> sprite3d qz) (+ (deg -90) (-> cpuinfo omega)))
   (set! (-> cpuinfo next-time) (-> launch-state sprite next-time))
   ;; The parent's countdown is in frames in this build.
-  (set! (-> sprite3d x-y-z-sx w) (* 819.282 (the float (-> launch-state sprite next-time))))
+  (set! (-> sprite3d sx) (* 819.282 (the float (-> launch-state sprite next-time))))
   (none))
 
 (defun birth-func-random-next-time ((sys sparticle-system)

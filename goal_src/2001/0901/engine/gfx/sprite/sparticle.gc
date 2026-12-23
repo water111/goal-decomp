@@ -13,8 +13,7 @@
   (the sparticle-cpuinfo (format #t "FLAGS:~X~%" (-> this flags))))
 
 (defun sp-particle-copy! ((dst sparticle-cpuinfo) (src sparticle-cpuinfo))
-  "Copy src's rendered sprite, shader, and simulated CPU state to dst without replacing dst's
-   pool bookkeeping, ownership key, binding, or cached record pointers."
+  "Copy motion and appearance while keeping the destination slot and launcher binding."
   (set! (-> dst sprite x-y-z-sx quad) (-> src sprite x-y-z-sx quad))
   (set! (-> dst sprite flag-rot-sy quad) (-> src sprite flag-rot-sy quad))
   (set! (-> dst sprite color quad) (-> src sprite color quad))
@@ -30,57 +29,57 @@
   (set! (-> dst user-int32) (-> src user-int32))
   (set! (-> dst func) (-> src func)))
 
-(defmethod new sparticle-system ((allocation symbol)
-            (type-to-make type)
-            (group0-length int)
-            (group1-length int)
-            (is-3d? symbol)
-            (sprite-memory pointer)
-            (adgif-memory (inline-array adgif-shader)))
-  "Allocate a particle pool with two groups rounded up to 64-slot blocks. sprite-memory and
-   adgif-memory provide parallel rendering storage for every rounded slot; each CPU entry is linked
-   to its matching records and each allocation bitmap begins with every slot free."
+(defmethod new sparticle-system ((allocation symbol) (type-to-make type)
+                                 (group0-length int) (group1-length int) (is-3d? symbol)
+                                 (sprite-memory pointer) (adgif-memory (inline-array adgif-shader)))
+  "Round each group up to whole blocks and link each slot to its sprite and shader."
   (let ((sys (object-new)))
-    (let* ((group0-blocks (/ (+ group0-length 63) 64)) ;; num blocks
-           (group1-blocks (/ (+ group1-length 63) 64))
-           (group0-rounded-length (* group0-blocks 64)) ;; length
-           (group1-rounded-length (* group1-blocks 64))
+    (let* ((group0-blocks (div-up group0-length SP_BLOCK_SIZE))
+           (group1-blocks (div-up group1-length SP_BLOCK_SIZE))
+           (slots0 (* group0-blocks SP_BLOCK_SIZE))
+           (slots1 (* group1-blocks SP_BLOCK_SIZE))
            (total-blocks (+ group0-blocks group1-blocks))
-           (total-length (+ group0-rounded-length group1-rounded-length)))
+           (total-length (+ slots0 slots1)))
       (set! (-> sys blocks 0) group0-blocks)
-      (set! (-> sys length 0) group0-rounded-length)
+      (set! (-> sys length 0) slots0)
       (set! (-> sys num-alloc 0) 0)
       (set! (-> sys blocks 1) group1-blocks)
-      (set! (-> sys length 1) group1-rounded-length)
+      (set! (-> sys length 1) slots1)
       (set! (-> sys num-alloc 1) 0)
       (set! (-> sys is-3d) is-3d?)
-      ;; per block uint64 (bit per-sprite)
-      (set! (-> sys alloc-table) (the (pointer uint64) (malloc 'global (* total-blocks 8))))
-      ;; per particle
-      (set! (-> sys cpuinfo-table) (the (inline-array sparticle-cpuinfo) (malloc 'global (* SP_CPU_STRIDE total-length))))
-      ;; sprite data
+      (set! (-> sys alloc-table)
+            (the (pointer uint64) (malloc 'global (* total-blocks (size-of uint64)))))
+      (set! (-> sys cpuinfo-table)
+            (the (inline-array sparticle-cpuinfo) (malloc 'global (* SP_CPU_STRIDE total-length))))
       (set! (-> sys vecdata-table) sprite-memory)
-      ;; adgifs
       (set! (-> sys adgifdata-table) adgif-memory)
       (dotimes (block total-blocks)
-        ;; fill alloc-table with 1's
-        (set! (-> sys alloc-table block) (the uint -1)))
+        (set! (-> sys alloc-table block) -1))
       (dotimes (i total-length)
         (set! (-> sys cpuinfo-table i valid) #f)
-        ;; link cpuinfos to sprite data
-        (set! (-> sys cpuinfo-table i sprite) (the sprite-vec-data-2d (&+ (-> sys vecdata-table) (* (size-of sprite-vec-data-2d) i))))
-        ;; and to adgif
+        (set! (-> sys cpuinfo-table i sprite)
+              (-> (the (inline-array sprite-vec-data-2d) (-> sys vecdata-table)) i))
         (set! (-> sys cpuinfo-table i adgif) (-> sys adgifdata-table i))
-        ;; default init adgifs.
         (adgif-shader<-texture-simple! (-> sys adgifdata-table i) (the texture #f))
         (set! (-> sys adgifdata-table i alpha) (new 'static 'gs-alpha :b 2 :d 1))))
     sys))
 
 (define *sp-particle-system-2d*
-  (new 'global 'sparticle-system 1920 128 #f (the pointer (-> *sprite-array-2d* vec-data)) (-> *sprite-array-2d* adgif-data)))
+  (new 'global 'sparticle-system SPRITE_WORLD_COUNT SPRITE_SCREEN_COUNT #f
+       (the pointer (-> *sprite-array-2d* vec-data))
+       (-> *sprite-array-2d* adgif-data)))
 
 (define *sp-particle-system-3d*
-  (new 'global 'sparticle-system 256 0 #t (the pointer (-> *sprite-array-3d* vec-data)) (-> *sprite-array-3d* adgif-data)))
+  (new 'global 'sparticle-system SPRITE_3D_COUNT 0 #t
+       (the pointer (-> *sprite-array-3d* vec-data))
+       (-> *sprite-array-3d* adgif-data)))
+
+(defmacro sp-free-mask (sys block)
+  "Each set bit marks a free slot in this block."
+  ;; MATCH: Load the table pointer before computing the block index.
+  (with-gensyms (table)
+    `(let ((,table (-> ,sys alloc-table)))
+       (-> ,table ,block))))
 
 (defun sp-get-block-size ((sys sparticle-system) (group int))
   "Return the number of blocks through the last live particle."
@@ -92,18 +91,19 @@
         (set! block-offset num-blocks)
         (set! num-blocks (-> sys blocks 1)))
       (dotimes (i num-blocks)
-        (if (!= (-> sys alloc-table (+ block-offset i)) -1) (set! used-blocks (+ i 1)))))
+        (if (!= (sp-free-mask sys (+ block-offset i)) -1)
+            (set! used-blocks (+ i 1)))))
     used-blocks))
 
 (defun sp-get-approx-alloc-size ((sys sparticle-system) (group int))
   "Count slots through the last occupied block, including holes."
   (* (sp-get-block-size sys group) SP_BLOCK_SIZE))
 
-(defun sp-free-particle ((sys sparticle-system) (slot int) (cpuinfo sparticle-cpuinfo) (sprite-data sprite-vec-data-2d))
+(defun sp-free-particle ((sys sparticle-system) (slot int)
+                         (cpuinfo sparticle-cpuinfo) (sprite-data sprite-vec-data-2d))
   "Release slot back to sys, clear its valid state and sprite alpha, and detach any active launcher."
-  ;; clear flags on our launch state.
   (if (and (-> cpuinfo binding) (nonzero? (-> cpuinfo binding)))
-    (logclear! (-> cpuinfo binding flags) (sp-launch-state-flags enabled launched)))
+      (logclear! (-> cpuinfo binding flags) (sp-launch-state-flags enabled launched)))
   (let ((block (/ slot SP_BLOCK_SIZE))
         (bit (logand slot (1- SP_BLOCK_SIZE))))
     (logior! (-> sys alloc-table block) (ash 1 bit))
@@ -136,9 +136,9 @@
       (when (= (-> binding randomize) blocks)
         (set! (-> binding randomize) 0)))
     (dotimes (i blocks)
-      (when (nonzero? (-> sys alloc-table (+ base index)))
+      (when (nonzero? (sp-free-mask sys (+ base index)))
         (let ((bit 0)
-              (mask (-> sys alloc-table (+ base index)))
+              (mask (sp-free-mask sys (+ base index)))
               (slot (* (+ base index) SP_BLOCK_SIZE)))
           (sp-find-bit mask bit 32)
           (sp-find-bit mask bit 16)
@@ -147,7 +147,10 @@
           (sp-find-bit mask bit 2)
           (sp-find-bit mask bit 1)
           (+! slot bit)
-          (logxor! (-> sys alloc-table (+ base index)) (ash 1 bit))
+          ;; MATCH: Finish the XOR before computing the store address.
+          (let ((remaining (logxor (sp-free-mask sys (+ base index)) (ash 1 bit)))
+                (table (-> sys alloc-table)))
+            (set! (-> table (+ base index)) remaining))
           (+! (-> sys num-alloc group) 1)
           (let ((particle (-> sys cpuinfo-table slot)))
             (set! (-> particle valid) #t)
@@ -158,27 +161,21 @@
   (the sparticle-cpuinfo #f))
 
 (defun sp-kill-particle ((sys sparticle-system) (cpuinfo sparticle-cpuinfo))
-  "Release a main-memory particle immediately. A scratchpad copy is instead marked with a zero
-   timer so its block update can perform the release safely."
+  "Free a particle now, or expire its scratchpad copy on the next update."
   (cond
     ((>= (the int cpuinfo) SPR_BASE)
-     ;; If in the scratchpad, just set the timer to 0.
      (set! (-> cpuinfo timer) 0))
     (else
-     (let ((slot (/ (the int (- (the uint cpuinfo) (the uint (-> sys cpuinfo-table 0)))) SP_CPU_STRIDE)))
+     (let ((slot (/ (&- cpuinfo (-> sys cpuinfo-table 0)) SP_CPU_STRIDE)))
        (when (or (< slot 0) (>= slot (+ (-> sys length 0) (-> sys length 1))))
-         ;; invalid location for particle, error
          (format 0 "Tried to release particle ~D~%" slot)
          (return #f))
-       ;; free it.
        (sp-free-particle sys slot cpuinfo (-> cpuinfo sprite)))))
   #t)
 
 (defun sp-orbiter ((sys sparticle-system) (cpuinfo sparticle-cpuinfo) (out-pos vector))
-  "Advance cpuinfo around the center pointer packed in user-float and write the world position to
-   out-pos. omega and radius hold the current orbit state; vel-sxvel.x and .z change them over time,
-   while .y supplies the incremental precession of the orbit plane. rotvel3d accumulates that plane
-   orientation before it rotates the in-plane offset."
+  "Orbit the parent sprite. Velocity X changes the angle, Y tilts the orbit
+   plane, and Z changes the radius."
   (let* ((angle (-> cpuinfo omega))
          (radius (-> cpuinfo radius))
          (angular-velocity (-> cpuinfo vel-sxvel x))
@@ -192,19 +189,21 @@
             (cos-angle (cos new-angle))
             (sin-half-precession (sin (* 0.5 plane-precession)))
             (cos-half-precession (cos (* 0.5 plane-precession)))
-            (precession (new 'stack-no-clear 'vector))
+            (precession (new 'stack-no-clear 'quaternion))
             (orbit-offset (new 'stack-no-clear 'vector)))
         (let ((rotation (new 'stack-no-clear 'matrix)))
-          (vector-set! precession (* sin-half-precession cos-angle) 0.0 (* sin-half-precession sin-angle) cos-half-precession)
-          (quaternion*! (-> cpuinfo rotvel3d) (the quaternion precession) (-> cpuinfo rotvel3d))
+          (vector-set! precession
+                       (* sin-half-precession cos-angle) 0.0
+                       (* sin-half-precession sin-angle) cos-half-precession)
+          (quaternion*! (-> cpuinfo rotvel3d) precession (-> cpuinfo rotvel3d))
           (quaternion-normalize! (-> cpuinfo rotvel3d))
           (vector-set! orbit-offset (* sin-angle new-radius) 0.0 (* cos-angle new-radius) 1.0)
           (quaternion->matrix rotation (-> cpuinfo rotvel3d))
           (vector-matrix*! orbit-offset orbit-offset rotation)
           (let ((center (-> cpuinfo user-sprite)))
-          (set! (-> out-pos x) (+ (-> orbit-offset x) (-> center x)))
-          (set! (-> out-pos y) (+ (-> orbit-offset y) (-> center y)))
-          (set! (-> out-pos z) (+ (-> orbit-offset z) (-> center z))))))))
+            (set! (-> out-pos x) (+ (-> orbit-offset x) (-> center x)))
+            (set! (-> out-pos y) (+ (-> orbit-offset y) (-> center y)))
+            (set! (-> out-pos z) (+ (-> orbit-offset z) (-> center z))))))))
   (none))
 
 ;; Both loops run on scratchpad copies. A callback can change the particle
@@ -604,13 +603,13 @@
 
 (defun sp-copy-to-spr ((scratchpad-offset int) (memory pointer) (size int))
   "Copy size bytes from main memory to a scratchpad offset, rounded up to whole quadwords."
-  (let ((qwc (/ (+ size 15) 16)))
+  (let ((qwc (div-up size 16)))
     (dma-send-to-spr-no-flush (the uint scratchpad-offset) (the uint memory) (the uint qwc) #t))
   (none))
 
 (defun sp-copy-from-spr ((scratchpad-offset int) (memory pointer) (size int))
   "Copy size bytes from a scratchpad offset to main memory, rounded up to whole quadwords."
-  (let ((qwc (/ (+ size 15) 16)))
+  (let ((qwc (div-up size 16)))
     (dma-send-from-spr-no-flush (the uint memory) (the uint scratchpad-offset) (the uint qwc) #t))
   (none))
 
@@ -649,10 +648,11 @@
     (label done)
     (none)))
 
+(defconstant SP_SPR_START 16)
+
 (defun sp-process-block ((sys sparticle-system) (start-slot int) (sprite-array-data sprite-array-2d) (count int))
-  "Copy count parallel particle records beginning at start-slot into scratchpad, update them, and
-   copy the mutable CPU and sprite records back. Shader records are input-only."
-  (let* ((cpu-offset 16)
+  "Update a batch in scratchpad. Only the CPU and sprite records are copied back."
+  (let* ((cpu-offset SP_SPR_START)
          (cpu-size (* SP_CPU_STRIDE count))
          (sprite-size (* (size-of sprite-vec-data-2d) count))
          (adgif-size (* (size-of adgif-shader) count))
@@ -671,23 +671,19 @@
   (none))
 
 (defun sp-process-particle-system ((sys sparticle-system) (group int) (sprite-array-data sprite-array-2d))
-  "Update the active prefix of one particle-system group in scratchpad-sized chunks and publish
-   that prefix length to the matching sprite-array group."
-  (let* ((scratchpad-header-size 16)
+  "Update one group in batches that fit in scratchpad."
+  (let* ((scratchpad-header-size SP_SPR_START)
          ;; 16 KiB scratchpad minus the header, at 144 + 48 + 80 bytes per particle.
-         (chunk-size (/ (- 16384 scratchpad-header-size) (the int SP_BYTES_PER_SLOT)))
+         (chunk-size (/ (- (* 16 SPR_SIZE_QW) scratchpad-header-size) (the int SP_BYTES_PER_SLOT)))
          (start-slot 0)
          (remaining (sp-get-approx-alloc-size sys group)))
-    ;; group 1 starts after group 0
-    (if (= group 1) (set! start-slot (* (-> sys blocks 0) 64)))
+    (if (= group 1) (set! start-slot (* (-> sys blocks 0) SP_BLOCK_SIZE)))
     (set! (-> sprite-array-data num-valid group) remaining)
-    ;; flush before processing
     (flush-cache 0)
     (while (>= remaining chunk-size)
       (sp-process-block sys start-slot sprite-array-data chunk-size)
       (set! remaining (- remaining chunk-size))
       (+! start-slot chunk-size))
-    ;; if there's anything leftover, don't forget that.
     (if (> remaining 0) (sp-process-block sys start-slot sprite-array-data remaining)))
   (none))
 
@@ -743,9 +739,8 @@
   (none))
 
 (defun forall-particles-with-key ((key sparticle-launch-control)
-        (func (function sparticle-system sparticle-cpuinfo pointer none))
-        (do-2d? symbol)
-        (do-3d? symbol))
+                                  (func (function sparticle-system sparticle-cpuinfo pointer none))
+                                  (do-2d? symbol) (do-3d? symbol))
   "Call func for particles owned by key in the selected 2D and 3D systems."
   (if do-2d? (forall-particles-with-key-runner key func *sp-particle-system-2d*))
   (if do-3d? (forall-particles-with-key-runner key func *sp-particle-system-3d*))
@@ -754,9 +749,9 @@
 (defun sparticle-kill-it ((sys sparticle-system) (cpuinfo sparticle-cpuinfo) (sprite-data pointer))
   "Stop a particle and detach its launch-state without releasing its pool slot."
   (set! (-> cpuinfo timer) 0)
-  (set! (-> cpuinfo func) (the basic 0)) ;; don't let the callback run and save the timer
+  ;; A callback could extend the lifetime before the next update.
+  (set! (-> cpuinfo func) (the basic 0))
   (when (and (-> cpuinfo binding) (nonzero? (-> cpuinfo binding)))
-    ;; kill the launcher too.
     (logclear! (-> cpuinfo binding flags) (sp-launch-state-flags enabled launched))
     ;; Forget the binding because its heap may be unloaded before this pool slot is reused.
     (set! (-> cpuinfo binding) #f))
@@ -785,14 +780,11 @@
       (func sys cpu sprite)))
   (none))
 
-(defun forall-particles ((func function) (do-2d? symbol) (do-3d? symbol))
-  "Call func for every valid particle in the selected 2D and 3D systems."
-  (if do-2d?
-    (forall-particles-runner (the (function sparticle-system sparticle-cpuinfo pointer none) func)
-                             *sp-particle-system-2d*))
-  (if do-3d?
-    (forall-particles-runner (the (function sparticle-system sparticle-cpuinfo pointer none) func)
-                             *sp-particle-system-3d*))
+(defun forall-particles ((func (function sparticle-system sparticle-cpuinfo pointer none))
+                         (do-2d? symbol) (do-3d? symbol))
+  "Call func for every live particle in the selected systems."
+  (if do-2d? (forall-particles-runner func *sp-particle-system-2d*))
+  (if do-3d? (forall-particles-runner func *sp-particle-system-3d*))
   (none))
 
 (defun kill-all-particles-in-level ((lev level))
