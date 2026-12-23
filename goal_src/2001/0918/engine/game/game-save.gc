@@ -495,7 +495,7 @@
   (set! (-> self buffer) #f)
   (set! (-> self mode) mode)
   (set! (-> self result) (mc-status-code ok))
-  (set! (-> self save) (the string #f))
+  (set! (-> self save) #f)
   (set! (-> self notify) (process->handle notify))
   (cond
     ((= mode 'auto-save)

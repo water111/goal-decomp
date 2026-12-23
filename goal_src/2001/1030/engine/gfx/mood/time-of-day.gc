@@ -566,8 +566,6 @@
              ((-> lev mood-func) (-> lev mood) (-> context time) level-index)
              (if (and (= (-> lev status) 'active) (-> lev info sky)) (+! active-sky-count 1)))
             (else
-              ;; 4095996000 GOAL units is about one million meters and serves as the missing-level
-              ;; sentinel in the blend selection below.
               (set! (-> level-distances level-index) MOOD_FAR)
               (set! (-> context moods level-index) *default-mood*)
               (update-mood-default *default-mood* (-> context time) 0)))))
@@ -721,32 +719,24 @@
   (set! (-> context current-sun env-color w) (* 0.5019608 (-> context current-sun env-color w)))
   (let ((current-fog (-> context current-fog)))
     (set! *fog-color*
-          (new 'static
-                'rgba
-                :r
-                (the int (-> current-fog fog-color x))
-                :g
-                (the int (-> current-fog fog-color y))
-                :b
-                (the int (-> current-fog fog-color z)))))
+          (new 'static 'rgba
+               :b (the int (-> current-fog fog-color z))
+               :g (the int (-> current-fog fog-color y))
+               :r (the int (-> current-fog fog-color x)))))
   (let ((erase-color (-> context current-fog erase-color)))
     (set! (-> context erase-color)
-          (new 'static
-                'rgba
-                :a #x80
-                :b
-                (the int (-> erase-color z))
-                :g
-                (the int (-> erase-color y))
-                :r
-                (the int (-> erase-color x)))))
+          (new 'static 'rgba
+               :a #x80
+               :r (the int (-> erase-color x))
+               :g (the int (-> erase-color y))
+               :b (the int (-> erase-color z)))))
   (set! (-> *math-camera* fog-start) (-> context current-fog fog-dists x))
   (set! (-> *math-camera* fog-end) (-> context current-fog fog-dists y))
   (set! (-> *math-camera* fog-max) (-> context current-fog fog-dists z))
   (set! (-> *math-camera* fog-min) (-> context current-fog fog-dists w))
 
   ;; Blend local lighting for the target and clamp the shadow direction.
-  (let* ((target-light-index (if *target* (-> *target* draw light-index) 0))
+  (let* ((target-light-index (-> *target* draw light-index))
          (target-light-blend (-> context target-interp))
          (base-light-group (-> context light-group))
          (target-light-group (-> context light-group target-light-index)))

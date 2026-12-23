@@ -258,7 +258,7 @@
   (when (or (not field) (= field 'eco))
     (set! (-> this eco-timeout) 0)
     (set! (-> this eco-level) 0.0)
-    (set-time! (-> this eco-pickup-time)))
+    (set! (-> this eco-pickup-time) (-> *display* game-frame-counter)))
   (when (or (not field) (= field 'health))
     (set! (-> this health-max) FACT_HEALTH_MAX_DEFAULT)
     (set! (-> this health) (-> this health-max))
@@ -349,7 +349,7 @@
        (set! (-> this eco-level) 1.0)
        ;; Gaining eco changes which objects the player can collide with.
        (when (and (= old-eco-level 0.0) (< 0.0 (-> this eco-level)))
-         (set-time! (-> this eco-pickup-time))
+         (set! (-> this eco-pickup-time) (-> *display* game-frame-counter))
          (send-event (-> this process) 'reset-collide))
        ;; The timeout is relative to the first pickup. Each refill adds time,
        ;; up to a full charge measured from the current frame.
@@ -358,12 +358,11 @@
                (min (the int (+ (-> this eco-timeout)
                                 (* (the int FACT_ECO_SINGLE_TIMEOUT) (the int amount))))
                     (the int (+ FACT_ECO_FULL_TIMEOUT
-                                (- (current-time) (-> this eco-pickup-time)))))))
+                                (- (-> *display* game-frame-counter) (-> this eco-pickup-time)))))))
        (when (>= (the int (- (-> this eco-timeout)
-                             (the uint (- (current-time) (-> this eco-pickup-time)))))
+                             (the uint (- (-> *display* game-frame-counter) (-> this eco-pickup-time)))))
                  (the int FACT_ECO_FULL_TIMEOUT))
-         (set! (-> this eco-level) 2.0)
-         (set-time! (-> this eco-pickup-time)))
+         (set! (-> this eco-level) 2.0))
        ;; Debounce sound and vibration for repeated pickups from the same source.
        (when (not (and (= (handle->process source-handle) (handle->process (-> this eco-source)))
                        (not (time-passed? (seconds 0.5) :start (-> this eco-source-time)))))
@@ -552,7 +551,6 @@
                          (>= (-> *level-task-data-remap* length) (-> *target* current-level info index)))
                     (the int (-> this deaths-per-level (level-task-index (-> *target* current-level info))))
                     (-> this fuel-cell-deaths))))
-    0
     (min 4 (/ deaths 5))))
 
 (defmethod you-suck-scale ((this game-info) (unused symbol))

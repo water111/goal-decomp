@@ -22,7 +22,7 @@
     (defmethod lookup-text! ((this _type_) (id text-id) (return-false? symbol)) string)))
 
 (deftype-extern font-context basic)
-(defun-extern print-game-text ((text string) (context font-context) (arg object)) object)
+(defun-extern print-game-text ((str string) (ctx font-context) (no-draw symbol) (alpha int)) float)
 
 ;; One COMMON text object per language.
 (define *text-group-names* (new 'static 'array string 1 "common"))

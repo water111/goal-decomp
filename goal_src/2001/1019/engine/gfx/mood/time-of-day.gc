@@ -531,21 +531,6 @@
   (set! (-> context title-light-group ambi levels x) 1.0)
   (none))
 
-(defmacro clear-light-group! (group)
-  `(begin
-     (set! (-> ,group dir0 direction quad) 0)
-     (set! (-> ,group dir0 color quad) 0)
-     (set! (-> ,group dir0 levels quad) 0)
-     (set! (-> ,group dir1 direction quad) 0)
-     (set! (-> ,group dir1 color quad) 0)
-     (set! (-> ,group dir1 levels quad) 0)
-     (set! (-> ,group dir2 direction quad) 0)
-     (set! (-> ,group dir2 color quad) 0)
-     (set! (-> ,group dir2 levels quad) 0)
-     (set! (-> ,group ambi direction quad) 0)
-     (set! (-> ,group ambi color quad) 0)
-     (set! (-> ,group ambi levels quad) 0)))
-
 (defmacro use-mood (context fog index)
   "At either end of a transition, copy the level's values directly."
   `(begin

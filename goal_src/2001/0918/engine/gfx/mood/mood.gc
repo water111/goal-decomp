@@ -455,8 +455,8 @@
   (clear-mood-times context)
   (update-mood-palette context hour level-index)
   (when *time-of-day-effects*
-    (update-mood-flames context 2 2 0 0.333 0.001953125 1.0)
-    (update-mood-flames context 4 2 4 0.333 0.001953125 1.0)
+    (update-mood-flames context 2 2 0 0.75 0.0009765625 1.0)
+    (update-mood-flames context 4 2 4 0.75 0.0009765625 1.0)
     (let* ((warehouse-control (get-task-control (game-task misty-warehouse)))
            (target-position (target-pos 0))
            (warehouse-position (new 'static 'vector :x -808960.0 :y 110592.0 :z 3928064.0))
@@ -491,8 +491,8 @@
   (clear-mood-times context)
   (update-mood-palette context hour level-index)
   (when *time-of-day-effects*
-    (update-mood-flames context 4 2 0 0.333 0.001953125 1.0)
-    (update-mood-flames context 6 2 4 0.333 0.001953125 1.0)
+    (update-mood-flames context 4 2 0 0.75 0.0009765625 1.0)
+    (update-mood-flames context 6 2 4 0.75 0.0009765625 1.0)
     (update-mood-lightning context 2 2 8 0.5 #f))
   (update-mood-itimes context)
   (none))
@@ -713,8 +713,8 @@
     (clear-mood-times context)
     (set! (-> context times 0 w) 1.0)
     (when *time-of-day-effects*
-      (update-mood-flames context 4 2 0 0.333 0.001953125 1.0)
-      (update-mood-flames context 6 2 4 0.333 0.001953125 1.0)
+      (update-mood-flames context 4 2 0 0.75 0.0009765625 1.0)
+      (update-mood-flames context 6 2 4 0.75 0.0009765625 1.0)
       (set! (-> context times 1 w) (-> *palette-fade-controls* control 1 fade))
       (set! (-> context times 2 w) (-> *palette-fade-controls* control 2 fade))))
   (update-mood-quick context 0)
@@ -755,8 +755,8 @@
   (clear-mood-times context)
   (set! (-> context times 0 w) 1.0)
   (when *time-of-day-effects*
-    (update-mood-flames context 4 2 0 0.333 0.001953125 1.0)
-    (update-mood-flames context 6 2 4 0.333 0.001953125 1.0))
+    (update-mood-flames context 4 2 0 0.75 0.0009765625 1.0)
+    (update-mood-flames context 6 2 4 0.75 0.0009765625 1.0))
   (update-mood-quick context 0)
   (update-mood-itimes context)
   (none))
@@ -774,7 +774,7 @@
   (clear-mood-times context)
   (update-mood-palette context hour level-index)
   (when *time-of-day-effects*
-    (update-mood-flames context 4 3 0 0.45 0.001953125 1.0)
+    (update-mood-flames context 4 3 0 0.75 0.0009765625 1.0)
     (cond
       ((nonzero? (get-reminder (get-task-control (game-task snow-eggtop))))
        (update-mood-light context 7 4 5 0.875 0.25 20.0 32)

@@ -5,6 +5,7 @@ mod asm;
 mod constant;
 mod inline;
 mod registers;
+mod state;
 mod static_data;
 mod vu_micromode;
 
@@ -566,6 +567,8 @@ impl<'a> FileCompiler<'a> {
             sym!("define-extern") | sym!("defconstant") | sym!("defmacro") => {
                 self.define_name(op, args, at).map(|()| self.none())
             }
+            sym!("define-state-handlers") => self.define_state_handlers(args),
+            sym!("define-state") => self.define_state(args, form),
             sym!("define") => self.compile_define(args, form, at, statement_position),
             sym!("with-inline") => self.compile_with_inline(args, statement_position),
             sym!("inline") => Err(form.err("inline must appear in the head of a call")),
@@ -2520,7 +2523,18 @@ impl<'a> FileCompiler<'a> {
                 self.specs.format(result, &self.goos.st)
             )));
         }
-        // (method-set! owner slot implementation)
+        self.install_method(owner, slot, implementation, form, statement_position)
+    }
+
+    fn install_method(
+        &mut self,
+        owner: SymId,
+        slot: usize,
+        implementation: Val,
+        form: Object,
+        statement_position: bool,
+    ) -> Result<Val, Error> {
+        let at = form.span_e()?;
         let setter = self.goos.st.intern("method-set!");
         let target = self.global(setter, at)?;
         let owner = self.global(owner, at)?;
